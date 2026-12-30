@@ -19,7 +19,8 @@ use infer_cuda_kernels::contract::{
     DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, Kernels, LMHEAD_MAX_BATCH_ROWS,
     LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
     Partials as AttentionPartials, Projection, Recording, RowsKernel, RowsPlan, SegmentWeight,
-    draft::DraftPrepareRead, stacked_mma_serves,
+    draft::{DraftDraws, DraftPrepareRead},
+    stacked_mma_serves,
 };
 pub use weights::DraftWeights;
 
@@ -39,6 +40,8 @@ pub use budget::GeometryQuote;
 use head::LibraryHead;
 use infer_core::{Error, Result};
 use infer_ir::KvCacheEncoding;
+use infer_sampling::DraftTable;
+use infer_speculation::draft_uniform;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -98,15 +101,21 @@ enum Field {
     Tokens,
     Positions,
     RowRings,
+    /// F32 bits each row draws its token with.
+    Uniforms,
     Bases,
     Anchors,
     SlotRings,
+    /// F32 bits of each slot's sampling temperature; zero takes the best candidate.
+    Temperatures,
+    /// F32 bits of each slot's nucleus mass.
+    TopPs,
 }
 
 /// Row fields precede the slot fields in the proposal metadata.
-const ROW_FIELDS: usize = 3;
+const ROW_FIELDS: usize = 4;
 /// Slot fields follow the row fields in the proposal metadata.
-const SLOT_FIELDS: usize = 3;
+const SLOT_FIELDS: usize = 5;
 
 /// Elements of the proposal metadata for `rows` rows over `slots` slots.
 const fn meta_len(rows: usize, slots: usize) -> usize {
@@ -115,15 +124,18 @@ const fn meta_len(rows: usize, slots: usize) -> usize {
 
 /// Element range of one metadata field.
 const fn meta_range(field: Field, rows: usize, slots: usize) -> Range<usize> {
-    let (offset, len) = match field {
-        Field::Tokens => (0, rows),
-        Field::Positions => (rows, rows),
-        Field::RowRings => (2 * rows, rows),
-        Field::Bases => (ROW_FIELDS * rows, slots),
-        Field::Anchors => (ROW_FIELDS * rows + slots, slots),
-        Field::SlotRings => (ROW_FIELDS * rows + 2 * slots, slots),
+    let index = field as usize;
+    let (offset, len) = if index < ROW_FIELDS {
+        (index * rows, rows)
+    } else {
+        (ROW_FIELDS * rows + (index - ROW_FIELDS) * slots, slots)
     };
     offset..offset + len
+}
+
+/// Elements of what one pass over `rows` rows hands the host.
+const fn drawn_len(rows: usize, top_k: usize) -> usize {
+    rows + 2 * rows * top_k
 }
 
 /// Split-K partials keyed by `(N, K)`: the buffer, its split count and K tiles per split.
@@ -307,7 +319,9 @@ struct ProposeBuffers {
     partial_ids: Allocation<i32>,
     unary: Allocation<f32>,
     candidates: Allocation<i32>,
-    tokens: Allocation<i32>,
+    /// What one pass hands the host: a token per row, then the distributions they were drawn from
+    /// (`[rows, 2, top_k]`: candidate ids and the bits of their F32 probabilities).
+    drawn: Allocation<i32>,
     /// Split-K partials keyed by `(N, K)` of the narrow FP8 projections: buffer, splits and
     /// K tiles per split.
     partials: Partials,
@@ -359,8 +373,36 @@ struct Propose {
     upload: Vec<i32>,
 }
 
-/// One slot's block request: pool slot, the sequence's ring, the anchor token and its position.
-pub type BlockRequest = (usize, usize, u32, usize);
+/// How a block draws its tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockSampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+    pub request: u64,
+}
+
+/// One slot's block request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockRequest {
+    pub slot: usize,
+    /// The sequence's ring.
+    pub ring: usize,
+    /// The token the block follows, and its position.
+    pub anchor: u32,
+    pub position: usize,
+    /// Absent, the block holds the best candidate of each position.
+    pub sampling: Option<BlockSampling>,
+}
+
+/// The blocks one pass proposes.
+#[derive(Debug, Default)]
+pub struct Blocks {
+    /// The proposed tokens of each request, in request order.
+    pub tokens: Vec<Vec<u32>>,
+    /// The distributions they were drawn from, by pooled verify lane.
+    pub drafts: DraftTable,
+}
 
 /// One verified run of feature rows to ingest: first lane in the verify graph, ring, first
 /// position and row count.
@@ -391,7 +433,7 @@ impl Ahead {
 
     /// Drop the request drafted from `ring`: its rows no longer hold the sequence the pass read.
     fn forget(&mut self, ring: usize) {
-        self.requests.retain(|&(_, drafted, ..)| drafted != ring);
+        self.requests.retain(|request| request.ring != ring);
     }
 
     /// Whether so few of `requests` were not foreseen that they go without a draft for one step.
@@ -673,7 +715,7 @@ impl Engine {
             buffers,
             _head: head,
             uploads: PinnedUpload::single(device, meta)?,
-            readbacks: Readbacks::allocated(device, rows)?,
+            readbacks: Readbacks::allocated(device, drawn_len(rows, geometry.top_k))?,
             upload: Vec::with_capacity(meta),
         };
         Ok(Pooled {
@@ -807,8 +849,8 @@ impl Engine {
         }
     }
 
-    /// Propose one block per request; returns the `block - 1` proposed tokens of each, in
-    /// request order. A request that a pass started by [`Self::propose_ahead`] did not foresee
+    /// Propose one block per request; returns the `block - 1` proposed tokens of each and
+    /// the distributions sampled ones were drawn from. A request that a pass started by [`Self::propose_ahead`] did not foresee
     /// may get no tokens.
     /// # Errors
     /// Rejects an unattached pool, duplicate or out-of-range slots and reports CUDA failures.
@@ -816,7 +858,7 @@ impl Engine {
         &mut self,
         device: &CudaDevice,
         requests: &[BlockRequest],
-    ) -> Result<Vec<Vec<u32>>> {
+    ) -> Result<Blocks> {
         let ahead = self.ahead.take().filter(|ahead| ahead.serves(requests));
         let slots = match &ahead {
             Some(ahead) => ahead.slots,
@@ -828,19 +870,29 @@ impl Engine {
             .find(|graphs| graphs.slots == slots)
             .ok_or_else(|| Error::invariant("block-draft graph of a submitted block"))?
             .propose;
-        let tokens = device
-            .read_allocation(&propose.buffers.tokens, &mut propose.readbacks)
+        let drawn = device
+            .read_allocation(&propose.buffers.drawn, &mut propose.readbacks)
             .await?;
+        let geometry = self.weights.geometry;
+        let (tokens, support) = drawn.split_at(slots * geometry.block);
+        let served =
+            |request: &BlockRequest| ahead.as_ref().is_none_or(|ahead| ahead.drafted(request));
+        let drafts = drawn_from(
+            &geometry,
+            support,
+            slots,
+            requests.iter().filter(|r| served(r)),
+        )?;
         let Geometry {
             block, vocabulary, ..
-        } = self.weights.geometry;
-        requests
+        } = geometry;
+        let tokens = requests
             .iter()
             .map(|request| {
-                if ahead.as_ref().is_some_and(|ahead| !ahead.drafted(request)) {
+                if !served(request) {
                     return Ok(Vec::new());
                 }
-                let slot = request.0;
+                let slot = request.slot;
                 tokens[slot * block + 1..(slot + 1) * block]
                     .iter()
                     .map(|&token| {
@@ -851,7 +903,8 @@ impl Engine {
                     })
                     .collect()
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(Blocks { tokens, drafts })
     }
 
     /// Start drafting the blocks the next step is expected to ask for, so the device works
@@ -878,7 +931,7 @@ impl Engine {
         let geometry = self.weights.geometry;
         let busy = requests
             .iter()
-            .map(|&(slot, ..)| slot + 1)
+            .map(|request| request.slot + 1)
             .max()
             .unwrap_or(0);
         let propose = &mut self
@@ -901,7 +954,14 @@ impl Engine {
             upload[meta_range(Field::Bases, rows, slots).start + slot] = -1;
         }
         let mut seen = vec![false; slots];
-        for &(slot, ring, anchor, position) in requests {
+        for &BlockRequest {
+            slot,
+            ring,
+            anchor,
+            position,
+            sampling,
+        } in requests
+        {
             if slot >= slots || seen[slot] || ring >= self.rings.count {
                 return Err(Error::invalid("block-draft block request"));
             }
@@ -920,6 +980,17 @@ impl Engine {
             upload[meta_range(Field::Bases, rows, slots).start + slot] = base;
             upload[meta_range(Field::Anchors, rows, slots).start + slot] = anchor;
             upload[meta_range(Field::SlotRings, rows, slots).start + slot] = ring;
+            if let Some(sampling) = sampling {
+                upload[meta_range(Field::Temperatures, rows, slots).start + slot] =
+                    float_word(sampling.temperature);
+                upload[meta_range(Field::TopPs, rows, slots).start + slot] =
+                    float_word(sampling.top_p);
+                let uniforms = meta_range(Field::Uniforms, rows, slots).start + slot * block;
+                for offset in 1..block {
+                    let uniform = draft_uniform(sampling.seed, sampling.request, position + offset);
+                    upload[uniforms + offset] = float_word(narrow_uniform(uniform));
+                }
+            }
         }
         propose
             .uploads
@@ -927,6 +998,55 @@ impl Engine {
         device.tile().submit(&propose.graph)?;
         Ok(slots)
     }
+}
+
+/// The bits of a float in an integer metadata field.
+const fn float_word(value: f32) -> i32 {
+    value.to_bits().cast_signed()
+}
+
+/// A uniform at the precision the walk draws with.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the walk accumulates F32 weights, so its uniform needs no more precision"
+)]
+const fn narrow_uniform(uniform: f64) -> f32 {
+    uniform as f32
+}
+
+/// The distributions of `support` the sampled `requests` drew their tokens from, by verify lane:
+/// lane `slot * block + offset` verifies the token after it.
+fn drawn_from<'a>(
+    geometry: &Geometry,
+    support: &[i32],
+    slots: usize,
+    requests: impl Iterator<Item = &'a BlockRequest>,
+) -> Result<DraftTable> {
+    let Geometry { block, top_k, .. } = *geometry;
+    let mut sampled = requests
+        .filter(|request| request.sampling.is_some())
+        .peekable();
+    if sampled.peek().is_none() {
+        return Ok(DraftTable::default());
+    }
+    let mut drafts = DraftTable::new(slots * block, top_k);
+    for request in sampled {
+        for row in request.slot * block + 1..(request.slot + 1) * block {
+            let (tokens, probabilities) =
+                support[2 * row * top_k..2 * (row + 1) * top_k].split_at(top_k);
+            // A walk that took the best candidate leaves no probabilities.
+            if probabilities.iter().all(|&word| word == 0) {
+                continue;
+            }
+            drafts.set(
+                row - 1,
+                tokens.iter().zip(probabilities).map(|(&token, &word)| {
+                    (token.cast_unsigned(), f32::from_bits(word.cast_unsigned()))
+                }),
+            )?;
+        }
+    }
+    Ok(drafts)
 }
 
 fn zeros<T: DType>(device: &CudaDevice, shape: &[usize]) -> Result<Allocation<T>> {
@@ -1067,7 +1187,7 @@ impl ProposeBuffers {
             partial_ids: zeros::<i32>(device, &[rows, top_blocks * geometry.top_k])?,
             unary: f(&[rows, geometry.top_k])?,
             candidates: zeros::<i32>(device, &[rows, geometry.top_k])?,
-            tokens: zeros::<i32>(device, &[slots, geometry.block])?,
+            drawn: zeros::<i32>(device, &[drawn_len(rows, geometry.top_k)])?,
             partials,
             mma_scratch: if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
                 Some(f(&[rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH])?)
@@ -1080,6 +1200,26 @@ impl ProposeBuffers {
                 None => None,
             },
             context: ContextSplit::new(device, geometry, slots, multiprocessors)?,
+        })
+    }
+}
+
+impl ProposeBuffers {
+    /// The token of each row.
+    fn tokens(&self) -> Result<Buffer<'_, i32>> {
+        buffer(&self.drawn)?.slice(0..self.rows).map_err(error)
+    }
+
+    /// The draws the metadata asks for and the distributions they leave.
+    fn draws(&self) -> Result<DraftDraws<'_>> {
+        let field = |field| meta_field(&self.meta, meta_range(field, self.rows, self.slots));
+        Ok(DraftDraws {
+            temperatures: field(Field::Temperatures)?,
+            top_ps: field(Field::TopPs)?,
+            uniforms: field(Field::Uniforms)?,
+            support: buffer(&self.drawn)?
+                .slice(self.rows..self.drawn.len())
+                .map_err(error)?,
         })
     }
 }
@@ -1879,13 +2019,14 @@ fn record_candidates(
                 .walk(
                     r.recording,
                     DraftWalk {
-                        tokens: buffer(&w.tokens)?,
+                        tokens: w.tokens()?,
                         candidates: buffer(&w.candidates)?,
                         unary: buffer(&w.unary)?,
                         selector,
                         predecessor: buffer(predecessor)?,
                         successor: buffer(successor)?,
                         anchors: meta_field(&w.meta, meta_range(Field::Anchors, rows, slots))?,
+                        draws: w.draws()?,
                         rows,
                         slots,
                         rank: g.rank,

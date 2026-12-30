@@ -1,4 +1,5 @@
 use super::*;
+use crate::draft::DraftTable;
 use infer_core::ErrorCode;
 
 #[test]
@@ -583,6 +584,94 @@ fn verify_one_hot_preserves_exact_marginal_distribution_and_reuses_workspace() -
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn candidates_drawn_from_a_draft_emit_the_target_distribution_and_are_kept_more_often() -> Result<()>
+{
+    let logits = [0.4, 2.2, 1.3, 0.9, -0.5, 1.7];
+    let sampling = Sampling {
+        temperature: 0.7,
+        top_k: Some(5),
+        top_p: 0.92,
+        ..Sampling::default()
+    };
+    let history = SamplingHistory::default();
+    let expected = probabilities(&logits, &sampling, history)?;
+    // The draft over- and under-weights retained tokens and proposes one the filters drop.
+    let listed = [(1u32, 0.375f32), (5, 0.125), (2, 0.375), (4, 0.125)];
+    let mut table = DraftTable::new(1, listed.len());
+    table.set(0, listed.into_iter())?;
+    let draft = table.row(0);
+    let mut scratch = SamplingWorkspace::with_capacity(logits.len())?;
+    let grid = 200u32;
+    let total = f64::from(grid * grid);
+    let mut emitted = [0.0; 6];
+    let mut kept = 0.0;
+    for (candidate, proposed) in listed {
+        let cell = f64::from(proposed) / total;
+        for a in 0..grid {
+            for c in 0..grid {
+                let uniforms = [a, c].map(|step| (f64::from(step) + 0.5) / f64::from(grid));
+                let outcome = verify_drafted(
+                    &logits,
+                    &sampling,
+                    history,
+                    candidate,
+                    draft,
+                    uniforms.into(),
+                    &mut scratch,
+                )?;
+                let token = match outcome {
+                    OneHotOutcome::Accepted => {
+                        kept += cell;
+                        candidate
+                    }
+                    OneHotOutcome::Replaced(token) => token,
+                };
+                emitted[token as usize] += cell;
+            }
+        }
+    }
+    for (token, (emitted, expected)) in emitted.iter().zip(&expected).enumerate() {
+        assert!(
+            (emitted - expected).abs() < 0.01,
+            "token {token}: emitted {emitted} vs target {expected}"
+        );
+    }
+    // Rejection sampling keeps exactly the mass both distributions share.
+    let shared: f64 = listed
+        .iter()
+        .map(|&(token, q)| f64::from(q).min(expected[token as usize]))
+        .sum();
+    assert!(
+        (kept - shared).abs() < 0.01,
+        "kept {kept} vs shared {shared}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_draft_equal_to_the_target_is_always_kept() -> Result<()> {
+    let logits = [0.0f32; 4];
+    let sampling = Sampling {
+        temperature: 1.0,
+        ..Sampling::default()
+    };
+    let mut table = DraftTable::new(2, 4);
+    table.set(1, (0..4).map(|token| (token, 0.25)))?;
+    assert!(table.row(0).is_none(), "an unset row has no distribution");
+    let outcome = verify_drafted(
+        &logits,
+        &sampling,
+        SamplingHistory::default(),
+        2,
+        table.row(1),
+        (1.0 - f64::EPSILON, 1.0 - f64::EPSILON),
+        &mut SamplingWorkspace::default(),
+    )?;
+    assert_eq!(outcome, OneHotOutcome::Accepted);
     Ok(())
 }
 

@@ -34,6 +34,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Recording;
 use infer_ir::DataflowGraph;
 use infer_kernel_api::abi::SampleRow;
+use infer_sampling::DraftTable;
 use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
 #[cfg(test)]
@@ -78,8 +79,9 @@ pub enum LaneReadout<'a> {
     /// Every task is plain greedy; select each lane's greatest logit on the device.
     PlainGreedy,
     /// Sample or verify each lane on the device with these parameters, one per graph lane from
-    /// lane zero; lanes past them are skipped. A graph without device sampling reads logits.
-    Sample(&'a [SampleRow]),
+    /// lane zero; lanes past them are skipped. The table holds the distributions verified candidates were
+    /// drawn from, if any were. A graph without device sampling reads logits.
+    Sample(&'a [SampleRow], Option<&'a DraftTable>),
 }
 
 /// Per-lane embedding overrides and the rotary coordinates they run at.

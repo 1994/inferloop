@@ -1159,7 +1159,9 @@ impl SlotDecodeGraph {
             && matches!(readout, LaneReadout::PlainGreedy)
             && self.token_readout.is_some();
         let sample_rows = match readout {
-            LaneReadout::Sample(rows) if read_logits && self.sample_readout.is_some() => Some(rows),
+            LaneReadout::Sample(rows, _) if read_logits && self.sample_readout.is_some() => {
+                Some(rows)
+            }
             _ => None,
         };
         let needs_widen =
@@ -1259,7 +1261,7 @@ impl SlotDecodeGraph {
             .sample_readout
             .as_mut()
             .ok_or_else(|| Error::invariant("slot decode sample readout"))?;
-        sample.upload(device, rows, active)?;
+        sample.upload(device, (rows, None), active)?;
         #[cfg(test)]
         count_decode_round();
         let widen = (needs_widen || sources.iter().step_by(2).any(Option::is_some))

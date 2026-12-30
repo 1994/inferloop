@@ -2,12 +2,14 @@
 use infer_core::{Error, Result};
 use infer_ir::Sampling;
 use infer_sampling::{
-    OneHotOutcome, SamplingHistory, SamplingWorkspace, sample_with_history, sampling_uniform,
-    verify_one_hot,
+    DraftDistribution, OneHotOutcome, SamplingHistory, SamplingWorkspace, sample_with_history,
+    sampling_uniform, verify_drafted,
 };
 
 /// Domain-separation salt for the stochastic speculative acceptance random stream.
 const ACCEPT_STREAM_SALT: u64 = 0x517c_c1b7_2722_0a95;
+/// Domain-separation salt for the draws a draft model takes on the device.
+const DRAFT_STREAM_SALT: u64 = 0x2545_f491_4f6c_dd1d;
 /// Domain-separation salt for the stochastic speculative residual correction random stream.
 const CORRECT_STREAM_SALT: u64 = 0x94d0_49bb_1331_11eb;
 
@@ -21,6 +23,14 @@ pub fn verification_uniforms(seed: u64, request: u64, index: usize) -> (f64, f64
         sampling_uniform(seed, request ^ ACCEPT_STREAM_SALT, index),
         sampling_uniform(seed, request ^ CORRECT_STREAM_SALT, index),
     )
+}
+
+/// The uniform a draft model draws its candidate for sequence `index` of `request` with, from a
+/// stream separated from the verification's draws: verification is exact only for candidates
+/// independent of them.
+#[must_use]
+pub fn draft_uniform(seed: u64, request: u64, index: usize) -> f64 {
+    sampling_uniform(seed, request ^ DRAFT_STREAM_SALT, index)
 }
 
 /// Where one speculating sequence's generated tokens start, and the scratch its host-side
@@ -112,7 +122,8 @@ impl SequenceSampler<'_> {
         )
     }
 
-    /// Verify one proposed candidate losslessly against `logits` at sequence `index`.
+    /// Verify one candidate, drawn from `draft` or chosen outright, losslessly against `logits`
+    /// at sequence `index`.
     ///
     /// Uses domain-separated deterministic uniforms independent of the draft stream so both
     /// greedy (`temperature == 0.0`) and stochastic (`temperature > 0.0`) sampling preserve the
@@ -125,8 +136,9 @@ impl SequenceSampler<'_> {
         index: usize,
         pending: &[u32],
         candidate: u32,
+        draft: Option<DraftDistribution<'_>>,
     ) -> Result<OneHotOutcome> {
-        verify_one_hot(
+        verify_drafted(
             logits,
             self.sampling,
             SamplingHistory {
@@ -135,6 +147,7 @@ impl SequenceSampler<'_> {
                 pending,
             },
             candidate,
+            draft,
             verification_uniforms(self.sampling.seed, self.request, index),
             self.scratch,
         )

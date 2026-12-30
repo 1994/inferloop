@@ -65,6 +65,7 @@ typedef uint32_t infer_u32;
 #define INFER_SAMPLE_STATUS_FALLBACK 3u
 #define INFER_SAMPLE_STATUS_INVALID 4u
 #define INFER_SAMPLE_RESULT_WORDS 2u
+#define INFER_SAMPLE_DRAFT_TOKENS 16u
 typedef struct RowSpan {
   infer_u32 rows;
   infer_u32 first_row;
@@ -398,5 +399,6 @@ typedef struct SampleRow {
   infer_u32 uniform_high;
   infer_u32 correction_low;
   infer_u32 correction_high;
+  infer_u32 support;
 } SampleRow;
 #endif

@@ -5,7 +5,18 @@ use crate::{
 };
 use infer_core::{RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout, Sampling, TokenBuffer};
-use infer_speculation::TargetDecisions;
+use infer_sampling::DraftLanes;
+use infer_speculation::{TargetChoices, TargetDecisions};
+
+/// A chain whose lanes the host decides from `logits`.
+fn host_lanes<'a, L: Fn(usize) -> &'a [f32]>(chain: &'a [u32], logits: L) -> TargetChoices<'a, L> {
+    TargetChoices {
+        chain,
+        drafts: DraftLanes::default(),
+        decided: TargetDecisions::Host,
+        logits,
+    }
+}
 
 fn decode_task(token: u32, position: usize, sampling: Option<Sampling>) -> ExecutionTask {
     ExecutionTask {
@@ -45,9 +56,7 @@ fn settle_greedy_full_partial_and_zero_acceptance() -> Result<()> {
     let task = decode_task(10, 5, Some(greedy_sampling()));
     let chain = [10, 20, 30];
     let lanes = [one_hot(64, 20), one_hot(64, 30), one_hot(64, 40)];
-    let verdict = session.settle(&task, &mut history, &chain, TargetDecisions::Host, |i| {
-        &lanes[i]
-    })?;
+    let verdict = session.settle(&task, &mut history, host_lanes(&chain, |i| &lanes[i]))?;
     assert_eq!(verdict.accepted, [20, 30]);
     assert_eq!(verdict.next_lane(), 2);
     assert_eq!(history, [1, 2, 3, 4, 5, 10, 20, 30]);
@@ -59,9 +68,7 @@ fn settle_greedy_full_partial_and_zero_acceptance() -> Result<()> {
     let mut history = vec![1, 2, 3];
     let task = decode_task(10, 3, Some(greedy_sampling()));
     let lanes = [one_hot(64, 20), one_hot(64, 9), one_hot(64, 40)];
-    let verdict = session.settle(&task, &mut history, &chain, TargetDecisions::Host, |i| {
-        &lanes[i]
-    })?;
+    let verdict = session.settle(&task, &mut history, host_lanes(&chain, |i| &lanes[i]))?;
     assert_eq!(verdict.accepted, [20]);
     assert_eq!(verdict.next_lane(), 1);
     assert_eq!(history, [1, 2, 3, 10, 20]);
@@ -73,9 +80,7 @@ fn settle_greedy_full_partial_and_zero_acceptance() -> Result<()> {
     let mut history = vec![1, 2];
     let task = decode_task(10, 2, Some(greedy_sampling()));
     let lanes = [one_hot(64, 7), one_hot(64, 30), one_hot(64, 40)];
-    let verdict = session.settle(&task, &mut history, &chain, TargetDecisions::Host, |i| {
-        &lanes[i]
-    })?;
+    let verdict = session.settle(&task, &mut history, host_lanes(&chain, |i| &lanes[i]))?;
     assert_eq!(verdict.accepted, [] as [u32; 0]);
     assert_eq!(verdict.next_lane(), 0);
     assert_eq!(history, [1, 2, 10]);
@@ -102,9 +107,11 @@ fn stochastic_pick_draft_token_matches_settle_acceptance() -> Result<()> {
     let chain = [7, candidate];
     let target_lanes = [one_hot(32, 12), one_hot(32, 19)];
     let mut history = history_base;
-    let verdict = session.settle(&task, &mut history, &chain, TargetDecisions::Host, |i| {
-        &target_lanes[i]
-    })?;
+    let verdict = session.settle(
+        &task,
+        &mut history,
+        host_lanes(&chain, |i| &target_lanes[i]),
+    )?;
     assert_eq!(verdict.accepted, [12]);
     assert_eq!(verdict.next_lane(), 1);
     assert_eq!(history, [1, 2, 3, 4, 7, 12]);
@@ -170,9 +177,7 @@ fn draft_candidates_enforces_alignment_capacity_cooldown_and_reset() -> Result<(
     for step in 0..8 {
         let mut history = vec![1; 4 + step];
         let task = decode_task(10, history.len(), sampling.clone());
-        let _ = session.settle(&task, &mut history, &chain, TargetDecisions::Host, |i| {
-            &miss[i]
-        })?;
+        let _ = session.settle(&task, &mut history, host_lanes(&chain, |i| &miss[i]))?;
     }
     assert!(session.adaptive().in_cooldown());
     assert_eq!(
@@ -207,9 +212,12 @@ fn settle_verify_rollback_plan_and_verified_output_cover_all_paths() -> Result<(
         Some(&mut session),
         &task,
         &mut history,
-        &chain,
-        TargetDecisions::Host,
-        |i| &lanes[i],
+        TargetChoices {
+            chain: &chain,
+            drafts: DraftLanes::default(),
+            decided: TargetDecisions::Host,
+            logits: |i| &lanes[i],
+        },
     )?;
     assert_eq!(
         transition,
@@ -239,9 +247,12 @@ fn settle_verify_rollback_plan_and_verified_output_cover_all_paths() -> Result<(
         Some(&mut session),
         &task,
         &mut history,
-        &chain,
-        TargetDecisions::Host,
-        |i| &partial_lanes[i],
+        TargetChoices {
+            chain: &chain,
+            drafts: DraftLanes::default(),
+            decided: TargetDecisions::Host,
+            logits: |i| &partial_lanes[i],
+        },
     )?;
     assert_eq!(partial.rollback_lanes, 1);
     assert_eq!(
@@ -265,9 +276,12 @@ fn settle_verify_rollback_plan_and_verified_output_cover_all_paths() -> Result<(
         Some(&mut session),
         &task,
         &mut history,
-        &chain,
-        TargetDecisions::Greedy(&greedy_tokens),
-        |_| &[],
+        TargetChoices {
+            chain: &chain,
+            drafts: DraftLanes::default(),
+            decided: TargetDecisions::Greedy(&greedy_tokens),
+            logits: |_| &[],
+        },
     )?;
     let out = verified_model_output(verdict, |_| vec![99.0]);
     assert_eq!(out.next_token, Some(7));
@@ -279,9 +293,12 @@ fn settle_verify_rollback_plan_and_verified_output_cover_all_paths() -> Result<(
         None,
         &task,
         &mut history,
-        &chain,
-        TargetDecisions::Host,
-        |i| &lanes[i],
+        TargetChoices {
+            chain: &chain,
+            drafts: DraftLanes::default(),
+            decided: TargetDecisions::Host,
+            logits: |i| &lanes[i],
+        },
     )?;
     assert_eq!(verdict.accepted, [] as [u32; 0]);
     assert_eq!(no_session.committed_tokens, 1);

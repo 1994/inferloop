@@ -148,7 +148,7 @@ fn assert_quotes_match_allocations(device: &CudaDevice, g: Geometry) -> Result<(
         .sum::<u64>()
             + block_floats
             + spine_floats;
-        let ints = [&w.meta, &w.partial_ids, &w.candidates, &w.tokens]
+        let ints = [&w.meta, &w.partial_ids, &w.candidates, &w.drawn]
             .into_iter()
             .map(bytes)
             .sum::<u64>()

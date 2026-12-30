@@ -7,7 +7,7 @@
 // Pass 1 validates the row, finds its greatest logit and histograms the top bits of every ordered
 // key. The pivot bin keeps the largest exact prefix of the sampling order (every logit at or above
 // one key) that fits SAMPLE_PREFIX. Pass 2 gathers that prefix and sums the retained weights. The
-// epilogue sorts the prefix and applies top-k, min-p, top-p and then the draw or the one-hot
+// epilogue sorts the prefix and applies top-k, min-p, top-p and then the draw or the
 // verification in host sampling's order. A decision that needs logits past the prefix reports
 // INFER_SAMPLE_STATUS_FALLBACK, so the host decides from the full row.
 //
@@ -45,6 +45,9 @@ struct SampleShared {
     int ranked_count;
     int found;
     double total;
+    // The distribution a verify row's candidate was drawn from.
+    infer_u32 draft_tokens[INFER_SAMPLE_DRAFT_TOKENS];
+    float draft_probabilities[INFER_SAMPLE_DRAFT_TOKENS];
 };
 
 __device__ __forceinline__ float sample_key_value(uint32_t key) {

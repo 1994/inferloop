@@ -1589,7 +1589,7 @@ pub(in crate::tile) fn gdn_replay_flush(
     Ok(true)
 }
 
-/// Record PDL warp-parallel greedy walk over the block-draft candidate lattice.
+/// Record PDL warp-parallel walk over the block-draft candidate lattice.
 pub(in crate::tile) fn draft_select_walk(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -1604,6 +1604,17 @@ pub(in crate::tile) fn draft_select_walk(
     {
         return Ok(false);
     }
+    let rows = walk.slots * walk.block;
+    let _ = walk
+        .draws
+        .temperatures
+        .require("draft walk temperatures", walk.slots)?;
+    let _ = walk.draws.top_ps.require("draft walk top_p", walk.slots)?;
+    let _ = walk.draws.uniforms.require("draft walk uniforms", rows)?;
+    let _ = walk
+        .draws
+        .support
+        .require("draft walk support", 2 * rows * walk.top_k)?;
     let Some(loaded) = entries(ordinal)? else {
         return Ok(false);
     };
@@ -1621,6 +1632,10 @@ pub(in crate::tile) fn draft_select_walk(
     recording.retain(walk.predecessor);
     recording.retain(walk.successor);
     recording.retain(walk.anchors);
+    recording.retain(walk.draws.temperatures);
+    recording.retain(walk.draws.top_ps);
+    recording.retain(walk.draws.uniforms);
+    recording.retain(walk.draws.support);
     recording.foreign(
         Launch {
             function: Arc::clone(function),
@@ -1634,6 +1649,10 @@ pub(in crate::tile) fn draft_select_walk(
                 Argument::buffer(walk.predecessor),
                 Argument::buffer(walk.successor),
                 Argument::buffer(walk.anchors),
+                Argument::buffer(walk.draws.temperatures),
+                Argument::buffer(walk.draws.top_ps),
+                Argument::buffer(walk.draws.uniforms),
+                Argument::buffer(walk.draws.support),
                 Argument::I32(idx(walk.slots)?),
                 Argument::I32(idx(walk.rank)?),
                 Argument::I32(idx(walk.top_k)?),

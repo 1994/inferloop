@@ -6,13 +6,20 @@
 //! decisions to per-lane tokens or [`TargetDecisions`].
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionTask, Sampling};
-use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleMode, SampleRow, SampleStatus};
-use infer_sampling::{sample, sampling_uniform};
+use infer_kernel_api::abi::{
+    SAMPLE_DRAFT_TOKENS, SAMPLE_RESULT_WORDS, SampleMode, SampleRow, SampleStatus,
+};
+use infer_sampling::{DraftTable, sample, sampling_uniform};
 use infer_speculation::{LaneDecision, TargetDecisions, verification_uniforms};
 use std::ops::Range;
 
 /// The `(token, status)` words the device sampling kernel writes per lane.
 const RESULT_WORDS: usize = SAMPLE_RESULT_WORDS as usize;
+
+/// Token ids, and then as many probabilities, in one lane's draft block.
+const DRAFT_TOKENS: usize = SAMPLE_DRAFT_TOKENS as usize;
+/// Words of one lane's draft block.
+pub const SAMPLE_DRAFT_WORDS: usize = 2 * DRAFT_TOKENS;
 
 /// How the device decides one task's lanes.
 enum Decider<'a> {
@@ -20,7 +27,7 @@ enum Decider<'a> {
     Host,
     /// Plain greedy: the greatest logit.
     Greedy(&'a Sampling),
-    /// A positive temperature without penalties: a draw, or a one-hot verification.
+    /// A positive temperature without penalties: a draw, or a verification.
     Warm(&'a Sampling),
 }
 
@@ -115,7 +122,8 @@ pub fn draft_sample_rows(
 /// Build verify rows for every lane (`slot * width + offset`), or `None` when no participant
 /// samples on the device.
 ///
-/// Candidate lanes verify with the host verifier's uniforms at their sequence index; the last
+/// Candidate lanes verify with the host verifier's uniforms at their sequence index, against the
+/// distribution `drafts` holds for them if any; the last
 /// lane draws the next token with the output stage's uniform at the task's sampling index.
 /// Plain-greedy tasks draw the greatest logit on every lane.
 ///
@@ -125,7 +133,7 @@ pub fn draft_sample_rows(
 pub fn verify_sample_rows(
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
-    candidates: &[Vec<u32>],
+    (candidates, drafts): (&[Vec<u32>], &DraftTable),
     width: usize,
     history_len: impl Fn(StateId) -> Result<usize>,
 ) -> Result<Option<Vec<SampleRow>>> {
@@ -154,6 +162,9 @@ pub fn verify_sample_rows(
                     let uniforms =
                         verification_uniforms(sampling.seed, request, position + offset + 1);
                     *row = SampleRow::verify(sampling, candidate, uniforms)?;
+                    if let Some(draft) = drafts.row(slot * width + offset) {
+                        *row = row.drawn_from(draft.iter().count())?;
+                    }
                 }
                 *bonus = draw(task, task.generated_tokens)?;
             }
@@ -223,6 +234,41 @@ pub fn pack_sample_rows_into(
     for lane in 0..total_rows {
         let row = rows.get(lane).filter(|_| active(lane)).unwrap_or(&skip);
         out.extend_from_slice(&row.words());
+    }
+    Ok(())
+}
+
+/// Pack the draft distributions of `rows` into the blocks the sampling kernel reads, reusing the
+/// capacity of `out`. Leaves `out` empty when no row was drawn from a distribution.
+///
+/// # Errors
+/// Rejects a row whose distribution `drafts` does not hold.
+pub fn pack_draft_rows_into(
+    rows: &[SampleRow],
+    drafts: &DraftTable,
+    out: &mut Vec<u32>,
+) -> Result<()> {
+    out.clear();
+    if rows.iter().all(|row| row.support == 0) {
+        return Ok(());
+    }
+    out.resize(rows.len() * SAMPLE_DRAFT_WORDS, 0);
+    for (lane, (row, block)) in rows
+        .iter()
+        .zip(out.as_chunks_mut::<SAMPLE_DRAFT_WORDS>().0)
+        .enumerate()
+    {
+        if row.support == 0 {
+            continue;
+        }
+        let draft = drafts
+            .row(lane)
+            .ok_or_else(|| Error::invariant("draft distribution of a verify row"))?;
+        let (tokens, probabilities) = block.split_at_mut(DRAFT_TOKENS);
+        for ((token, probability), listed) in tokens.iter_mut().zip(probabilities).zip(draft.iter())
+        {
+            (*token, *probability) = (listed.0, listed.1.to_bits());
+        }
     }
     Ok(())
 }

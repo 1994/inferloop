@@ -58,12 +58,19 @@ __global__ void __launch_bounds__(128, 6) gdn_replay_flush_f32(
                                  slots, key_heads, value_heads, key_run);
 }
 
-// Warp-parallel greedy walk over the DFlash2 candidate lattice (`top_k <= 16`, `rank <= 4096`).
+// Warp-parallel walk over the DFlash2 candidate lattice (`top_k <= 16`, `rank <= 4096`).
+//
+// A slot whose temperature (F32 bits) is zero takes each row's best candidate. Any other draws from
+// softmax(score / temperature) over the row's candidates, cut to the slot's top_p (F32 bits) as the
+// target's distribution will be, at the row's uniform (F32 bits). It leaves that distribution in `support`: per row, top_k candidate ids, then their F32 probability bits. A
+// row without a distribution has all probabilities zero.
 __global__ void __launch_bounds__(512, 2) draft_select_walk(
     int* __restrict__ tokens, const int* __restrict__ candidates, const float* __restrict__ unary,
     const float* __restrict__ hidden, const uint16_t* __restrict__ predecessor,
-    const uint16_t* __restrict__ successor, const int* __restrict__ anchors, int slots, int rank,
-    int top_k, int block) {
+    const uint16_t* __restrict__ successor, const int* __restrict__ anchors,
+    const int* __restrict__ temperatures, const int* __restrict__ top_ps,
+    const int* __restrict__ uniforms,
+    int* __restrict__ support, int slots, int rank, int top_k, int block) {
     await_predecessor();
     const int slot = static_cast<int>(blockIdx.x);
     if (slot >= slots) {
@@ -119,6 +126,47 @@ __global__ void __launch_bounds__(512, 2) draft_select_walk(
                 if (s_score[k] > best) {
                     best = s_score[k];
                     token = s_cand[k];
+                }
+            }
+            const float temperature = __int_as_float(temperatures[slot]);
+            float total = 0.0f;
+            if (temperature > 0.0f) {
+                for (int k = 0; k < top_k; ++k) {
+                    s_score[k] = expf((s_score[k] - best) / temperature);
+                    total += s_score[k];
+                }
+            }
+            // Keep the best candidates up to the one whose mass reaches top_p.
+            const float nucleus = __int_as_float(top_ps[slot]) * total;
+            unsigned kept = 0u;
+            float retained = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                float better = 0.0f;
+                for (int other = 0; other < top_k; ++other) {
+                    if (s_score[other] > s_score[k] || (s_score[other] == s_score[k] && other < k)) {
+                        better += s_score[other];
+                    }
+                }
+                if (better < nucleus) {
+                    kept |= 1u << k;
+                    retained += s_score[k];
+                }
+            }
+            total = retained;
+            // A score that is not finite leaves no distribution, and the best candidate stands.
+            const bool drawn = total > 0.0f && total <= 3.0e38f;
+            const float threshold = __int_as_float(uniforms[row]) * total;
+            float cumulative = 0.0f;
+            bool open = drawn;
+            int* listed = support + static_cast<int64_t>(row) * 2 * top_k;
+            for (int k = 0; k < top_k; ++k) {
+                const float probability = drawn && ((kept >> k) & 1u) != 0u ? s_score[k] / total : 0.0f;
+                listed[k] = s_cand[k];
+                listed[top_k + k] = __float_as_int(probability);
+                if (open && probability > 0.0f) {
+                    token = s_cand[k];
+                    cumulative += s_score[k];
+                    open = !(threshold < cumulative);
                 }
             }
             tokens[slot * block + step] = token;

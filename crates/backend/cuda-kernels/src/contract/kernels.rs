@@ -2114,7 +2114,8 @@ pub trait Sampling: Send + Sync {
     }
 
     /// Decide each `[rows, vocabulary]` logits row by its parameter row: draw a token, or verify
-    /// a speculative candidate. `params` holds one kernel-ABI `SampleRow` block per row and
+    /// a speculative candidate. `params` holds one kernel-ABI `SampleRow` block per row, `drafts`
+    /// the block of token ids and probabilities of a row with `support`, and
     /// `output` one `(token, status)` word pair per row, both from row `plan.offset`. Rows whose
     /// mode is skip leave their output untouched.
     /// # Errors
@@ -2123,11 +2124,11 @@ pub trait Sampling: Send + Sync {
         &self,
         recording: &Recording<'_>,
         plan: &SamplePlan,
-        params: Buffer<'_, u32>,
+        (params, drafts): (Buffer<'_, u32>, Buffer<'_, u32>),
         logits: Buffer<'_, f32>,
         output: Buffer<'_, u32>,
     ) -> Result<()> {
-        let _ = (recording, plan, params, logits, output);
+        let _ = (recording, plan, params, drafts, logits, output);
         Err(unsupported("Sampling::sample_rows"))
     }
 }

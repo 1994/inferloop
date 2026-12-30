@@ -52,9 +52,9 @@ pub use replay::{
     select_batched_decode_indices, select_dispatch, task_token_reach,
 };
 pub use sampling::{
-    decode_sample_decisions, decode_sample_decisions_into, decode_sample_rows, device_sample_token,
-    draft_sample_rows, greedy_argmax, pack_sample_rows_into, verify_sample_rows,
-    verify_target_decisions,
+    SAMPLE_DRAFT_WORDS, decode_sample_decisions, decode_sample_decisions_into, decode_sample_rows,
+    device_sample_token, draft_sample_rows, greedy_argmax, pack_draft_rows_into,
+    pack_sample_rows_into, verify_sample_rows, verify_target_decisions,
 };
 pub use sequence::{CachedPrefix, PendingPrefix, SequenceState};
 pub use speculation::{

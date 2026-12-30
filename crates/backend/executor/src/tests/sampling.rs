@@ -1,12 +1,12 @@
 use crate::{
-    decode_sample_decisions, decode_sample_decisions_into, decode_sample_rows, device_sample_token,
-    draft_sample_rows, greedy_argmax, pack_sample_rows_into, verify_sample_rows,
-    verify_target_decisions,
+    SAMPLE_DRAFT_WORDS, decode_sample_decisions, decode_sample_decisions_into, decode_sample_rows,
+    device_sample_token, draft_sample_rows, greedy_argmax, pack_draft_rows_into,
+    pack_sample_rows_into, verify_sample_rows, verify_target_decisions,
 };
 use infer_core::{Error, RequestId, Result, StageId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
 use infer_kernel_api::abi::{SampleMode, SampleRow, SampleStatus};
-use infer_sampling::sampling_uniform;
+use infer_sampling::{DraftTable, sampling_uniform};
 use infer_speculation::{LaneDecision, TargetDecisions, verification_uniforms};
 
 fn decode_task(
@@ -152,13 +152,22 @@ fn verify_sample_rows_encodes_verify_and_bonus_lanes_and_rejects_empty_chain() -
     let participants = [(0, 0), (1, 2), (2, 1)];
     let candidates = vec![vec![10, 20, 30], vec![11, 21, 31], vec![12, 22]];
     let width = 3;
-    let rows = verify_sample_rows(&tasks, &participants, &candidates, width, |state| {
-        Ok(match state.get() {
-            1 => 12,
-            2 => 30,
-            _ => 15,
-        })
-    })?
+    // Only slot 2's first candidate was drawn; the second was chosen outright.
+    let mut drafts = DraftTable::new(3 * width, 2);
+    drafts.set(2 * width, [(21, 0.75), (9, 0.25)].into_iter())?;
+    let rows = verify_sample_rows(
+        &tasks,
+        &participants,
+        (&candidates, &drafts),
+        width,
+        |state| {
+            Ok(match state.get() {
+                1 => 12,
+                2 => 30,
+                _ => 15,
+            })
+        },
+    )?
     .ok_or_else(|| Error::invariant("expected verify sample rows"))?;
     assert_eq!(rows.len(), 3 * width);
 
@@ -178,6 +187,7 @@ fn verify_sample_rows_encodes_verify_and_bonus_lanes_and_rejects_empty_chain() -
         let (acc, corr) = verification_uniforms(55, 2, 30 + offset + 1);
         assert_eq!(row.mode, SampleMode::Verify.code());
         assert_eq!(row.candidate, candidate);
+        assert_eq!(row.support, if offset == 0 { 2 } else { 0 });
         assert_eq!((row.uniform_low, row.uniform_high), f64_words(acc));
         assert_eq!((row.correction_low, row.correction_high), f64_words(corr));
     }
@@ -188,10 +198,27 @@ fn verify_sample_rows_encodes_verify_and_bonus_lanes_and_rejects_empty_chain() -
         f64_words(sampling_uniform(55, 2, 7))
     );
 
+    let mut blocks = Vec::new();
+    pack_draft_rows_into(&rows, &drafts, &mut blocks)?;
+    assert_eq!(blocks.len(), rows.len() * SAMPLE_DRAFT_WORDS);
+    let (tokens, probabilities) =
+        blocks[base * SAMPLE_DRAFT_WORDS..][..SAMPLE_DRAFT_WORDS].split_at(SAMPLE_DRAFT_WORDS / 2);
+    assert_eq!(tokens[..2], [21, 9]);
+    assert_eq!(probabilities[..2], [0.75_f32.to_bits(), 0.25_f32.to_bits()]);
+    pack_draft_rows_into(&rows[..base], &drafts, &mut blocks)?;
+    assert!(blocks.is_empty(), "no lane was drawn from a distribution");
+
     // Empty chain for a warm participant fails cleanly.
     let empty_chain = vec![vec![10], vec![]];
     assert!(
-        verify_sample_rows(&tasks[..2], &[(0, 0), (1, 1)], &empty_chain, 2, |_| Ok(4)).is_err()
+        verify_sample_rows(
+            &tasks[..2],
+            &[(0, 0), (1, 1)],
+            (&empty_chain, &DraftTable::default()),
+            2,
+            |_| Ok(4)
+        )
+        .is_err()
     );
     Ok(())
 }

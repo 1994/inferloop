@@ -3,7 +3,7 @@ use super::head;
 use super::weights::{DraftWeights, Geometry};
 use super::{
     DRAFT_MMA_SPLIT_SCRATCH_WIDTH, KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS,
-    TOP_BLOCK, context_parts, context_rows, exact_topk_id_elements, split_plan,
+    TOP_BLOCK, context_parts, context_rows, drawn_len, exact_topk_id_elements, split_plan,
 };
 use crate::resident::planning::draft_quote::DraftQuote;
 use infer_core::{Error, Result};
@@ -194,7 +194,7 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
         vec![rows, g.vocabulary],
         vec![BUFFER_PAIR, rows, candidates],
         vec![BUFFER_PAIR, rows, g.top_k],
-        vec![rows],
+        vec![drawn_len(rows, g.top_k)],
     ])?;
     let variant_bytes = if let Some(ds) = g.spine {
         let steps = g

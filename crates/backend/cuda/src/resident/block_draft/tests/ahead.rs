@@ -1,8 +1,18 @@
 //! When a pass drafted before its step was scheduled serves the requests that arrive.
-use super::super::{Ahead, BlockRequest};
+use super::super::{Ahead, BlockRequest, BlockSampling};
 
 fn requests(slots: usize) -> Vec<BlockRequest> {
-    (0..slots).map(|slot| (slot, slot, 7, 100)).collect()
+    (0..slots).map(|slot| request(slot, 7, 100)).collect()
+}
+
+const fn request(slot: usize, anchor: u32, position: usize) -> BlockRequest {
+    BlockRequest {
+        slot,
+        ring: slot,
+        anchor,
+        position,
+        sampling: None,
+    }
 }
 
 fn ahead(requests: Vec<BlockRequest>) -> Ahead {
@@ -30,8 +40,23 @@ fn one_new_sequence_among_many_waits_a_step_and_among_few_does_not() {
 #[test]
 fn a_block_from_another_token_or_position_is_drafted_anew() {
     let pass = ahead(requests(1));
-    assert!(!pass.serves(&[(0, 0, 8, 100)]));
-    assert!(!pass.serves(&[(0, 0, 7, 101)]));
+    assert!(!pass.serves(&[request(0, 8, 100)]));
+    assert!(!pass.serves(&[request(0, 7, 101)]));
+}
+
+#[test]
+fn a_greedy_block_does_not_serve_a_sampled_request() {
+    let pass = ahead(requests(1));
+    let sampled = BlockRequest {
+        sampling: Some(BlockSampling {
+            temperature: 1.0,
+            top_p: 1.0,
+            seed: 0,
+            request: 1,
+        }),
+        ..request(0, 7, 100)
+    };
+    assert!(!pass.serves(&[sampled]));
 }
 
 #[test]
