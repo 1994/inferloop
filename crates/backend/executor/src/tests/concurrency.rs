@@ -183,3 +183,12 @@ fn states_are_bounded_by_the_slots_their_own_reservations_leave() -> Result<()> 
     assert_eq!(widest_self_funded(0, beside(1000))?, 0);
     Ok(())
 }
+
+#[test]
+fn a_reserve_holds_whole_snapshots_or_nothing() {
+    // The device allows less than one snapshot: keeping it would only shrink the pool.
+    assert_eq!(prefix_reserve((90, 100), 1_000, true, |_| Some((4, 1))), 0);
+    // Three snapshots leave no pool at all, one does.
+    let shape = |funding: u64| (funding >= 850).then_some((2, 1));
+    assert_eq!(prefix_reserve((300, 100), 1_000, true, shape), 100);
+}

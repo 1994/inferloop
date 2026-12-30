@@ -269,7 +269,8 @@ pub fn prefix_reserve(
     long: bool,
     shape: impl Fn(u64) -> Option<(usize, usize)>,
 ) -> u64 {
-    if target == 0 || target >= funding {
+    // Less than one snapshot holds none.
+    if target == 0 || target < snapshot || target >= funding {
         return 0;
     }
     let Some(full) = shape(funding) else {
@@ -284,15 +285,13 @@ pub fn prefix_reserve(
         if planned == Some(full) || (long && reserve <= working && planned.is_some()) {
             return reserve;
         }
-        let floor = if reserve > working {
-            working
+        reserve = if reserve > working {
+            (reserve / 2).max(working)
+        } else if reserve > snapshot {
+            snapshot
         } else {
-            snapshot.min(target)
-        };
-        if reserve <= floor {
             return 0;
-        }
-        reserve = (reserve / 2).max(floor);
+        };
     }
 }
 

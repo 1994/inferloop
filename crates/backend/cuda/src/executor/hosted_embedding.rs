@@ -67,6 +67,8 @@ pub(super) fn fund_slots(
         return Ok(fund(budget, slots));
     }
     match loaded.move_embedding_to_host() {
+        // A program built earlier still holds the device copy: nothing was freed to fund slots.
+        Ok(0) => Ok(fund(budget, slots)),
         Ok(freed) => {
             tracing::info!(target: "infer::executor", slots, widened, freed_bytes = freed,
                 "token embedding moved to host RAM to fund more slots");
@@ -89,18 +91,25 @@ fn funded_slots(
     maximum_states: usize,
 ) -> Result<usize> {
     let scratch = loaded.shared_scratch_bytes()?;
-    let states = widest_self_funded(maximum_states.min(MAX_POOL_SLOTS), |states| {
+    let pooling = Drafter::pooling_of(loaded);
+    let maximum = maximum_states.min(MAX_POOL_SLOTS);
+    let slots_beside = |states| {
         let rings = loaded.draft_ring_bytes(states)?;
         if budget <= rings {
             return Ok(0);
         }
         let envelope = pooled_envelope(physical.saturating_sub(rings), budget - rings, 0, scratch);
-        let slots = (loaded.model().max_sequence, states);
-        let plan = widest_funded(loaded, Drafter::pooling_of(loaded), slots, envelope, 0)?;
+        let slots = (loaded.slot_capacity(), states);
+        let plan = widest_funded(loaded, pooling, slots, envelope, 0)?;
         Ok(plan.map_or(0, |plan| plan.quote.width))
-    })?;
+    };
+    // States need no slot each unless the draft runs only in the pool.
+    if !pooling.requires_pool() {
+        return slots_beside(maximum);
+    }
+    let states = widest_self_funded(maximum, slots_beside)?;
     // The pool's own ladder: free memory differs a little between loads, tuned widths must not.
-    let laddered = states < maximum_states.min(MAX_POOL_SLOTS) && states > POOL_WIDTH_STEP;
+    let laddered = states < maximum && states > POOL_WIDTH_STEP;
     Ok(if laddered {
         states - states % POOL_WIDTH_STEP
     } else {
