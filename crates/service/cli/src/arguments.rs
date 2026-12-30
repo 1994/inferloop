@@ -82,11 +82,11 @@ pub struct Cli {
     /// model support it, whatever the speculation depth; naming one turns off automatic MTP.
     #[arg(long, global = true, value_enum)]
     pub(super) cuda_attention_profile: Option<backend::CudaAttentionProfile>,
-    /// KV cache storage: `f32`, `f16`, `bf16`, `fp8` or `nvfp4` (the last two need the checkpoint's
-    /// static scales). Omitted, an NVFP4 checkpoint served natively on CUDA stores `nvfp4` when its
-    /// attention supports it. Otherwise it resolves as vLLM's `auto`: the checkpoint's declaration
-    /// (GGUF packages declare `f16`), else the model's dtype on CUDA (`f16` for an F16 checkpoint,
-    /// else `bf16`) and `f32` on Metal. A backend that cannot store it fails to load.
+    /// KV cache storage: `f32`, `f16`, `bf16`, `fp8` or `nvfp4`; the last two use the checkpoint's
+    /// static scales when it has them. Omitted, CUDA follows the weights: an NVFP4 checkpoint
+    /// stores `nvfp4` and an FP8 one `fp8`. Otherwise it resolves as vLLM's `auto`: the
+    /// checkpoint's declaration (GGUF packages declare `f16`), else the model's dtype on CUDA
+    /// (`f16` for an F16 checkpoint, else `bf16`) and `f32` on Metal.
     #[arg(long, global = true, value_name = "DTYPE")]
     pub(super) kv_cache_dtype: Option<infer_ir::KvCacheEncoding>,
     /// Re-encode the large projections a checkpoint keeps in floating point while loading (CUDA).

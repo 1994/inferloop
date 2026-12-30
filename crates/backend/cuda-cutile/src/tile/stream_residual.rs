@@ -35,11 +35,20 @@ const QSA_FATBIN: &[u8] = embedded::FLASHINFER_QSA;
 const QSA_HEAD_DIM: usize = 256;
 const QSA_FI_THREADS: u32 = 128;
 const QSA_FI_HELPER_THREADS: u32 = 256;
+const QSA_SMEM_NVFP4_BYTES: u32 = 47_616;
 const QSA_SMEM_FP8_BYTES: u32 = 80_384;
 const QSA_SMEM_BF16_BYTES: u32 = 75_264;
+const QSA_TILE_TOKENS_NVFP4: usize = 64;
 const QSA_TILE_TOKENS_FP8: usize = 64;
 const QSA_TILE_TOKENS_BF16: usize = 32;
 const QSA_PARAMS_BYTES: usize = 240;
+/// One head's NVFP4 KV row at the QSA head width: two E2M1 codes per byte, then one scale byte
+/// per sixteen values.
+const QSA_NVFP4_CODE_BYTES: u64 = 128;
+const QSA_NVFP4_ROW_BYTES: usize = 144;
+/// Strides that address a KV row: page, token and head.
+const QSA_KV_STRIDES: usize = 3;
+const QSA_NVFP4_SYMBOL: &str = "_ZN10flashinfer16qsa_sparse_paged26SparsePagedAttentionKernelILNS0_8KvFormatE0EEEvNS0_6ParamsE";
 const QSA_FP8_SYMBOL: &str = "_ZN10flashinfer16qsa_sparse_paged26SparsePagedAttentionKernelILNS0_8KvFormatE1EEEvNS0_6ParamsE";
 const QSA_BF16_SYMBOL: &str = "_ZN10flashinfer16qsa_sparse_paged26SparsePagedAttentionKernelILNS0_8KvFormatE2EEEvNS0_6ParamsE";
 /// Threads per block for elementwise launches.
@@ -53,7 +62,7 @@ const VEC4: usize = 4;
 /// The null length header with which the shared QSA kernels attend every chunk sparsely.
 const NO_CAUSAL_HEADER: Argument = Argument::Address(0);
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 34] = [
+const ENTRIES: [&str; 35] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
@@ -88,6 +97,7 @@ const ENTRIES: [&str; 34] = [
     "qsa_attend_f16",
     "qsa_attend_bf16",
     "qsa_attend_fp8",
+    "qsa_attend_nvfp4",
 ];
 /// Warps per CTA in `qsa_attend_*` (matches `QSA_ATTEND_WARPS` in `hyper_ops.cu`).
 const QSA_ATTEND_WARPS: u32 = 4;
@@ -138,6 +148,7 @@ fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
 
 struct QsaEntries {
     prepare: Arc<Function>,
+    nvfp4: Arc<Function>,
     fp8: Arc<Function>,
     bf16: Arc<Function>,
     merge: Arc<Function>,
@@ -150,6 +161,7 @@ fn load_qsa_module(ordinal: usize) -> Result<Option<Arc<QsaEntries>>> {
     };
     Ok(Some(Arc::new(QsaEntries {
         prepare: module.function("fi_qsa_prepare_input")?,
+        nvfp4: module.function_with_shared_memory(QSA_NVFP4_SYMBOL, QSA_SMEM_NVFP4_BYTES)?,
         fp8: module.function_with_shared_memory(QSA_FP8_SYMBOL, QSA_SMEM_FP8_BYTES)?,
         bf16: module.function_with_shared_memory(QSA_BF16_SYMBOL, QSA_SMEM_BF16_BYTES)?,
         merge: module.function("fi_qsa_merge_f32")?,
@@ -964,11 +976,11 @@ impl TileStreamResidual {
                 Argument::buffer(keys),
                 Argument::buffer(values),
             ),
-            KvBuffers::NvFp4 { .. } => {
-                return Err(Error::unsupported(
-                    "sparse QSA attention reads F32, F16, BF16 or FP8 KV, not NVFP4",
-                ));
-            }
+            KvBuffers::NvFp4 { keys, values } => (
+                "qsa_attend_nvfp4",
+                Argument::buffer(keys),
+                Argument::buffer(values),
+            ),
         };
         self.record(
             recording,
@@ -1004,6 +1016,69 @@ impl TileStreamResidual {
     }
 }
 
+/// How the attend kernel of one KV format launches.
+struct QsaFormat<'a> {
+    attend: &'a Arc<Function>,
+    /// Bytes of one head's KV row.
+    row_bytes: usize,
+    /// Selected tokens one tile holds.
+    tile_tokens: usize,
+    smem_bytes: u32,
+    /// Whether the KV head is grid x: NVFP4 heads share scale sectors, so they launch together.
+    heads_first: bool,
+}
+
+impl QsaFormat<'_> {
+    fn grid(&self, plan: SparseAttentionPlan, splits: usize) -> Result<(u32, u32, u32)> {
+        let u32_of = |v: usize| u32::try_from(v).map_err(|_| Error::invalid("qsa grid overflow"));
+        let (rows, heads) = (u32_of(plan.rows)?, u32_of(plan.kv_heads)?);
+        let (x, y) = if self.heads_first {
+            (heads, rows)
+        } else {
+            (rows, heads)
+        };
+        // CUDA launches at most 65,535 blocks along y and z.
+        if y > u32::from(u16::MAX) || splits > usize::from(u16::MAX) {
+            return Err(Error::invalid("qsa grid exceeds the launch limit"));
+        }
+        Ok((x, y, u32_of(splits)?))
+    }
+}
+
+fn qsa_format<'a>(
+    buffers: &SparseAttentionBuffers<'_>,
+    entries: &'a QsaEntries,
+) -> Result<QsaFormat<'a>> {
+    Ok(match buffers.cache.buffers {
+        KvBuffers::NvFp4 { .. } => QsaFormat {
+            attend: &entries.nvfp4,
+            row_bytes: QSA_NVFP4_ROW_BYTES,
+            tile_tokens: QSA_TILE_TOKENS_NVFP4,
+            smem_bytes: QSA_SMEM_NVFP4_BYTES,
+            heads_first: true,
+        },
+        KvBuffers::Fp8 { .. } => QsaFormat {
+            attend: &entries.fp8,
+            row_bytes: QSA_HEAD_DIM,
+            tile_tokens: QSA_TILE_TOKENS_FP8,
+            smem_bytes: QSA_SMEM_FP8_BYTES,
+            heads_first: false,
+        },
+        KvBuffers::Bf16 { .. } => QsaFormat {
+            attend: &entries.bf16,
+            row_bytes: QSA_HEAD_DIM * size_of::<u16>(),
+            tile_tokens: QSA_TILE_TOKENS_BF16,
+            smem_bytes: QSA_SMEM_BF16_BYTES,
+            heads_first: false,
+        },
+        KvBuffers::F32 { .. } | KvBuffers::F16 { .. } => {
+            return Err(Error::unsupported(
+                "FlashInfer QSA supports NVFP4, FP8 and BF16 KV only",
+            ));
+        }
+    })
+}
+
 fn record_flashinfer_qsa(
     recording: &Recording<'_>,
     plan: SparseAttentionPlan,
@@ -1013,26 +1088,8 @@ fn record_flashinfer_qsa(
     entries: &QsaEntries,
 ) -> Result<()> {
     let u32_of = |v: usize| u32::try_from(v).map_err(|_| Error::invalid("qsa grid overflow"));
-    let (elem_bytes, tile_tokens, smem_bytes, attend_fn) = match buffers.cache.buffers {
-        KvBuffers::Fp8 { .. } => (
-            1usize,
-            QSA_TILE_TOKENS_FP8,
-            QSA_SMEM_FP8_BYTES,
-            &entries.fp8,
-        ),
-        KvBuffers::Bf16 { .. } => (
-            2usize,
-            QSA_TILE_TOKENS_BF16,
-            QSA_SMEM_BF16_BYTES,
-            &entries.bf16,
-        ),
-        _ => {
-            return Err(Error::unsupported(
-                "FlashInfer QSA supports FP8 and BF16 KV only",
-            ));
-        }
-    };
-    let num_tiles = qsa.topk_tokens.div_ceil(tile_tokens).max(1);
+    let format = qsa_format(buffers, entries)?;
+    let num_tiles = qsa.topk_tokens.div_ceil(format.tile_tokens).max(1);
     let num_splits =
         qsa_splits(entries.multiprocessors, plan.rows, plan.kv_heads).min(num_tiles.max(2));
     if !qsa.holds(&plan, num_splits) {
@@ -1068,22 +1125,24 @@ fn record_flashinfer_qsa(
         vec![Arc::clone(&entries.prepare) as Owner],
     )?;
     let params = encode_qsa_params(
-        plan, buffers, qsa, cache_rows, elem_bytes, num_tiles, num_splits,
+        plan,
+        buffers,
+        qsa,
+        cache_rows,
+        format.row_bytes,
+        num_tiles,
+        num_splits,
     )?;
     recording.foreign(
         QsaLaunch {
-            function: Arc::clone(attend_fn),
-            grid: (
-                u32_of(plan.rows)?,
-                u32_of(plan.kv_heads)?,
-                u32_of(num_splits)?,
-            ),
+            function: Arc::clone(format.attend),
+            grid: format.grid(plan, num_splits)?,
             threads: (QSA_FI_THREADS, 1, 1),
-            shared_mem_bytes: smem_bytes,
+            shared_mem_bytes: format.smem_bytes,
             arguments: Vec::new(),
             struct_arg: Some(params),
         },
-        vec![Arc::clone(attend_fn) as Owner],
+        vec![Arc::clone(format.attend) as Owner],
     )?;
     recording.foreign(
         QsaLaunch {
@@ -1113,19 +1172,34 @@ fn encode_qsa_params(
     buffers: &SparseAttentionBuffers<'_>,
     qsa: &SparseQsaScratch<'_>,
     cache_rows: usize,
-    elem_bytes: usize,
+    row_bytes: usize,
     num_tiles: usize,
     num_splits: usize,
 ) -> Result<Vec<u8>> {
     let i64_of = |v: usize| i64::try_from(v).map_err(|_| Error::invalid("qsa stride overflow"));
     let [k_addr, v_addr] = buffers.cache.buffers.addresses();
+    // An NVFP4 row holds its block scales behind its codes, so both share every stride.
+    let nvfp4 = matches!(buffers.cache.buffers, KvBuffers::NvFp4 { .. });
+    let scales_of = |data: u64| {
+        if nvfp4 {
+            data + QSA_NVFP4_CODE_BYTES
+        } else {
+            0
+        }
+    };
+    let strides = [
+        i64_of(plan.kv_block * row_bytes)?,
+        i64_of(row_bytes)?,
+        i64_of(cache_rows * row_bytes)?,
+    ];
+    let scale_strides = if nvfp4 { strides } else { [0; QSA_KV_STRIDES] };
     let mut out = Vec::with_capacity(QSA_PARAMS_BYTES);
     for word in [
         qsa.q_bf16.address(),
         k_addr,
         v_addr,
-        0,
-        0,
+        scales_of(k_addr),
+        scales_of(v_addr),
         qsa.indices.address(),
         buffers.table.address(),
         qsa.token_to_req.address(),
@@ -1139,12 +1213,12 @@ fn encode_qsa_params(
     for stride in [
         i64_of(plan.query_heads * QSA_HEAD_DIM)?,
         i64_of(QSA_HEAD_DIM)?,
-        i64_of(plan.kv_block * QSA_HEAD_DIM * elem_bytes)?,
-        i64_of(QSA_HEAD_DIM * elem_bytes)?,
-        i64_of(cache_rows * QSA_HEAD_DIM * elem_bytes)?,
-        0,
-        0,
-        0,
+        strides[0],
+        strides[1],
+        strides[2],
+        scale_strides[0],
+        scale_strides[1],
+        scale_strides[2],
         i64_of(qsa.topk_tokens + 1)?,
         i64_of(buffers.table_width(&plan))?,
         0,

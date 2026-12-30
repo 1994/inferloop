@@ -236,6 +236,16 @@ impl DimSet {
                 Self::MultipleOf(step) => value.is_multiple_of(step),
             }
     }
+
+    /// Whether the set holds a positive value and only positive ones.
+    fn well_formed(self) -> bool {
+        match self {
+            Self::OneOf(values) => !values.is_empty() && !values.contains(&0),
+            Self::UpTo(bound) | Self::AtLeast(bound) | Self::MultipleOf(bound) => bound > 0,
+            Self::Range { min, max } => min > 0 && min <= max,
+            Self::Any => true,
+        }
+    }
 }
 
 /// Shapes a cell accepts. Launch geometry (tiles, grids) stays inside the implementation;
@@ -290,12 +300,7 @@ impl CellGeometry {
             self.page_tokens,
         ]
         .into_iter()
-        .all(|set| match set {
-            DimSet::OneOf(values) => !values.is_empty() && !values.contains(&0),
-            DimSet::UpTo(bound) | DimSet::AtLeast(bound) | DimSet::MultipleOf(bound) => bound > 0,
-            DimSet::Range { min, max } => min > 0 && min <= max,
-            DimSet::Any => true,
-        })
+        .all(DimSet::well_formed)
     }
 }
 
@@ -443,6 +448,8 @@ pub struct KernelCell {
     phases: Phases,
     profiles: &'static [NumericProfile],
     kv: &'static [KvCacheEncoding],
+    /// Head widths one KV encoding is limited to, when its rows need more than the geometry says.
+    kv_heads: Option<(KvCacheEncoding, DimSet)>,
     geometry: CellGeometry,
     requires: CellRequirements,
     artifact: Option<&'static str>,
@@ -468,6 +475,7 @@ impl KernelCell {
             phases: Phases(0),
             profiles: &[],
             kv: &[],
+            kv_heads: None,
             geometry: CellGeometry::ANY,
             requires,
             artifact: None,
@@ -489,6 +497,16 @@ impl KernelCell {
     #[must_use]
     pub const fn reads_kv(self, kv: &'static [KvCacheEncoding]) -> Self {
         Self { kv, ..self }
+    }
+
+    /// Limit one encoding to `head_dims`: a block-quantized row packs only some widths into whole
+    /// words. The other encodings keep the cell's geometry.
+    #[must_use]
+    pub const fn limits_kv(self, encoding: KvCacheEncoding, head_dims: DimSet) -> Self {
+        Self {
+            kv_heads: Some((encoding, head_dims)),
+            ..self
+        }
     }
 
     /// Shapes the cell accepts; the default accepts every shape.
@@ -549,6 +567,21 @@ impl KernelCell {
     #[must_use]
     pub const fn kv(&self) -> &'static [KvCacheEncoding] {
         self.kv
+    }
+
+    /// Whether the cell reads `encoding` rows of `head_dim` values.
+    #[must_use]
+    pub fn reads_kv_heads(&self, encoding: KvCacheEncoding, head_dim: usize) -> bool {
+        self.kv.contains(&encoding)
+            && self
+                .kv_heads
+                .is_none_or(|(limited, dims)| limited != encoding || dims.contains(head_dim))
+    }
+
+    /// Whether a per-encoding limit, if any, names an encoding the cell reads and a usable set.
+    pub(super) fn kv_heads_well_formed(&self) -> bool {
+        self.kv_heads
+            .is_none_or(|(encoding, dims)| self.kv.contains(&encoding) && dims.well_formed())
     }
 
     #[must_use]

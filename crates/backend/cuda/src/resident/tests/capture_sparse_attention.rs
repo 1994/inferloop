@@ -42,6 +42,15 @@ const MAX_ABS_ERR_F16: f32 = 2e-3;
 const MAX_ABS_ERR_BF16: f32 = 2e-2;
 /// Half-ULP E4M3 rounding bound at magnitude ~1.5 (3 mantissa bits => 6.25% max relative step).
 const MAX_ABS_ERR_FP8: f32 = 0.10;
+/// NVFP4 is compared with a reference that attends the same quantized rows, so only arithmetic
+/// error remains.
+const MAX_ABS_ERR_NVFP4: f32 = 1e-3;
+/// Values one NVFP4 scale covers.
+const NVFP4_BLOCK: usize = 16;
+/// E2M1 magnitudes; a code's position decides ties, which go to the even one.
+const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+/// Mantissa steps between two powers of two of a UE4M3 scale.
+const UE4M3_STEPS: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug)]
 enum KvMode {
@@ -49,6 +58,7 @@ enum KvMode {
     F16,
     Bf16,
     Fp8,
+    NvFp4,
 }
 
 fn synth(len: usize, seed: usize) -> Vec<f32> {
@@ -60,6 +70,30 @@ fn synth(len: usize, seed: usize) -> Vec<f32> {
             (f32::from(bucket) - 99.0) * 0.015
         })
         .collect()
+}
+
+/// `row` as an NVFP4 cache with unit global scale returns it, computed from the format's
+/// definition: each block's largest magnitude maps to 6 through a rounded E4M3 scale.
+fn nvfp4_round_trip(row: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(row.len());
+    for block in row.chunks(NVFP4_BLOCK) {
+        let raw = block.iter().fold(0.0_f32, |max, v| max.max(v.abs())) / E2M1[7];
+        let step = raw.log2().floor().exp2() / UE4M3_STEPS;
+        let scale = (raw / step).round_ties_even() * step;
+        out.extend(block.iter().map(|&value| {
+            let target = value.abs() / scale;
+            let mut best = (f32::INFINITY, 0.0);
+            for (code, &magnitude) in E2M1.iter().enumerate() {
+                let distance = (magnitude - target).abs();
+                let even_tie = distance.total_cmp(&best.0).is_eq() && code % 2 == 0;
+                if distance < best.0 || even_tie {
+                    best = (distance, magnitude);
+                }
+            }
+            (best.1 * scale).copysign(value)
+        }));
+    }
+    out
 }
 
 fn sparse_op() -> TensorOp {
@@ -128,7 +162,8 @@ impl SequenceInputs {
         }
     }
 
-    fn cpu_reference(&self) -> Result<Vec<Vec<f32>>> {
+    /// Scalar outputs of every step, attending cached rows as `stored` returns them.
+    fn cpu_reference(&self, stored: fn(&[f32]) -> Vec<f32>) -> Result<Vec<Vec<f32>>> {
         let op = sparse_op();
         let mut kv_state = PhysicalTensor::Kv {
             keys: PagedRows::new(KV_HEADS * HEAD_DIM, KV_BLOCK_TOKENS, CAPACITY)?,
@@ -137,10 +172,11 @@ impl SequenceInputs {
         let mut idx_state = SparseIndexReference::default();
         let mut outputs = Vec::with_capacity(TOTAL_STEPS);
         for t in 0..TOTAL_STEPS {
+            let (keys, values) = (stored(&self.k[t]), stored(&self.v[t]));
             let inputs: [&[f32]; 6] = [
                 &self.q[t],
-                &self.k[t],
-                &self.v[t],
+                &keys,
+                &values,
                 &self.q_idx[t],
                 &self.k_raw[t],
                 &self.k_norm_weight,
@@ -225,6 +261,10 @@ impl GpuFixture {
             KvMode::Fp8 => (
                 Some(NarrowState::Fp8(KvState::zeros(device, layout)?)),
                 [1.5 / 448.0, 1.5 / 448.0],
+            ),
+            KvMode::NvFp4 => (
+                Some(NarrowState::NvFp4(KvState::zeros(device, layout)?)),
+                [1.0, 1.0],
             ),
         };
         Ok(Self {
@@ -391,19 +431,25 @@ fn cuda_sparse_attention_matches_scalar_reference_across_prefill_decode_and_pagi
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let inputs = SequenceInputs::build();
-    let expected = inputs.cpu_reference()?;
+    let exact = inputs.cpu_reference(<[f32]>::to_vec)?;
+    let nvfp4 = inputs.cpu_reference(nvfp4_round_trip)?;
     for (mode, tol) in [
         (KvMode::F32, MAX_ABS_ERR_F32),
         (KvMode::F16, MAX_ABS_ERR_F16),
         (KvMode::Bf16, MAX_ABS_ERR_BF16),
         (KvMode::Fp8, MAX_ABS_ERR_FP8),
+        (KvMode::NvFp4, MAX_ABS_ERR_NVFP4),
     ] {
+        let expected = match mode {
+            KvMode::NvFp4 => &nvfp4,
+            KvMode::F32 | KvMode::F16 | KvMode::Bf16 | KvMode::Fp8 => &exact,
+        };
         let fixture = GpuFixture::new(&device, &inputs.k_norm_weight, mode)?;
         let mut actual = run_prefill(&device, &fixture, &inputs)?;
         actual.extend(run_decode(&device, &fixture, &inputs)?);
         assert_eq!(actual.len(), expected.len());
         let mut worst = 0.0_f32;
-        for (step, (got, want)) in actual.iter().zip(&expected).enumerate() {
+        for (step, (got, want)) in actual.iter().zip(expected).enumerate() {
             for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
                 assert!(g.is_finite(), "non-finite output at step {step}, idx {idx}");
                 let err = (g - w).abs();
@@ -532,6 +578,7 @@ fn run_dim256_qsa_case(
     };
     let narrow = match kv_mode {
         KvMode::Fp8 => NarrowState::Fp8(KvState::zeros(device, layout)?),
+        KvMode::NvFp4 => NarrowState::NvFp4(KvState::zeros(device, layout)?),
         _ => NarrowState::Bf16(KvState::zeros(device, layout)?),
     };
     let table: Allocation<i32> = runtime.upload(vec![3_i32, 1, 0, 2])?;
@@ -614,7 +661,7 @@ fn run_dim256_qsa_case(
 
 #[test]
 #[ignore = "cuda-device: requires CUDA device"]
-fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<()> {
+fn flashinfer_qsa_matches_simt_across_narrow_kv_at_head_dim_256() -> Result<()> {
     const FI_TOL: f32 = 2e-2;
 
     CudaDevice::enable_kernel_cache()?;
@@ -632,6 +679,8 @@ fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<(
     // The last case selects the whole prefix, which BF16 caches attend as causal attention.
     for (mode, top_blocks) in [
         ((KvMode::Fp8, [1.5_f32 / 448.0, 1.25 / 448.0]), TOP_BLOCKS),
+        ((KvMode::NvFp4, [1.0, 1.0]), TOP_BLOCKS),
+        ((KvMode::NvFp4, [0.5, 0.25]), ALL_BLOCKS),
         ((KvMode::Bf16, [1.0, 1.0]), TOP_BLOCKS),
         ((KvMode::Bf16, [1.0, 1.0]), ALL_BLOCKS),
     ] {

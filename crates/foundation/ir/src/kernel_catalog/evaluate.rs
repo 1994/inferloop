@@ -475,6 +475,13 @@ impl KernelCell {
         }
         if let Some(shape) = scenario.attention {
             self.geometry().rejections(&shape, &mut rejections);
+            if let Some(kv) = scenario.kv
+                && self.kv().contains(&kv)
+                && !self.reads_kv_heads(kv, shape.head_dim)
+                && self.geometry().head_dims.contains(shape.head_dim)
+            {
+                rejections.push(Rejection::HeadDim(shape.head_dim));
+            }
         }
         if let Some(shape) = scenario.projection {
             self.geometry()

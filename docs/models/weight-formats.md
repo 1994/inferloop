@@ -90,7 +90,7 @@ pub static ACME_MLX: MlxLayout = MlxLayout {
 
 KV 编码是运行时策略，与权重编码无关，不写进 `WeightEncoding` 或 GGUF 元数据：
 
-- `infer_ir::KvCacheEncoding`：`F32`、`F16`、`Bf16`、`Fp8E4m3`、`NvFp4`。选择顺序：`--kv-cache-dtype` > CUDA 的 NVFP4 自动策略 > 包声明（checkpoint 的 `kv_cache_scheme`；GGUF 声明 F16）> F32。包声明了后端存不了的编码时加载前报错。
+- `infer_ir::KvCacheEncoding`：`F32`、`F16`、`Bf16`、`Fp8E4m3`、`NvFp4`。选择顺序：`--kv-cache-dtype` > CUDA 按权重格式的默认（NVFP4 权重存 `NvFp4`，FP8 权重存 `Fp8E4m3`）> 包声明（checkpoint 的 `kv_cache_scheme`；GGUF 声明 F16）> 模型 dtype。包声明了后端存不了的编码时加载前报错。
 - 页字节、前缀与 checkpoint 身份都包含 KV 编码，不同编码之间不复用页。编码以 `StorageUnit`（若干元素占若干字节）计价：标量编码一元素一单位，NVFP4 一单位是 16 个值占 9 字节；`StateRecipe` 的 KV 区域按整单位计 extent，一行不能切开一个块。
 - CUDA 的 F16、FP8 与 NVFP4 共用同一条“窄 KV”通道（分页、slot 绑定、导出、前缀复制与预算），F16 使用单位 scale；Metal 存 F32 或 F16，以 F32 累加，checkpoint 以 F32 保存页，NVFP4 在 Metal 上报 Unsupported。
 - K、V 分别选择与 Q8_0 / Q4_0 块量化 KV 尚未实现。
@@ -101,5 +101,6 @@ KV 编码是运行时策略，与权重编码无关，不写进 `WeightEncoding`
 
 - 写入：一个对齐的半 warp 量化一块，块 scale 为 `e4m3_rn(min(amax / (6g), 448))`，码按最近偶数舍入、在 6 处饱和；读取精确还原。
 - decode、split、fast split（d128 / d256）与 pooled verify 直接读 NVFP4 页，各有独立的 `*_nvfp4` 入口，FP8 与 BF16 入口的寄存器与共享内存不受影响。
-- prefill 在有 FP8 tensor core 的设备上先把页解码为 FP8 staging（值除以 8，2 的幂不引入舍入），再用恒等页表运行分页 FP8 FlashInfer kernel，scale 乘回 8；加载期调优按 FP8 夹具测量这一梯。
-- CUDA 自动启用的条件：未显式指定 `--kv-cache-dtype`；checkpoint 是在目标设备上原生运行的 NVFP4；checkpoint 声明了 FP8 KV scale；所有读 attention KV 的节点都是稠密 attention，且 `head_dim` 为 64、128 或 256。显式要求 `nvfp4` 而图不满足时加载报 Unsupported 并给出原因。独立的块草稿（DFlash2）只读目标的 fused feature，K/V 存在自己的环里，不影响目标 KV 的编码。
+- 稀疏 attention 由 FlashInfer QSA kernel 直接读 NVFP4 页（块 scale 与码共用同一组 stride），其他形状走 `qsa_attend_nvfp4`。
+- 稠密 prefill 在有 FP8 tensor core 的设备上先把页解码为 FP8 staging（值除以 8，2 的幂不引入舍入），再用恒等页表运行分页 FP8 FlashInfer kernel，scale 乘回 8；加载期调优按 FP8 夹具测量这一梯。
+- CUDA 默认：在有 FP8 tensor core 的设备上，含 NVFP4 权重的 checkpoint 存 NVFP4 KV，含 FP8 权重的存 FP8 KV；没有 KV scale 时 scale 为 1。能不能用由 kernel 目录回答：图里每个读 KV 的 attention（稠密或稀疏）在 prefill 与 decode 阶段都要有声明了该编码与头宽的 cell，否则依次换更宽的编码，最后用包默认（BF16），并在日志写明原因。新增 kernel 或架构只需声明 cell，默认值随之改变。选择只读图和目录，不做测量；`--kv-cache-dtype` 可以覆盖，显式要求 `nvfp4` 而图不满足时报 Unsupported。独立的块草稿（DFlash2）只读目标的 fused feature，K/V 存在自己的环里，不影响目标 KV 的编码。

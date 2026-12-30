@@ -1,4 +1,4 @@
-// FlashInfer QSA sparse paged attention wrappers (SM80+ Tensor Core, FP8 and BF16 KV).
+// FlashInfer QSA sparse paged attention wrappers (SM80+ Tensor Core, NVFP4, FP8 and BF16 KV).
 // Runs FlashInfer's unmodified `SparsePagedAttentionKernel` with `num_splits >= 2` and merges
 // the log2-domain partial sums directly into F32 `out` via `fi_qsa_merge_f32`.
 #include <cuda_bf16.h>
@@ -12,17 +12,21 @@ namespace {
 
 namespace qsa = flashinfer::qsa_sparse_paged;
 
+constexpr uint32_t SMEM_QSA_NVFP4_BYTES = sizeof(qsa::SharedStorage<qsa::KvFormat::kNVFP4>);
 constexpr uint32_t SMEM_QSA_FP8_BYTES = sizeof(qsa::SharedStorage<qsa::KvFormat::kFP8>);
 constexpr uint32_t SMEM_QSA_BF16_BYTES = sizeof(qsa::SharedStorage<qsa::KvFormat::kBF16>);
 
 static_assert(qsa::kHeadDim == 256);
 static_assert(qsa::kNumThreads == 128);
+static_assert(SMEM_QSA_NVFP4_BYTES == 47616);
 static_assert(SMEM_QSA_FP8_BYTES <= 98304);
 static_assert(SMEM_QSA_BF16_BYTES <= 98304);
 static_assert(std::is_standard_layout_v<qsa::Params>);
 static_assert(sizeof(qsa::Params) == 240);
 static_assert(offsetof(qsa::Params, q) == 0);
+static_assert(offsetof(qsa::Params, k_sf) == 24);
 static_assert(offsetof(qsa::Params, q_stride_row) == 96);
+static_assert(offsetof(qsa::Params, sf_stride_block) == 136);
 static_assert(offsetof(qsa::Params, score_scale) == 192);
 static_assert(offsetof(qsa::Params, num_rows) == 200);
 static_assert(offsetof(qsa::Params, num_splits) == 236);
@@ -51,7 +55,8 @@ __device__ __forceinline__ bool qsa_chunk_is_causal(
 
 }  // namespace
 
-// Explicit instantiations of upstream FlashInfer QSA kernels for FP8 and BF16 KV caches.
+// Explicit instantiations of upstream FlashInfer QSA kernels for NVFP4, FP8 and BF16 KV caches.
+template __global__ void qsa::SparsePagedAttentionKernel<qsa::KvFormat::kNVFP4>(const qsa::Params);
 template __global__ void qsa::SparsePagedAttentionKernel<qsa::KvFormat::kFP8>(const qsa::Params);
 template __global__ void qsa::SparsePagedAttentionKernel<qsa::KvFormat::kBF16>(const qsa::Params);
 

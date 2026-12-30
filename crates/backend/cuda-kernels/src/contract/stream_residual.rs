@@ -109,7 +109,7 @@ pub struct SparseAttentionPlan {
     pub norm_offset: f32,
 }
 
-/// Scratch buffers for `FlashInfer` Tensor-Core QSA (`head_dim == 256`, `Fp8`/`Bf16` KV).
+/// Scratch buffers for `FlashInfer` Tensor-Core QSA (`head_dim == 256`, `NvFp4`/`Fp8`/`Bf16` KV).
 #[derive(Clone, Copy)]
 pub struct SparseQsaScratch<'a> {
     pub q_bf16: Buffer<'a, Bf16>,
@@ -188,7 +188,7 @@ impl SparseAttentionBuffers<'_> {
             && plan.query_heads / plan.kv_heads <= QSA_MAX_QUERY_GROUP
             && matches!(
                 self.cache.buffers,
-                KvBuffers::Fp8 { .. } | KvBuffers::Bf16 { .. }
+                KvBuffers::NvFp4 { .. } | KvBuffers::Fp8 { .. } | KvBuffers::Bf16 { .. }
             )
             && self.cache.rows().is_some_and(|rows| {
                 plan.kv_block > 0 && rows >= plan.kv_block && rows.is_multiple_of(plan.kv_block)
