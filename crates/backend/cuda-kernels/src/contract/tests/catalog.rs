@@ -745,9 +745,12 @@ fn sparse_attention_and_pooled_verify_cells_quote_exact_scratch() -> Result<()> 
     let mut plan = ScratchPlan::default();
     plan.add_sparse(&SPARSE_ATTENTION_PAGED, shape)?;
     plan.add_sparse(&SPARSE_ATTENTION_FLASHINFER_QSA, shape)?;
-    // Selection: 2 * (2 + 1) * 4 = 24.
+    // Selection: 2 * (2 + 1) * 4 = 24, and 10 partial lists of 2 blocks (80).
     // QSA: queries 2*256*2 (1024) + indices 2*(96+2)*4 (784) + header 32 + partials 10*257*4 (10280).
-    assert_eq!(plan.quote()?.fixed_bytes, 24 + 1024 + 784 + 32 + 10_280);
+    assert_eq!(
+        plan.quote()?.fixed_bytes,
+        24 + 80 + 1024 + 784 + 32 + 10_280
+    );
     assert_eq!(
         ATTENTION_VERIFY_POOLED
             .scratch()

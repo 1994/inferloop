@@ -432,3 +432,74 @@ fn retain_entries_prunes_unmatched_and_updates_accounting() -> Result<(), infer_
     assert!(!cache.contains(&[9, 10, 11, 12]));
     Ok(())
 }
+
+/// Publish the steps of a prompt of `blocks` two-token blocks that starts with `lead`.
+fn publish_steps(cache: &mut PrefixCache<u32>, lead: u32, blocks: u32) {
+    let prompt: Vec<u32> = (0..2 * blocks).map(|index| lead + index).collect();
+    for end in (2..=prompt.len()).step_by(2) {
+        cache.insert(prompt[..end].to_vec(), lead, 1).unwrap();
+    }
+}
+
+#[test]
+fn the_steps_of_one_long_prompt_do_not_push_out_other_conversations() {
+    for policy in [EvictionPolicy::Lru, EvictionPolicy::ReuseAware] {
+        // Room for six snapshots; every prompt leaves five.
+        let mut cache = PrefixCache::new(b"steps", 2, 6, 64)
+            .unwrap()
+            .with_eviction_policy(policy);
+        for lead in [100, 200, 300, 400] {
+            publish_steps(&mut cache, lead, 5);
+        }
+        for lead in [100, 200, 300, 400] {
+            let next: Vec<u32> = (lead..lead + 12).collect();
+            assert_eq!(cache.matched_tokens(&next, 12), 10, "{policy:?} {lead}");
+        }
+    }
+}
+
+#[test]
+fn a_prefix_that_requests_branch_from_outlives_the_steps_past_it() {
+    let mut cache = PrefixCache::new(b"branch", 2, 3, 64).unwrap();
+    cache.insert(vec![1, 2], 0, 1).unwrap();
+    for lead in 10..20 {
+        assert_eq!(cache.lookup(&[1, 2, lead, lead], 4), Some(0), "{lead}");
+        cache.insert(vec![1, 2, lead, lead], lead, 1).unwrap();
+    }
+    assert!(cache.contains(&[1, 2]));
+}
+
+#[test]
+fn the_next_turn_replaces_its_own_conversation_first() {
+    let mut cache = PrefixCache::new(b"turns", 2, 3, 64).unwrap();
+    for lead in [10, 20, 30] {
+        cache.insert(vec![lead, lead], lead, 1).unwrap();
+    }
+    assert_eq!(cache.insert(vec![30, 30, 1, 1], 31, 1).unwrap(), vec![30]);
+    assert!(cache.contains(&[10, 10]) && cache.contains(&[20, 20]));
+}
+
+#[test]
+fn a_shared_prefix_spared_by_an_eviction_is_not_the_next_victim() {
+    let mut cache = PrefixCache::new(b"spared", 2, 100, 64)
+        .unwrap()
+        .with_eviction_policy(EvictionPolicy::ReuseAware);
+    cache.insert(vec![1, 2], 0, 1).unwrap();
+    cache.lookup(&[1, 2, 3, 3], 4).unwrap();
+    cache.lookup(&[1, 2, 4, 4], 4).unwrap();
+    cache.insert(vec![1, 2, 3, 3], 3, 1).unwrap();
+    cache.insert(vec![1, 2, 4, 4], 4, 1).unwrap();
+    cache.evict_oldest().unwrap();
+    cache.evict_oldest().unwrap();
+    assert!(cache.contains(&[1, 2]));
+}
+
+#[test]
+fn a_prefix_whose_longer_snapshot_is_gone_is_an_end_again() {
+    let mut cache = PrefixCache::new(b"gone", 2, 100, 64).unwrap();
+    cache.insert(vec![7, 7], 7, 1).unwrap();
+    cache.insert(vec![1, 2], 0, 1).unwrap();
+    cache.insert(vec![1, 2, 3, 4], 1, 1).unwrap();
+    cache.retain_entries(|tokens, _| tokens.len() == 2);
+    assert_eq!(cache.evict_oldest(), Some(7));
+}

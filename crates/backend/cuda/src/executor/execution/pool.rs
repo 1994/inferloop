@@ -9,7 +9,7 @@ use crate::loading::{LoadedModel, PooledServingQuote};
 use crate::resident::planning::capacity::paged_tokens as pool_paged_tokens;
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result};
-use infer_executor::{candidate_pool_capacity, pool_retry_budget};
+use infer_executor::{candidate_pool_capacity, pool_retry_budget, prefix_reserve};
 use infer_ir::OutputReadout;
 use infer_speculation::DraftPooling;
 
@@ -73,8 +73,13 @@ fn paged_tokens(width: usize, capacity: usize) -> usize {
 
 impl CudaExecutor {
     /// Reserve a device-derived slice of `funding` for unpaged recurrent/draft prefix snapshots
-    /// when a memory budget is active, halving the reserve down to one snapshot footprint so pool
-    /// `width` and `prompt_width` are preserved.
+    /// when a memory budget is active, halving the reserve while pool `width` and `prompt_width`
+    /// would shrink for it.
+    ///
+    /// The halving stops at a working cache ([`prefix_reserve`]) for a request long enough to be
+    /// cached at the regular cadence: a pool without that room recomputes its prompt on every turn
+    /// of the conversation, which costs more than the slots given up. A shorter one goes on to a
+    /// single snapshot and then to none.
     pub(in crate::executor) fn pool_funding_with_prefix_reserve(
         &self,
         capacity: usize,
@@ -91,34 +96,23 @@ impl CudaExecutor {
         else {
             return funding;
         };
-        let target_reserve = self
+        let target = self
             .loaded
             .profile()
             .unpaged_prefix_reserve_bytes(funding, snapshot_bytes);
-        if target_reserve == 0 || target_reserve >= funding {
-            return funding;
-        }
-        let Ok(Some(full_plan)) = self.pooled_plan_for(capacity, maximum, funding, request_tokens)
-        else {
-            return funding;
+        let shape = |funding: u64| {
+            self.pooled_plan_for(capacity, maximum, funding, request_tokens)
+                .ok()
+                .flatten()
+                .map(|plan| (plan.quote.width, plan.quote.prompt_width))
         };
-        let floor = snapshot_bytes.min(target_reserve);
-        let mut reserve = target_reserve;
-        while reserve > 0 {
-            let reduced = funding.saturating_sub(reserve);
-            if let Ok(Some(reserved_plan)) =
-                self.pooled_plan_for(capacity, maximum, reduced, request_tokens)
-                && reserved_plan.quote.width == full_plan.quote.width
-                && reserved_plan.quote.prompt_width == full_plan.quote.prompt_width
-            {
-                return reduced;
-            }
-            if reserve <= floor {
-                break;
-            }
-            reserve = (reserve / 2).max(floor);
-        }
-        funding
+        let reserve = prefix_reserve(
+            (target, snapshot_bytes),
+            funding,
+            request_tokens >= prefix::PREFIX_GRANULARITY,
+            shape,
+        );
+        funding.saturating_sub(reserve)
     }
 
     /// Capture during admission only when two live requests can use pooled decode.

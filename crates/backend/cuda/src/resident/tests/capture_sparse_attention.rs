@@ -17,6 +17,7 @@ use infer_reference_ops::{SparseIndexReference, reference_sparse_attention};
 use infer_state::physical::{PagedRows, PhysicalTensor};
 
 mod groups;
+mod selection;
 
 const QUERY_HEADS: usize = 8;
 const KV_HEADS: usize = 2;

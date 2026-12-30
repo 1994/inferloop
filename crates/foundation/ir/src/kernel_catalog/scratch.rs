@@ -69,7 +69,8 @@ pub struct SparseScratchShape {
     pub top_blocks: usize,
     /// Expanded KV tokens per query row (selected blocks plus local window).
     pub topk_tokens: usize,
-    /// Split-KV partial rows covering every launch up to `rows`.
+    /// Split partial rows covering every launch up to `rows`: of the KV for the attention itself,
+    /// of block and score lists for the selection.
     pub partial_rows: usize,
 }
 
@@ -259,12 +260,14 @@ impl ScratchFormula {
     pub fn quote_sparse(self, shape: SparseScratchShape) -> Result<u64> {
         match self {
             Self::SparseSelection { index_bytes } => {
-                let per_row = u64::try_from(shape.top_blocks)
+                let list = u64::try_from(shape.top_blocks)
                     .ok()
-                    .and_then(|blocks| blocks.checked_add(1))
-                    .and_then(|words| words.checked_mul(index_bytes))
+                    .and_then(|blocks| blocks.checked_mul(index_bytes))
                     .ok_or_else(overflow)?;
-                scaled(per_row, shape.rows)
+                let per_row = list.checked_add(index_bytes).ok_or_else(overflow)?;
+                scaled(per_row, shape.rows)?
+                    .checked_add(scaled(list, shape.partial_rows)?)
+                    .ok_or_else(overflow)
             }
             Self::SparseAttention {
                 query_element_bytes,

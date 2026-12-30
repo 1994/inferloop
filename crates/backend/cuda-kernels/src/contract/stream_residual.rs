@@ -19,6 +19,8 @@ pub const QSA_MAX_HEAD_DIM: usize = 256;
 pub const QSA_MAX_SPLITS: usize = 16;
 /// Fewest KV splits of a `FlashInfer` QSA launch.
 const QSA_MIN_SPLITS: usize = 2;
+/// Lists one split of a block selection leaves: its blocks and their scores.
+pub const SELECTION_LISTS: usize = 2;
 /// Blocks a QSA launch aims to give each multiprocessor.
 const QSA_BLOCKS_PER_SM: usize = 2;
 
@@ -43,6 +45,23 @@ pub fn qsa_partial_rows(multiprocessors: usize, rows: usize, kv_heads: usize) ->
     filling
         .max(rows.saturating_mul(QSA_MIN_SPLITS))
         .min(rows.saturating_mul(QSA_MAX_SPLITS))
+}
+
+/// Ranges of a row's index blocks that a selection over `rows` scores apart, `1` once the rows fill
+/// the device on their own.
+#[must_use]
+pub fn qsa_selection_splits(multiprocessors: usize, rows: usize) -> usize {
+    (multiprocessors.saturating_mul(QSA_BLOCKS_PER_SM) / rows.max(1)).clamp(1, QSA_MAX_SPLITS)
+}
+
+/// Lists of `top_blocks` words behind the selections of launches of at most `rows` rows: the blocks
+/// and the scores of every split of the largest split launch.
+#[must_use]
+pub fn qsa_selection_partials(multiprocessors: usize, rows: usize) -> usize {
+    multiprocessors
+        .saturating_mul(QSA_BLOCKS_PER_SM)
+        .min(rows.saturating_mul(QSA_MAX_SPLITS))
+        .saturating_mul(SELECTION_LISTS)
 }
 
 /// `i32` fields of one sparse attention metadata record: a row's own record under rule 0 (its
@@ -126,6 +145,8 @@ pub struct SparseAttentionBuffers<'a> {
     pub k_norm_weight: Buffer<'a, f32>,
     pub k_raw_ring: Buffer<'a, f32>,
     pub k_pool: Buffer<'a, Bf16>,
+    /// The selection, `[rows, top_blocks]`, and room for split partials
+    /// ([`qsa_selection_partials`]). A launch without that room selects each row whole.
     pub selected_blocks: Buffer<'a, i32>,
     pub selected_counts: Buffer<'a, i32>,
     pub metadata: Buffer<'a, i32>,

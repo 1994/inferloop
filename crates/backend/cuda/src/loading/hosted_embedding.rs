@@ -1,5 +1,6 @@
 //! The loaded model's token embedding, and moving it to host RAM.
-use super::{LoadedBlockDraft, LoadedModel};
+use super::budget::PooledQuotes;
+use super::{LoadedBlockDraft, LoadedModel, LoadedSelfDraft};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result};
 use infer_gpu_api::Device;
@@ -63,13 +64,18 @@ impl LoadedModel {
                 }
             }
         }
+        self.pooled_quotes = PooledQuotes::default();
         // The quote shares the draft's weights, so it has to let go of the old table too.
         self.draft_quote = None;
         self.block_draft = self
             .block_draft
             .take()
             .map(|draft| draft.with_embedding(hosted));
-        self.draft_quote = self.block_draft.as_ref().map(LoadedBlockDraft::quote);
+        self.draft_quote = self
+            .block_draft
+            .as_ref()
+            .map(LoadedBlockDraft::quote)
+            .or_else(|| self.self_draft.as_ref().map(LoadedSelfDraft::quote));
         Ok(if device_copy.is_live() { 0 } else { bytes })
     }
 }

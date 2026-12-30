@@ -26,6 +26,7 @@ using infer_cuda::store_quad;
 #include "ple.cuh"
 #include "hc.cuh"
 #include "qsa_attend.cuh"
+#include "qsa_select.cuh"
 #include "qsa_pool_score.cuh"
 #include "gdn_verify.cuh"
 #include "gdn_replay.cuh"

@@ -142,9 +142,7 @@ __global__ void qsa_update_kpool(
     }
 }
 
-// Score causal complete index blocks via coalesced warp-per-block loads and exact threshold-
-// filtered streaming bitonic merge in shared memory (zero global score buffer; exact for arbitrary
-// context lengths).
+// Score causal complete index blocks and select each row's best, one block per row.
 __global__ void qsa_score_topk(
     int* __restrict__ selected_blocks,
     int* __restrict__ selected_counts,
@@ -168,9 +166,6 @@ __global__ void qsa_score_topk(
     }
     table += static_cast<int64_t>(row / group_rows) * table_width;
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid / WARP;
-    const int lane = tid % WARP;
-    const int num_warps = static_cast<int>(blockDim.x) / WARP;
     const int pos = qsa_row_position(metadata, rule, row);
     if (pos < 0) {
         if (tid == 0) {
@@ -181,187 +176,126 @@ __global__ void qsa_score_topk(
     const int n_complete = (pos + 1) / compress;
     int* dst_sel = selected_blocks + static_cast<int64_t>(row) * top_blocks;
     if (n_complete <= top_blocks) {
-        for (int i = tid; i < n_complete; i += static_cast<int>(blockDim.x)) {
-            dst_sel[i] = i;
-        }
-        if (tid == 0) {
-            selected_counts[row] = n_complete;
-        }
+        qsa_select_all(dst_sel, selected_counts + row, n_complete);
         return;
     }
-
-    int k_pad = 2;
-    while (k_pad < top_blocks && k_pad < QSA_MAX_TOP_BLOCKS) {
-        k_pad <<= 1;
-    }
-    constexpr int QSA_SHARED_Q = 1024;
-    __shared__ float s_q[QSA_SHARED_Q];
-    __shared__ float s_score[2 * QSA_MAX_TOP_BLOCKS];
-    __shared__ int s_idx[2 * QSA_MAX_TOP_BLOCKS];
-    __shared__ int s_cand_count;
-
-    const float* q_row = q_idx + static_cast<int64_t>(row) * idx_heads * idx_dim;
-    const int q_elems = idx_heads * idx_dim;
-    const bool q_in_smem = q_elems <= QSA_SHARED_Q;
-    if (q_in_smem) {
-        for (int i = tid; i < q_elems; i += static_cast<int>(blockDim.x)) {
-            s_q[i] = q_row[i];
-        }
-    }
-    const float* q_src = q_in_smem ? s_q : q_row;
-    const float inv_sqrt_dim = rsqrtf(static_cast<float>(idx_dim));
-    __syncthreads();
-
-    auto score_block_warp = [&](int b) -> float {
-        const int phys = qsa_phys_block(table, b, kv_block, compress);
-        const uint16_t* kp = k_pool + static_cast<int64_t>(phys) * idx_dim;
-        if (idx_heads == 4) {
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            for (int d = lane; d < idx_dim; d += WARP) {
-                const float kv = bf16_to_f32(kp[d]);
-                d0 += q_src[d] * kv;
-                d1 += q_src[idx_dim + d] * kv;
-                d2 += q_src[2 * idx_dim + d] * kv;
-                d3 += q_src[3 * idx_dim + d] * kv;
-            }
-            const float s0 = warp_sum(d0);
-            const float s1 = warp_sum(d1);
-            const float s2 = warp_sum(d2);
-            const float s3 = warp_sum(d3);
-            const float sum = (s0 > 0.0f ? s0 : 0.0f) + (s1 > 0.0f ? s1 : 0.0f) +
-                              (s2 > 0.0f ? s2 : 0.0f) + (s3 > 0.0f ? s3 : 0.0f);
-            return sum * inv_sqrt_dim;
-        }
-        float sum = 0.0f;
-        for (int h = 0; h < idx_heads; ++h) {
-            const float* qh = q_src + static_cast<int64_t>(h) * idx_dim;
-            float part = 0.0f;
-            for (int d = lane; d < idx_dim; d += WARP) {
-                part += qh[d] * bf16_to_f32(kp[d]);
-            }
-            const float dot = warp_sum(part);
-            if (dot > 0.0f) {
-                sum += dot;
-            }
-        }
-        return sum * inv_sqrt_dim;
-    };
-
-    auto bitonic_sort_base = [&](int base, bool descending) {
-        for (int size = 2; size <= k_pad; size <<= 1) {
-            for (int stride = size >> 1; stride > 0; stride >>= 1) {
-                for (int p = tid; p < k_pad / 2; p += static_cast<int>(blockDim.x)) {
-                    const int blk = p / stride;
-                    const int off = p % stride;
-                    const int a = blk * 2 * stride + off;
-                    const int b = a + stride;
-                    const bool want_dir = descending ? ((a & size) == 0) : ((a & size) != 0);
-                    const bool a_better =
-                        qsa_better(s_score[base + a], s_idx[base + a], s_score[base + b],
-                                   s_idx[base + b]);
-                    if (want_dir ? !a_better : a_better) {
-                        const float ts = s_score[base + a];
-                        s_score[base + a] = s_score[base + b];
-                        s_score[base + b] = ts;
-                        const int ti = s_idx[base + a];
-                        s_idx[base + a] = s_idx[base + b];
-                        s_idx[base + b] = ti;
-                    }
-                }
-                __syncthreads();
-            }
-        }
-    };
-
-    auto merge_candidates = [&]() {
-        const int cand = s_cand_count;
-        for (int i = cand + tid; i < k_pad; i += static_cast<int>(blockDim.x)) {
-            s_score[k_pad + i] = -1.0e38f;
-            s_idx[k_pad + i] = 0x7fffffff;
-        }
-        __syncthreads();
-        // Sort candidate half ascending, pairwise max with descending top-k, then bitonic merge.
-        bitonic_sort_base(k_pad, false);
-        for (int i = tid; i < k_pad; i += static_cast<int>(blockDim.x)) {
-            if (qsa_better(s_score[k_pad + i], s_idx[k_pad + i], s_score[i], s_idx[i])) {
-                s_score[i] = s_score[k_pad + i];
-                s_idx[i] = s_idx[k_pad + i];
-            }
-        }
-        __syncthreads();
-        for (int stride = k_pad >> 1; stride > 0; stride >>= 1) {
-            for (int p = tid; p < k_pad / 2; p += static_cast<int>(blockDim.x)) {
-                const int blk = p / stride;
-                const int off = p % stride;
-                const int a = blk * 2 * stride + off;
-                const int b = a + stride;
-                if (qsa_better(s_score[b], s_idx[b], s_score[a], s_idx[a])) {
-                    const float ts = s_score[a];
-                    s_score[a] = s_score[b];
-                    s_score[b] = ts;
-                    const int ti = s_idx[a];
-                    s_idx[a] = s_idx[b];
-                    s_idx[b] = ti;
-                }
-            }
-            __syncthreads();
-        }
-    };
-
-    // Initial k_pad blocks fill s_score[0..k_pad], then sort descending once.
-    for (int i = warp; i < k_pad; i += num_warps) {
-        if (i < n_complete) {
-            const float sc = score_block_warp(i);
-            if (lane == 0) {
-                s_score[i] = sc;
-                s_idx[i] = i;
-            }
-        } else if (lane == 0) {
-            s_score[i] = -1.0e38f;
-            s_idx[i] = 0x7fffffff;
-        }
-    }
-    __syncthreads();
-    bitonic_sort_base(0, true);
-
-    if (tid == 0) {
-        s_cand_count = 0;
-    }
-    __syncthreads();
-
-    // Stream remaining blocks: only candidates beating the current top_blocks-th threshold enter
-    // the candidate half, eliminating >90% of bitonic sorts with bit-exact results.
-    int cur = k_pad;
-    while (cur < n_complete) {
-        const float thresh_s = s_score[top_blocks - 1];
-        const int thresh_i = s_idx[top_blocks - 1];
-        const int avail = k_pad - s_cand_count;
-        const int batch = (n_complete - cur < avail) ? (n_complete - cur) : avail;
-        for (int i = warp; i < batch; i += num_warps) {
-            const int b = cur + i;
-            const float sc = score_block_warp(b);
-            if (lane == 0 && qsa_better(sc, b, thresh_s, thresh_i)) {
-                const int slot = atomicAdd(&s_cand_count, 1);
-                s_score[k_pad + slot] = sc;
-                s_idx[k_pad + slot] = b;
-            }
-        }
-        cur += batch;
-        __syncthreads();
-        if (s_cand_count == k_pad || (cur >= n_complete && s_cand_count > 0)) {
-            merge_candidates();
-            if (tid == 0) {
-                s_cand_count = 0;
-            }
-            __syncthreads();
-        }
-    }
-
-    for (int i = tid; i < top_blocks; i += static_cast<int>(blockDim.x)) {
-        dst_sel[i] = s_idx[i];
-    }
+    qsa_select_range(
+        dst_sel, nullptr, q_idx + static_cast<int64_t>(row) * idx_heads * idx_dim, k_pool, table, 0,
+        n_complete, idx_heads, idx_dim, compress, top_blocks, kv_block);
     if (tid == 0) {
         selected_counts[row] = top_blocks;
+    }
+}
+
+// Score one of `splits` ranges of a row's complete index blocks. A few rows over a long context fill
+// the device only this way. The best blocks of each range go to its partial list
+// (`[rows, splits, top_blocks]`), which `qsa_merge_topk` merges; a row with too few blocks to share
+// is selected whole by its first split.
+__global__ void qsa_score_topk_split(
+    int* __restrict__ selected_blocks,
+    int* __restrict__ selected_counts,
+    int* __restrict__ partial_blocks,
+    float* __restrict__ partial_scores,
+    const float* __restrict__ q_idx,
+    const uint16_t* __restrict__ k_pool,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int rule,
+    int rows,
+    int idx_heads,
+    int idx_dim,
+    int compress,
+    int top_blocks,
+    int kv_block,
+    int group_rows,
+    int table_width,
+    int splits) {
+    await_predecessor();
+    const int row = static_cast<int>(blockIdx.x) / splits;
+    const int split = static_cast<int>(blockIdx.x) % splits;
+    if (row >= rows) {
+        return;
+    }
+    table += static_cast<int64_t>(row / group_rows) * table_width;
+    const int pos = qsa_row_position(metadata, rule, row);
+    const int n_complete = pos < 0 ? 0 : (pos + 1) / compress;
+    const int used = qsa_used_splits(n_complete, top_blocks, splits);
+    if (split >= used) {
+        return;
+    }
+    int* dst_sel = selected_blocks + static_cast<int64_t>(row) * top_blocks;
+    if (n_complete <= top_blocks) {
+        qsa_select_all(dst_sel, selected_counts + row, n_complete);
+        return;
+    }
+    const int first = static_cast<int>(static_cast<int64_t>(n_complete) * split / used);
+    const int end = static_cast<int>(static_cast<int64_t>(n_complete) * (split + 1) / used);
+    const int64_t partial = (static_cast<int64_t>(row) * splits + split) * top_blocks;
+    qsa_select_range(
+        used == 1 ? dst_sel : partial_blocks + partial,
+        used == 1 ? nullptr : partial_scores + partial,
+        q_idx + static_cast<int64_t>(row) * idx_heads * idx_dim, k_pool, table, first, end - first,
+        idx_heads, idx_dim, compress, top_blocks, kv_block);
+    if (split == 0 && threadIdx.x == 0) {
+        selected_counts[row] = top_blocks;
+    }
+}
+
+// Merge the partial lists of `qsa_score_topk_split`, one block per row, into the selection
+// `qsa_score_topk` makes: the order on (score, block) is total, so the split leaves no trace.
+__global__ void qsa_merge_topk(
+    int* __restrict__ selected_blocks,
+    const int* __restrict__ partial_blocks,
+    const float* __restrict__ partial_scores,
+    const int* __restrict__ metadata,
+    int rule,
+    int rows,
+    int compress,
+    int top_blocks,
+    int splits) {
+    await_predecessor();
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int pos = qsa_row_position(metadata, rule, row);
+    const int n_complete = pos < 0 ? 0 : (pos + 1) / compress;
+    const int used = qsa_used_splits(n_complete, top_blocks, splits);
+    if (used == 1) {
+        return;
+    }
+    __shared__ float s_score[QSA_MAX_TOP_BLOCKS];
+    __shared__ int s_idx[QSA_MAX_TOP_BLOCKS];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int threads = static_cast<int>(blockDim.x);
+    const int64_t base = static_cast<int64_t>(row) * splits * top_blocks;
+    const int k_pad = qsa_padded_selection(top_blocks);
+    for (int i = tid; i < k_pad; i += threads) {
+        const bool real = i < top_blocks;
+        s_score[i] = real ? partial_scores[base + i] : QSA_NO_SCORE;
+        s_idx[i] = real ? partial_blocks[base + i] : QSA_NO_BLOCK;
+    }
+    __syncthreads();
+    for (int split = 1; split < used; ++split) {
+        const int64_t list = base + static_cast<int64_t>(split) * top_blocks;
+        // Descending against ascending: the pairwise best are the best `k_pad` of both, bitonic.
+        for (int i = tid; i < k_pad; i += threads) {
+            const int from = k_pad - 1 - i;
+            if (from < top_blocks) {
+                const float score = partial_scores[list + from];
+                const int block = partial_blocks[list + from];
+                if (qsa_better(score, block, s_score[i], s_idx[i])) {
+                    s_score[i] = score;
+                    s_idx[i] = block;
+                }
+            }
+        }
+        __syncthreads();
+        qsa_sort_bitonic(s_score, s_idx, k_pad);
+    }
+    int* dst_sel = selected_blocks + static_cast<int64_t>(row) * top_blocks;
+    for (int i = tid; i < top_blocks; i += threads) {
+        dst_sel[i] = s_idx[i];
     }
 }
 
