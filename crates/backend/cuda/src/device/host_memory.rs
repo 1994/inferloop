@@ -5,6 +5,10 @@ use std::fs::read_to_string;
 const KIB: usize = 1024;
 /// Memory limit of the control group this process sees as its root, which is a container's own.
 const CGROUP_LIMIT: &str = "/sys/fs/cgroup/memory.max";
+/// Memory that control group has charged, file cache included.
+const CGROUP_USAGE: &str = "/sys/fs/cgroup/memory.current";
+/// Breakdown of that memory.
+const CGROUP_BREAKDOWN: &str = "/sys/fs/cgroup/memory.stat";
 /// Page-locked memory taken ahead of use stays within this fraction (`1 / 4`) of what is available.
 const PINNED_AHEAD_DIVISOR: usize = 4;
 
@@ -15,7 +19,23 @@ pub fn available_bytes() -> Option<usize> {
     let limit = read_to_string(CGROUP_LIMIT)
         .ok()
         .and_then(|limit| limit.trim().parse().ok());
-    Some(limit.map_or(host, |limit| host.min(limit)))
+    let Some(limit) = limit else {
+        return Some(host);
+    };
+    let usage = read_to_string(CGROUP_USAGE).ok();
+    let used = usage.and_then(|usage| usage.trim().parse().ok());
+    let breakdown = read_to_string(CGROUP_BREAKDOWN).unwrap_or_default();
+    Some(host.min(cgroup_available(limit, used.unwrap_or(0), &breakdown)))
+}
+
+/// What a control group limited to `limit` bytes can still take with `used` charged: file cache
+/// it has not touched lately, per its `breakdown`, is reclaimed before the limit is enforced.
+pub(super) fn cgroup_available(limit: usize, used: usize, breakdown: &str) -> usize {
+    let reclaimable = breakdown
+        .lines()
+        .find_map(|line| line.strip_prefix("inactive_file ")?.trim().parse().ok())
+        .unwrap_or(0);
+    limit.saturating_sub(used.saturating_sub(reclaimable))
 }
 
 /// The `MemAvailable` line of `/proc/meminfo`, in bytes.

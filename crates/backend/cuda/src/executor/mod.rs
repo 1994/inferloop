@@ -445,7 +445,11 @@ impl CudaExecutor {
         let kv_block_bytes = loaded.kv_block_bytes()?;
         // A cache belongs to this immutable loaded backend; snapshots never cross instances.
         let hot_prefix_bytes = prefix_cache_bytes(state_budget);
-        let cold_prefix_bytes = prefix::host_prefix_cache_bytes(hot_prefix_bytes, state_budget);
+        let cold_prefix_bytes = prefix::host_prefix_cache_bytes(
+            hot_prefix_bytes,
+            state_budget,
+            prefix::spare_host_bytes(&loaded),
+        );
         let prefix = prefix::PrefixStore::new(
             loaded.device(),
             identity.as_bytes(),

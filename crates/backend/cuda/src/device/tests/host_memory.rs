@@ -1,4 +1,4 @@
-use super::super::host_memory::{meminfo_available, pinned_ahead};
+use super::super::host_memory::{cgroup_available, meminfo_available, pinned_ahead};
 
 #[test]
 fn available_memory_is_read_from_its_own_line() {
@@ -16,4 +16,12 @@ fn pinning_ahead_leaves_most_of_the_free_memory_alone() {
     assert_eq!(pinned_ahead(4 * GIB, host(8)), 2 * GIB);
     assert_eq!(pinned_ahead(4 * GIB, None), 0);
     assert_eq!(pinned_ahead(0, host(48)), 0);
+}
+
+#[test]
+fn a_container_can_take_what_its_limit_leaves_beside_reclaimable_cache() {
+    let breakdown = "anon 500\nfile 300\ninactive_file 200\nactive_file 100\n";
+    assert_eq!(cgroup_available(1000, 800, breakdown), 400);
+    assert_eq!(cgroup_available(1000, 800, ""), 200);
+    assert_eq!(cgroup_available(1000, 1200, ""), 0);
 }

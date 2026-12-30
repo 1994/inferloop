@@ -29,24 +29,43 @@ use std::result::Result as StdResult;
 /// of a 32K prompt's TTFT; at 4096 a later turn recomputes at most one interval.
 pub(super) const PREFIX_GRANULARITY: usize = 4096;
 
-/// Multiplier applied to the device state budget when sizing the secondary host prefix tier.
-const HOST_PREFIX_BUDGET_FACTOR: u64 = 2;
-/// Upper bound on host-RAM secondary prefix storage per executor instance (4 GiB).
-const MAX_HOST_PREFIX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Share (`1 / 4`) of the memory the host can still give that parked prefixes may grow into.
+const HOST_PREFIX_DIVISOR: u64 = 4;
+/// Multiple of the device state budget parked prefixes may take, within
+/// [`MAX_PINNED_AHEAD_BYTES`], when the host does not say how much memory it can spare.
+const HOST_PREFIX_STATE_FACTOR: u64 = 2;
+/// Most host memory page-locked while loading, which bounds startup time; parked prefixes beyond
+/// it lock memory as they arrive.
+const MAX_PINNED_AHEAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Host-RAM cold prefix budget derived from the device state budget, disabled when hot caching is
-/// disabled.
+/// Host-RAM cold prefix budget: a share of the `spare` host memory, disabled when hot caching is
+/// disabled. It is filled as conversations are parked, not when loading. `spare` is `None` when
+/// the amount is unknown or the device computes in that same memory.
 #[must_use]
-pub(super) const fn host_prefix_cache_bytes(hot_budget: u64, state_budget: u64) -> u64 {
+pub(super) fn host_prefix_cache_bytes(
+    hot_budget: u64,
+    state_budget: u64,
+    spare: Option<usize>,
+) -> u64 {
     if hot_budget == 0 {
         return 0;
     }
-    let derived = state_budget.saturating_mul(HOST_PREFIX_BUDGET_FACTOR);
-    if derived > MAX_HOST_PREFIX_BYTES {
-        MAX_HOST_PREFIX_BYTES
-    } else {
-        derived
+    spare.map_or_else(
+        || {
+            state_budget
+                .saturating_mul(HOST_PREFIX_STATE_FACTOR)
+                .min(MAX_PINNED_AHEAD_BYTES)
+        },
+        |bytes| u64::try_from(bytes).unwrap_or(u64::MAX) / HOST_PREFIX_DIVISOR,
+    )
+}
+
+/// Host memory the device does not itself compute in, or `None` when that is unknown.
+pub(super) fn spare_host_bytes(loaded: &LoadedModel) -> Option<usize> {
+    if loaded.device().properties().unified_memory {
+        return None;
     }
+    available_bytes()
 }
 
 /// How much of a `cold_budget` tier to page-lock while loading. An encoder keeps no prefixes, and
@@ -55,7 +74,7 @@ pub(super) fn pinned_bytes(loaded: &LoadedModel, cold_budget: u64) -> u64 {
     if loaded.is_encoder() || loaded.device().properties().unified_memory {
         return 0;
     }
-    pinned_ahead(cold_budget, available_bytes())
+    pinned_ahead(cold_budget.min(MAX_PINNED_AHEAD_BYTES), available_bytes())
 }
 
 pub struct Snapshot {
