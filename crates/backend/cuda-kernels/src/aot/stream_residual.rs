@@ -12,10 +12,10 @@ use crate::contract::kernels::{
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::Recording;
 use crate::contract::stream_residual::{
-    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS, ScatterNormBuffers,
-    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
-    conv_verify_staged_supported, delta_verify_staged_supported, qsa_splits,
-    scatter_norm_width_supported,
+    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS, SELECTION_LISTS,
+    ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
+    StreamResidualOps, StreamShape, conv_verify_staged_supported, delta_verify_staged_supported,
+    qsa_selection_splits, qsa_splits, scatter_norm_width_supported,
 };
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
@@ -57,7 +57,7 @@ pub(super) const VEC4: usize = 4;
 /// Four-element groups each row norm thread holds (`HC_NORM_QUADS` in `hc.cuh`).
 const ROW_NORM_QUADS: usize = 2;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 57] = [
+const ENTRIES: [&str; 59] = [
     "hc_scale_const",
     "hc_scale_const_bf16",
     "hc_stream_broadcast",
@@ -111,6 +111,8 @@ const ENTRIES: [&str; 57] = [
     "draft_select_walk",
     "qsa_update_kpool",
     "qsa_score_topk",
+    "qsa_score_topk_split",
+    "qsa_merge_topk",
     "qsa_attend_f32",
     "qsa_attend_f16",
     "qsa_attend_bf16",
@@ -132,6 +134,7 @@ const WALK_MAX_RANK: usize = 4096;
 struct Entries {
     functions: BTreeMap<&'static str, Arc<Function>>,
     pdl: bool,
+    multiprocessors: usize,
 }
 
 fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
@@ -139,11 +142,16 @@ fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         return Ok(None);
     };
     let pdl = module.has_pdl();
+    let multiprocessors = module.multiprocessors();
     let mut functions = BTreeMap::new();
     for name in ENTRIES {
         functions.insert(name, module.function(name)?);
     }
-    Ok(Some(Arc::new(Entries { functions, pdl })))
+    Ok(Some(Arc::new(Entries {
+        functions,
+        pdl,
+        multiprocessors,
+    })))
 }
 
 pub(super) fn preload(ordinal: usize) {
@@ -995,34 +1003,82 @@ impl FatbinStreamResidual {
         self.record(recording, "qsa_update_kpool", 1, threads, make_args(1)?)
     }
 
+    /// Select each row's index blocks, splitting the scan of a few rows across the device.
     fn record_qsa_score(
         &self,
         recording: &Recording<'_>,
         plan: SparseAttentionPlan,
         buffers: &SparseAttentionBuffers<'_>,
     ) -> Result<()> {
-        let blocks = u32::try_from(plan.rows).map_err(|_| Error::invalid("qsa grid overflow"))?;
+        let grid =
+            |blocks: usize| u32::try_from(blocks).map_err(|_| Error::invalid("qsa grid overflow"));
+        let selection = plan.rows * plan.top_blocks;
+        let splits = entries(self.ordinal)?.map_or(1, |entries| {
+            qsa_selection_splits(entries.multiprocessors, plan.rows)
+        });
+        let partials = selection * splits;
+        let split =
+            splits > 1 && buffers.selected_blocks.len() >= selection + SELECTION_LISTS * partials;
+        let mut arguments = vec![
+            Argument::buffer(buffers.selected_blocks),
+            Argument::buffer(buffers.selected_counts),
+        ];
+        let lists = |from: usize| {
+            buffers
+                .selected_blocks
+                .slice(from..from + partials)
+                .map(Argument::buffer)
+        };
+        if split {
+            arguments.extend([lists(selection)?, lists(selection + partials)?]);
+        }
+        arguments.extend([
+            Argument::buffer(buffers.q_idx),
+            Argument::buffer(buffers.k_pool),
+            Argument::buffer(buffers.metadata),
+            Argument::buffer(buffers.table),
+            Argument::I32(idx(plan.rule)?),
+            Argument::I32(idx(plan.rows)?),
+            Argument::I32(idx(plan.idx_heads)?),
+            Argument::I32(idx(plan.idx_dim)?),
+            Argument::I32(idx(plan.compress_ratio)?),
+            Argument::I32(idx(plan.top_blocks)?),
+            Argument::I32(idx(plan.kv_block)?),
+            Argument::I32(idx(plan.group_rows())?),
+            Argument::I32(idx(buffers.table_width(&plan))?),
+        ]);
+        if !split {
+            return self.record(
+                recording,
+                "qsa_score_topk",
+                grid(plan.rows)?,
+                THREADS,
+                arguments,
+            );
+        }
+        arguments.push(Argument::I32(idx(splits)?));
         self.record(
             recording,
-            "qsa_score_topk",
-            blocks,
+            "qsa_score_topk_split",
+            grid(plan.rows * splits)?,
+            THREADS,
+            arguments,
+        )?;
+        self.record(
+            recording,
+            "qsa_merge_topk",
+            grid(plan.rows)?,
             THREADS,
             vec![
                 Argument::buffer(buffers.selected_blocks),
-                Argument::buffer(buffers.selected_counts),
-                Argument::buffer(buffers.q_idx),
-                Argument::buffer(buffers.k_pool),
+                lists(selection)?,
+                lists(selection + partials)?,
                 Argument::buffer(buffers.metadata),
-                Argument::buffer(buffers.table),
                 Argument::I32(idx(plan.rule)?),
                 Argument::I32(idx(plan.rows)?),
-                Argument::I32(idx(plan.idx_heads)?),
-                Argument::I32(idx(plan.idx_dim)?),
                 Argument::I32(idx(plan.compress_ratio)?),
                 Argument::I32(idx(plan.top_blocks)?),
-                Argument::I32(idx(plan.kv_block)?),
-                Argument::I32(idx(plan.group_rows())?),
-                Argument::I32(idx(buffers.table_width(&plan))?),
+                Argument::I32(idx(splits)?),
             ],
         )
     }

@@ -24,6 +24,9 @@ type Fingerprint = [u64; FINGERPRINT_LANES];
 const REUSE_HEAT_DECAY_DIVISOR: u64 = 2;
 /// Bounded lookahead window of oldest unpinned entries compared during cost/reuse-aware eviction.
 const REUSE_EVICTION_WINDOW: usize = 8;
+/// Most reuses of a covered prefix that still reads as one conversation moving past it. Prefixes
+/// several requests share are reused more often and stay.
+const PASSED_PREFIX_HITS: u64 = 1;
 
 /// Eviction strategy over unpinned cache entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,6 +47,15 @@ struct Entry<V> {
     hits: u64,
     pins: u32,
     session: Option<SessionId>,
+    /// A longer prefix extending this one was published since its last reuse.
+    covered: bool,
+}
+impl<V> Entry<V> {
+    /// Whether this is a step of a prompt or conversation that went on to a longer prefix: nothing
+    /// is expected to resume here again.
+    const fn passed(&self) -> bool {
+        self.covered && self.hits <= PASSED_PREFIX_HITS && self.pins == 0
+    }
 }
 
 /// Snapshot evicted or retired from the cache along with its originating workspace session.
@@ -301,6 +313,8 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             self.lru.touch(PrefixId(key), entry.touched, tick);
             entry.touched = tick;
             entry.hits = entry.hits.saturating_add(1);
+            // Resumed from after all: requests branch off here.
+            entry.covered = false;
         }
         self.hits = self.hits.saturating_add(1);
         self.reused_tokens = self.reused_tokens.saturating_add(length as u64);
@@ -459,9 +473,34 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         if self.entries.is_empty() {
             return None;
         }
+        // One long prompt leaves many steps, and dropping whole conversations for them costs each
+        // a full prefill.
+        if let Some(key) = self.oldest_passed() {
+            if let Some(entry) = self.entries.get(&key) {
+                self.lru.remove(PrefixId(key), entry.touched);
+            }
+            return self.remove_evicted(key);
+        }
         match self.eviction {
             EvictionPolicy::Lru => self.evict_lru_unpinned(),
             EvictionPolicy::ReuseAware => self.evict_reuse_aware_unpinned(),
+        }
+    }
+    fn oldest_passed(&self) -> Option<Fingerprint> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.passed())
+            .min_by_key(|(_, entry)| entry.touched)
+            .map(|(key, _)| *key)
+    }
+    /// Mark the resident prefixes that `tokens` strictly extends.
+    fn cover_prefixes_of(&mut self, tokens: &[u32]) {
+        for entry in self.entries.values_mut() {
+            let end = entry.tokens.len();
+            // The last token rejects most entries before the full comparison.
+            entry.covered |= end < tokens.len()
+                && entry.tokens.last() == tokens.get(end.wrapping_sub(1))
+                && tokens.starts_with(&entry.tokens);
         }
     }
     fn requeue_entry(&mut self, key: Fingerprint, decay_heat: bool) {
@@ -669,6 +708,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             };
             evicted.push(victim);
         }
+        self.cover_prefixes_of(&tokens);
         let touched = self.tick();
         self.bytes += bytes;
         self.cached_tokens += tokens.len();
@@ -683,6 +723,7 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
                 hits: 0,
                 pins: preserved_pins,
                 session: session.or(preserved_session),
+                covered: false,
             },
         );
         self.lru.insert(PrefixId(key), touched);
