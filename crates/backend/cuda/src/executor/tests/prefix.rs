@@ -38,8 +38,9 @@ fn the_host_tier_follows_host_memory_rather_than_the_device() {
     // The same device beside more host memory keeps more conversations.
     assert_eq!(budget(4 * GIB, Some(64 << 30)), 16 * GIB);
     assert_eq!(budget(4 * GIB, Some(512 << 30)), 128 * GIB);
-    // An unreadable host falls back to the device, and no hot cache means no host tier.
-    assert_eq!(budget(4 * GIB, None), 8 * GIB);
+    // Without a known spare amount the tier stays small, and no hot cache means no host tier.
+    assert_eq!(budget(GIB, None), 2 * GIB);
+    assert_eq!(budget(100 * GIB, None), 4 * GIB);
     assert_eq!(host_prefix_cache_bytes(0, 4 * GIB, Some(64 << 30)), 0);
 }
 #[test]

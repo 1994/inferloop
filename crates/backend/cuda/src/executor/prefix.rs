@@ -31,28 +31,41 @@ pub(super) const PREFIX_GRANULARITY: usize = 4096;
 
 /// Share (`1 / 4`) of the memory the host can still give that parked prefixes may grow into.
 const HOST_PREFIX_DIVISOR: u64 = 4;
-/// Multiple of the device state budget parked prefixes may take when the host does not say how
-/// much memory it has left.
+/// Multiple of the device state budget parked prefixes may take, within
+/// [`MAX_PINNED_AHEAD_BYTES`], when the host does not say how much memory it can spare.
 const HOST_PREFIX_STATE_FACTOR: u64 = 2;
 /// Most host memory page-locked while loading, which bounds startup time; parked prefixes beyond
 /// it lock memory as they arrive.
 const MAX_PINNED_AHEAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Host-RAM cold prefix budget: a share of `available` host memory, disabled when hot caching is
-/// disabled. It is filled as conversations are parked, not when loading.
+/// Host-RAM cold prefix budget: a share of the `spare` host memory, disabled when hot caching is
+/// disabled. It is filled as conversations are parked, not when loading. `spare` is `None` when
+/// the amount is unknown or the device computes in that same memory.
 #[must_use]
 pub(super) fn host_prefix_cache_bytes(
     hot_budget: u64,
     state_budget: u64,
-    available: Option<usize>,
+    spare: Option<usize>,
 ) -> u64 {
     if hot_budget == 0 {
         return 0;
     }
-    available.map_or_else(
-        || state_budget.saturating_mul(HOST_PREFIX_STATE_FACTOR),
+    spare.map_or_else(
+        || {
+            state_budget
+                .saturating_mul(HOST_PREFIX_STATE_FACTOR)
+                .min(MAX_PINNED_AHEAD_BYTES)
+        },
         |bytes| u64::try_from(bytes).unwrap_or(u64::MAX) / HOST_PREFIX_DIVISOR,
     )
+}
+
+/// Host memory the device does not itself compute in, or `None` when that is unknown.
+pub(super) fn spare_host_bytes(loaded: &LoadedModel) -> Option<usize> {
+    if loaded.device().properties().unified_memory {
+        return None;
+    }
+    available_bytes()
 }
 
 /// How much of a `cold_budget` tier to page-lock while loading. An encoder keeps no prefixes, and
