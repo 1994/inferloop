@@ -226,19 +226,59 @@ fn tiered_prefix_cache_demotes_hot_victims_and_promotes_cold_hits() {
     assert_eq!(tiered.hot().len(), 1);
     assert_eq!(tiered.cold().len(), 1);
 
-    // Querying the demoted prefix restores from cold and promotes back into hot.
+    // Querying the demoted prefix restores from cold. The hot tier is full, and its entry has no
+    // copy in the host tier, so the restored one is not promoted over it.
     let mut tier = MockTier;
     let hit = tiered
         .reuse_tiered(&[1, 2, 3, 4, 99], 5, &mut tier)
         .unwrap();
     assert_eq!(hit, Some(1001));
-    assert_eq!(tiered.cold_hits, 1);
-    assert_eq!(tiered.promotions, 1);
+    assert_eq!((tiered.cold_hits, tiered.promotions), (1, 0));
+    assert!(tiered.hot().contains(&[5, 6, 7, 8]));
+    // Once the hot tier has room, the next restore is promoted.
+    assert!(tiered.evict_hot_with(&mut demoter).unwrap());
+    let again = tiered
+        .reuse_tiered(&[1, 2, 3, 4, 99], 5, &mut tier)
+        .unwrap();
+    assert_eq!(again, Some(1001));
+    assert_eq!((tiered.cold_hits, tiered.promotions), (2, 1));
     let hot_hit = tiered
         .reuse_tiered(&[1, 2, 3, 4, 99], 5, &mut tier)
         .unwrap();
     assert_eq!(hot_hit, Some(1));
     assert_eq!(tiered.hot_hits, 1);
+}
+
+/// Republishing a prefix replaces its hot snapshot in place. The replaced one is not demoted: a
+/// demoter would release storage the new snapshot shares with it.
+#[test]
+fn republishing_a_prefix_does_not_demote_the_snapshot_it_replaces() {
+    struct Demoted(Vec<Vec<u32>>);
+    impl PrefixDemote<u32, u32> for Demoted {
+        type Error = infer_core::Error;
+        fn demote(&mut self, tokens: &[u32], hot: u32) -> Result<Option<(u32, u64)>, Self::Error> {
+            self.0.push(tokens.to_vec());
+            Ok(Some((hot, 10)))
+        }
+    }
+    let mut tiered =
+        TieredPrefixCache::with_policy(b"tier", 4, (100, 4), (100, 4), SnapshotScan).unwrap();
+    let mut demoted = Demoted(Vec::new());
+    for value in [1, 2] {
+        let _ = tiered
+            .publish_with(
+                PrefixSnapshot {
+                    tokens: vec![1, 2, 3, 4],
+                    value,
+                    bytes: 10,
+                },
+                &mut demoted,
+            )
+            .unwrap();
+    }
+    assert_eq!(demoted.0, Vec::<Vec<u32>>::new());
+    assert_eq!(tiered.hot().values().collect::<Vec<_>>(), [&2]);
+    assert_eq!(tiered.cold().len(), 0);
 }
 
 #[test]

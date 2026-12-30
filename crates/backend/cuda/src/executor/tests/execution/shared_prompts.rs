@@ -90,6 +90,7 @@ fn chunk_task(id: StateId, buffer: &TokenBuffer, range: Range<usize>) -> Result<
         OutputReadout::None
     };
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
@@ -201,6 +202,7 @@ fn trace_from(
         let mut steps = vec![logits];
         for position in buffer.len()..buffer.len() + DECODE_STEPS {
             let task = ExecutionTask {
+                next_prefix: None,
                 generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,
@@ -246,6 +248,7 @@ fn trace_lanes(backend: &mut CudaExecutor, prompts: usize) -> Result<Vec<Vec<Vec
         let mut decode = Vec::new();
         for (index, buffer) in buffers.iter().enumerate() {
             decode.push(ExecutionTask {
+                next_prefix: None,
                 generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,
@@ -377,6 +380,7 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
         .ok_or_else(|| Error::invariant("quiet prompt"))?;
     let token = greedy(&logits)?;
     let decode = ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,

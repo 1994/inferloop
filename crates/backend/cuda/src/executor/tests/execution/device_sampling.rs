@@ -79,6 +79,7 @@ impl Sequence {
 
     fn task(&self, tokens: ExecutionInput) -> ExecutionTask {
         ExecutionTask {
+            next_prefix: None,
             generated_tokens: self.generated.len(),
             plain_greedy: !self.constrained() && self.sampling.uses_plain_greedy(),
             publish_prefix: None,

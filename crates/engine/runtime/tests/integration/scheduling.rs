@@ -1030,6 +1030,36 @@ fn a_prefix_boundary_ends_one_prompt_chunk_on_a_page_and_asks_to_keep_it() {
 }
 
 #[test]
+fn prompt_chunks_before_a_prefix_boundary_name_it() {
+    let backend = backend();
+    let next = backend.next_prefixes();
+    let mut e = Engine::new(
+        backend,
+        support::model(ModelId::ONE),
+        PrecisionPlan::f32(),
+        &registry(),
+        RuntimeConfig {
+            max_num_batched_tokens: 32,
+            ..RuntimeConfig::default()
+        },
+    )
+    .unwrap();
+    let page = e.config().block_size;
+    let stop = 90 / page * page;
+    let mut shared = request(1, 100);
+    shared.prefix_boundary = Some(90);
+    e.submit(shared).unwrap();
+    finish(&mut e, 1);
+    let next = next.lock().unwrap().clone();
+    // A chunk that ends before the boundary announces it, so its backend can keep the rows the
+    // snapshot will copy; the chunk that reaches it and those behind it have nothing ahead.
+    assert!(next.iter().filter(|(end, _)| *end < stop).count() >= 2);
+    for (end, boundary) in next {
+        assert_eq!(boundary, (end < stop).then_some(stop), "chunk end {end}");
+    }
+}
+
+#[test]
 fn a_backend_that_snapshots_inside_a_chunk_keeps_the_boundary_without_ending_the_chunk() {
     let run = |inside: bool| {
         let backend = if inside {

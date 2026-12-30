@@ -600,6 +600,7 @@ fn batch_metadata_is_shared_across_the_device_owner_handoff() -> Result<()> {
         &program,
         &step,
         &[ExecutionTask {
+            next_prefix: None,
             generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
@@ -662,6 +663,7 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
         stage: infer_core::StageId::ONE,
     });
     let tasks = vec![ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,

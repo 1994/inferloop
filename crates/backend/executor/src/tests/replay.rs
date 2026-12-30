@@ -20,6 +20,7 @@ const LIMITS: RaggedLimits = RaggedLimits {
 
 fn decode_task(id: u64, position: usize) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 1,
         request: RequestId::new(id)?,
         state: StateId::new(id)?,
@@ -44,6 +45,7 @@ fn prefill_task(
     let len = u32::try_from(range.end.max(200)).map_err(|_| Error::invalid("test length"))?;
     let buffer: TokenBuffer = (0..len).collect();
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         request: RequestId::new(id)?,
         state: StateId::new(id)?,

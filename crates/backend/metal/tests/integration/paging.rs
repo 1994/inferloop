@@ -92,6 +92,7 @@ mod fixtures {
                 p,
                 &Arc::new(step),
                 &[ExecutionTask {
+                    next_prefix: None,
                     generated_tokens: 0,
                     plain_greedy: false,
                     publish_prefix: None,
@@ -137,6 +138,7 @@ mod fixtures {
             .iter()
             .zip(&work)
             .map(|((_, tokens), planned)| ExecutionTask {
+                next_prefix: None,
                 generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,

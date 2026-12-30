@@ -60,5 +60,5 @@ pub use sequence::{CachedPrefix, PendingPrefix, SequenceState};
 pub use speculation::{
     BLOCK_DRAFT_BREAKEVEN_MILLIS, DEFAULT_BREAKEVEN_MILLIS, SpeculationSession, TargetRollback,
     VerifyTransition, committed_len_after_verify, draft_ingest_skip, draft_window_end,
-    settle_verify, unaccepted_tail, verified_model_output,
+    settle_verify, unaccepted_tail, verified_model_output, window_boundary,
 };

@@ -100,6 +100,7 @@ fn run(backend: &mut CudaExecutor, tasks: &[ExecutionTask]) -> Result<Vec<Vec<f3
 
 fn task(state: StateId, tokens: ExecutionInput) -> ExecutionTask {
     ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,

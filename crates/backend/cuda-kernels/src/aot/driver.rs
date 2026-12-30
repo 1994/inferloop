@@ -950,6 +950,12 @@ impl Buffer {
     pub const fn len_bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Whether dropping the buffer queues its free behind the work already on `device`'s streams.
+    #[must_use]
+    pub fn freed_in_order(&self, device: &Device) -> bool {
+        self.ordered && Arc::ptr_eq(&self.session, &device.session)
+    }
 }
 
 impl Drop for Buffer {

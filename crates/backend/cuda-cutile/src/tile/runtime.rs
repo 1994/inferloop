@@ -504,6 +504,14 @@ impl Device {
         self.reap()
     }
 
+    /// Let later allocations reuse the memory of buffers already copied and dropped. The default
+    /// build orders that on the device; this build waits for the copies.
+    /// # Errors
+    /// Returns device failures.
+    pub fn reuse_dropped(&self) -> Result<()> {
+        self.release_unused()
+    }
+
     /// Release what finished transfers retained, without waiting; a fence or synchronization of
     /// this stream beforehand makes that everything enqueued until then.
     /// # Errors

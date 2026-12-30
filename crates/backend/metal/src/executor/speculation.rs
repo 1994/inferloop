@@ -719,6 +719,7 @@ const fn decode_task(
     position: usize,
 ) -> ExecutionTask {
     ExecutionTask {
+        next_prefix: None,
         plain_greedy: false,
         publish_prefix: None,
         request,
@@ -941,6 +942,7 @@ impl MetalBackend {
         };
         let verify_buf = TokenBuffer::from(verify_tokens);
         let verify_task = ExecutionTask {
+            next_prefix: None,
             plain_greedy: task.plain_greedy,
             publish_prefix: None,
             request: task.request,
@@ -1022,6 +1024,7 @@ impl MetalBackend {
         tokens.extend_from_slice(chain);
         let buf = TokenBuffer::from(tokens);
         let verify_task = ExecutionTask {
+            next_prefix: None,
             plain_greedy: task.plain_greedy,
             publish_prefix: None,
             request: task.request,

@@ -310,6 +310,9 @@ pub struct ExecutionTask {
     /// the chunk's end unless the backend snapshots inside a chunk
     /// (`BackendDescription::snapshots_inside_chunk`), in which case the chunk may run past it.
     pub publish_prefix: Option<usize>,
+    /// The next prefix boundary past this chunk, when the runtime already knows one. A backend
+    /// that keeps only a window of rows for the draft must keep those a snapshot there needs.
+    pub next_prefix: Option<usize>,
     pub request: RequestId,
     pub state: StateId,
     pub tokens: crate::ExecutionInput,

@@ -308,6 +308,15 @@ impl Buffer {
 }
 
 impl Device {
+    /// Make later work on this stream wait for the bulk copies queued so far, so that
+    /// [`Self::alloc_ordered`] can hand out memory freed behind them instead of taking more.
+    /// # Errors
+    /// Fails while the stream captures or when the driver refuses the ordering.
+    pub fn follow_bulk_copies(&self) -> Result<()> {
+        let _idle = self.session.outside_capture()?;
+        self.session.order(After::Bulk)
+    }
+
     /// Allocate `bytes` in stream order: neither this nor dropping the buffer waits for the
     /// device. Work queued on this stream from here on may use it.
     /// # Errors

@@ -22,6 +22,11 @@ impl Memory {
         }
     }
 
+    /// Whether dropping this memory queues its free behind the work already on `device`.
+    pub(super) fn freed_in_order(&self, device: &driver::Device) -> bool {
+        matches!(self, Self::Device(buffer) if buffer.freed_in_order(device))
+    }
+
     /// The device buffer behind this memory.
     /// # Errors
     /// Rejects memory in host RAM.
