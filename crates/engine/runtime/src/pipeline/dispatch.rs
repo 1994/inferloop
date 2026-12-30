@@ -129,8 +129,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                     && record.constraint.is_none()
                     && decides_sampled_tokens(&self.backend))
                 .then(|| record.request.sampling.clone()),
+                // Output replayed after a preemption is text: the media ended with the prompt.
                 media: (!is_downstream
-                    && matches!(work.role, ExecutionRole::Prefill | ExecutionRole::Forward))
+                    && matches!(work.role, ExecutionRole::Prefill | ExecutionRole::Forward)
+                    && record.prefill_done < record.context.prompt.len())
                 .then(|| record.media.clone())
                 .flatten(),
                 stage,

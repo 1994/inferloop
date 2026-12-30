@@ -645,6 +645,59 @@ fn memory_blocked_decode_preempts_even_when_another_request_is_feasible() {
     }
 }
 
+/// A preempted request replays its output after its prompt, and that output is plain text.
+#[test]
+fn output_replayed_after_a_preemption_carries_no_media() -> Result<()> {
+    let mut config = RuntimeConfig {
+        num_gpu_blocks: 4,
+        block_size: 4,
+        ..Default::default()
+    };
+    config.scheduler.max_wait_us = 1;
+    let backend = PressureBackend {
+        inner: backend().multimodal(),
+        blocked: BTreeSet::new(),
+    };
+    let mut engine = Engine::new(
+        backend,
+        support::model(ModelId::ONE),
+        PrecisionPlan::f32(),
+        &registry(),
+        config,
+    )?;
+    let ids = [1, 2];
+    for id in ids {
+        let mut asked = request(id, 4);
+        asked.workload = Workload::Generate { max_new_tokens: 8 };
+        let RequestInput::Sequence { media, .. } = &mut asked.input else {
+            return Err(Error::invariant("expected a token sequence"));
+        };
+        media.push(MediaInput {
+            id: MediaId::ONE,
+            modality: Modality::Image,
+            content_digest: "fixture".into(),
+            item: Some(MediaItem {
+                modality: Modality::Image,
+                pixels: Arc::<[f32]>::from([0.5]).into(),
+                grid: (1, 1, 1),
+                span: 0..1,
+            }),
+        });
+        engine.submit(asked)?;
+    }
+    for now in 0..200 {
+        if engine.is_idle() {
+            break;
+        }
+        engine.tick(now)?;
+    }
+    assert!(engine.inspect().preemptions > 0);
+    for id in ids {
+        assert_eq!(engine.request(RequestId::new(id)?)?.generated.len(), 8);
+    }
+    Ok(())
+}
+
 /// Only prompt steps carry the media plan, so a preempted media request that resumes from a cached
 /// prefix must run a prompt token again; a text request may resume right after its prompt.
 #[test]
@@ -864,6 +917,9 @@ impl BackendProvider for PressureBackend {
     ) -> Result<()> {
         self.inner.reserve_state(state, request)
     }
+    fn reset_state(&mut self, state: StateId) -> Result<()> {
+        self.inner.reset_state(state)
+    }
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)
     }
@@ -881,6 +937,17 @@ impl BackendProvider for PressureBackend {
         step: &Arc<StepPlan>,
         tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
+        // Only prompt tokens may arrive with media, as a real backend's media path requires.
+        for task in tasks {
+            if let Some(media) = &task.media
+                && task
+                    .tokens
+                    .delta(media.prompt().len())
+                    .is_ok_and(|output| !output.is_empty())
+            {
+                return Err(Error::invariant("media task past its prompt"));
+            }
+        }
         self.inner.submit(program, step, tasks)
     }
     fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {

@@ -260,18 +260,7 @@ impl CudaExecutor {
         }
         let private_verification =
             self.private_verification_for(capacity, readout, allow_speculation);
-        let budget = self
-            .reservation_budget(capacity, readout, private_verification)?
-            .checked_add(media_bytes)
-            .ok_or_else(|| Error::invalid("media reservation footprint overflow"))?;
-        if self.states.len() >= self.maximum_states
-            || self
-                .active_budget()?
-                .checked_add(budget)
-                .is_none_or(|n| n > self.budget)
-        {
-            return Err(self.reservation_rejection(id, capacity, private_verification, budget)?);
-        }
+        let budget = self.fund_private(id, capacity, readout, private_verification, media_bytes)?;
         if let Some(mut state) = self.take_shell(capacity, readout, private_verification)? {
             state.draft = self.lease_draft(allow_speculation);
             return self.reuse_pooled(
@@ -342,6 +331,35 @@ impl CudaExecutor {
             },
         );
         Ok(())
+    }
+
+    /// The charge of a private reservation, once the admission budget covers it and the media it
+    /// brings has room.
+    fn fund_private(
+        &mut self,
+        id: StateId,
+        capacity: usize,
+        readout: OutputReadout,
+        private_verification: bool,
+        media_bytes: u64,
+    ) -> Result<u64> {
+        let budget = self
+            .reservation_budget(capacity, readout, private_verification)?
+            .checked_add(media_bytes)
+            .ok_or_else(|| Error::invalid("media reservation footprint overflow"))?;
+        if self.states.len() >= self.maximum_states
+            || self
+                .active_budget()?
+                .checked_add(budget)
+                .is_none_or(|n| n > self.budget)
+        {
+            return Err(self.reservation_rejection(id, capacity, private_verification, budget)?);
+        }
+        if media_bytes > 0 {
+            // A reused shell brings its program's memory, not the rows of this request's media.
+            self.make_room(media_bytes, 0)?;
+        }
+        Ok(budget)
     }
 
     fn allocate_with_barrier<T>(&mut self, result: Result<T>) -> Result<T> {
@@ -510,6 +528,8 @@ impl CudaExecutor {
         state.prefill_chunk_seq = 0;
         state.prefix_reused = false;
         state.media = None;
+        // The prompt runs again, so its media is encoded again.
+        state.media_pending = state.media_budget;
         state.rotary_base = 0;
         state.media_prompt_len = 0;
         state.poisoned = false;
