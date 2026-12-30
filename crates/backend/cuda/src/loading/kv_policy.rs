@@ -103,6 +103,10 @@ pub(super) struct KvReaders<'a> {
 impl KvReaders<'_> {
     /// Why some reader has no `encoding` kernel, or `None` when each has one.
     pub fn unserved(&self, encoding: KvCacheEncoding) -> Option<&'static str> {
+        // The catalog lists the precompiled kernels; the opt-in build's own store no NVFP4.
+        if cfg!(feature = "cuda-tile") && encoding == KvCacheEncoding::NvFp4 {
+            return Some("the cuTile kernels cannot append it");
+        }
         let kv: BTreeSet<_> = self
             .graph
             .tensors

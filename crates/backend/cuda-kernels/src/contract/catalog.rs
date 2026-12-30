@@ -110,6 +110,14 @@ const FLASHINFER_BF16_KV: &[KvCacheEncoding] = &[
     KvCacheEncoding::Fp8E4m3,
     KvCacheEncoding::NvFp4,
 ];
+/// Head widths the FP8 paged prefill kernels, which also read staged NVFP4 pages, are built for.
+const STAGED_NVFP4_HEAD_DIMS: DimSet = DimSet::OneOf(&[128, 256]);
+/// KV encodings the Hopper BF16 prefills serve; NVFP4 prompts run the FA3 FP8 kernel instead.
+const FA3_BF16_KV: &[KvCacheEncoding] = &[
+    KvCacheEncoding::F32,
+    KvCacheEncoding::Bf16,
+    KvCacheEncoding::Fp8E4m3,
+];
 /// Head widths whose NVFP4 rows keep the eight-value loads of the paged kernels word aligned: a
 /// 64-value row is 36 bytes.
 const NVFP4_HEAD_DIMS: DimSet = DimSet::OneOf(&[64, 128, 256]);
@@ -531,7 +539,7 @@ pub const ATTENTION_PREFILL_FA3_BF16: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
 )
 .serves(PREFILL, BF16)
-.reads_kv(FLASHINFER_BF16_KV)
+.reads_kv(FA3_BF16_KV)
 .accepts(FA3_BF16_GEOMETRY)
 .loads(FLASHINFER_FA3_ARTIFACT)
 .allocates(FA3_STAGING);
@@ -592,8 +600,7 @@ pub const ATTENTION_PREFILL_CUTLASS_FMHA_SM90A: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
 )
 .serves(PREFILL, BF16)
-.reads_kv(FLASHINFER_BF16_KV)
-.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
+.reads_kv(FA3_BF16_KV)
 .accepts(CUTLASS_FMHA_SM90A_GEOMETRY)
 .loads(CUTLASS_FMHA_SM90A_ARTIFACT)
 .allocates(FA3_STAGING);
@@ -607,6 +614,7 @@ pub const ATTENTION_PREFILL_FLASHINFER_BF16: KernelCell = KernelCell::new(
 )
 .serves(PREFILL, BF16)
 .reads_kv(FLASHINFER_BF16_KV)
+.limits_kv(KvCacheEncoding::NvFp4, STAGED_NVFP4_HEAD_DIMS)
 .accepts(FLASHINFER_GEOMETRY)
 .loads(FLASHINFER_PREFILL_ARTIFACT)
 .allocates(FLASHINFER_STAGING);
