@@ -127,12 +127,12 @@ impl DraftStrategy for MtpHeadStrategy {
     fn settle(
         &mut self,
         _: &SlotPool,
-        _: &mut BTreeMap<StateId, Sequence>,
+        states: &mut BTreeMap<StateId, Sequence>,
         _: &CudaDevice,
         verified: &Verified<'_>,
     ) -> Result<()> {
         if self.pool.is_some() && verified.settles_after {
-            self.catch_up.record(verified)?;
+            self.catch_up.record(states, verified)?;
         }
         Ok(())
     }

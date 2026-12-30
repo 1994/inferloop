@@ -114,13 +114,14 @@ impl CudaExecutor {
         !self.home_eligible(capacity, readout, allow_speculation)
     }
 
-    /// Whether a resident slot pool is incompatible with an incoming reservation.
+    /// Whether a resident slot pool is incompatible with an incoming reservation: the request
+    /// does not fit a slot, or the media rows it brings do not fit beside the pool.
     pub(super) const fn pool_incompatible_for_reservation(
-        allow_home: bool,
+        media_fits: bool,
         compact_readout: bool,
         pool_admits: bool,
     ) -> bool {
-        !allow_home || !compact_readout || !pool_admits
+        !media_fits || !compact_readout || !pool_admits
     }
 
     /// Release a prewarmed pool only when no live sequence relies on it, the request
@@ -129,15 +130,19 @@ impl CudaExecutor {
         &mut self,
         capacity: usize,
         readout: OutputReadout,
-        allow_home: bool,
         media_bytes: u64,
     ) -> Result<()> {
         let Some(pool) = &self.slots else {
             return Ok(());
         };
+        let reclaimable = self
+            .pool
+            .reclaimable_bytes
+            .saturating_add(self.prefix.bytes());
+        let physical = self.physical_available()?.saturating_add(reclaimable);
         if !self.states.is_empty()
             || !Self::pool_incompatible_for_reservation(
-                allow_home,
+                media_bytes <= physical,
                 is_compact_readout(readout),
                 pool.admits(capacity),
             )
@@ -151,11 +156,6 @@ impl CudaExecutor {
             .checked_add(media_bytes)
             .ok_or_else(|| Error::invalid("media reservation footprint overflow"))?;
         let scratch = self.loaded.pending_prompt_scratch_bytes(true)?;
-        let reclaimable = self
-            .pool
-            .reclaimable_bytes
-            .saturating_add(self.prefix.bytes());
-        let physical = self.physical_available()?.saturating_add(reclaimable);
         if needed > self.budget
             || (needed <= self.available()? && needed.saturating_add(scratch) <= physical)
         {
@@ -186,11 +186,11 @@ impl CudaExecutor {
         readout: OutputReadout,
         allow_speculation: bool,
     ) -> Result<()> {
-        self.reserve_inner(id, capacity, readout, allow_speculation, true, None)
+        self.reserve_inner(id, capacity, readout, allow_speculation, None)
     }
 
-    /// Media prefill owns external per-lane embeddings; a slot/home program is not a valid
-    /// substitute for the private prompt program. Reserve the private path directly.
+    /// Reserve a sequence whose prompt carries media: a slot when one fits it, charged for the
+    /// encoded rows the request owns until its prompt is done. Media prompts do not speculate.
     pub(super) fn reserve_media(
         &mut self,
         id: StateId,
@@ -198,7 +198,7 @@ impl CudaExecutor {
         readout: OutputReadout,
         media: &infer_ir::MediaPlan,
     ) -> Result<()> {
-        self.reserve_inner(id, capacity, readout, false, false, Some(media))
+        self.reserve_inner(id, capacity, readout, false, Some(media))
     }
 
     fn media_footprint(&self, media: Option<&infer_ir::MediaPlan>) -> Result<u64> {
@@ -238,7 +238,6 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
         allow_speculation: bool,
-        allow_home: bool,
         media: Option<&infer_ir::MediaPlan>,
     ) -> Result<()> {
         self.idle()?;
@@ -251,16 +250,14 @@ impl CudaExecutor {
                 "CUDA state already reserved",
             ));
         }
-        if allow_home {
-            self.resolve_request_pool(id, capacity, readout)?;
-        }
+        self.resolve_request_pool(id, capacity, readout)?;
         let media_bytes = self.media_footprint(media)?;
-        self.prepare_reservation_for(capacity, readout, allow_home, media_bytes)?;
-        if allow_home && self.reserve_home(id, capacity, readout, allow_speculation)? {
+        self.prepare_reservation_for(capacity, readout, media_bytes)?;
+        if self.reserve_home(id, capacity, readout, allow_speculation, media_bytes)? {
             return Ok(());
         }
         let private_verification =
-            !allow_home || self.private_verification_for(capacity, readout, allow_speculation);
+            self.private_verification_for(capacity, readout, allow_speculation);
         let budget = self
             .reservation_budget(capacity, readout, private_verification)?
             .checked_add(media_bytes)
@@ -328,6 +325,7 @@ impl CudaExecutor {
                 home: None,
                 program,
                 speculation,
+                parked_draft: None,
                 record: SequenceRecord::new(capacity, readout),
                 budget,
                 media_budget: media_bytes,
@@ -696,7 +694,10 @@ impl CudaExecutor {
             if let Some(home) = self.homes.get_mut(slot) {
                 *home = Some(super::Home {
                     program: state.program,
-                    draft: state.speculation.map(|speculation| speculation.program),
+                    draft: state
+                        .speculation
+                        .map(|speculation| speculation.program)
+                        .or(state.parked_draft),
                 });
             }
             self.slots_dirty = true;
@@ -733,11 +734,16 @@ impl CudaExecutor {
                 .is_some_and(|pool| pool.admits(capacity))
             && self.worker.is_some()
             && (self.states.values().any(|state| state.home.is_some())
-                || self.homes.iter().flatten().any(|home| {
-                    home.draft.is_none() && !allow_speculation
-                        || home.draft.is_some() && allow_speculation
-                        || self.loaded.mtp_depth() == 0
-                }))
+                || self
+                    .homes
+                    .iter()
+                    .flatten()
+                    .any(|home| self.home_serves(home, allow_speculation)))
+    }
+
+    /// Whether `home` has the programs a sequence needs. One that does not draft takes any home.
+    const fn home_serves(&self, home: &super::Home, allow_speculation: bool) -> bool {
+        !allow_speculation || home.draft.is_some() || self.loaded.mtp_depth() == 0
     }
 
     /// Admit a pooled request onto a free slot's resident programs: it prefills straight into
@@ -749,6 +755,7 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
         allow_speculation: bool,
+        media_bytes: u64,
     ) -> Result<bool> {
         // A request that fits a slot waits for one rather than capturing a private program:
         // that capture holds the engine thread for seconds, and the slot is faster once free.
@@ -760,7 +767,7 @@ impl CudaExecutor {
         } else {
             Ok(false)
         };
-        let Some(pool) = self.slots.as_mut() else {
+        let Some(pool) = self.slots.as_ref() else {
             return Ok(false);
         };
         if !is_compact_readout(readout)
@@ -771,13 +778,17 @@ impl CudaExecutor {
         }
         let Some(slot) = (0..self.homes.len()).find(|&slot| {
             pool.slot_is_free(slot)
-                && self.homes[slot].as_ref().is_some_and(|home| {
-                    home.draft.is_none() && !allow_speculation
-                        || home.draft.is_some() && allow_speculation
-                        || self.loaded.mtp_depth() == 0
-                })
+                && self.homes[slot]
+                    .as_ref()
+                    .is_some_and(|home| self.home_serves(home, allow_speculation))
         }) else {
             return busy;
+        };
+        if media_bytes > 0 {
+            self.make_room(media_bytes, 0)?;
+        }
+        let Some(pool) = self.slots.as_mut() else {
+            return Ok(false);
         };
         if !pool.take_slot(slot) {
             return busy;
@@ -819,6 +830,11 @@ impl CudaExecutor {
         }
         let depth = self.loaded.mtp_depth();
         let draft = self.lease_draft(allow_speculation);
+        let (drafting, parked_draft) = if allow_speculation {
+            (home.draft, None)
+        } else {
+            (None, home.draft)
+        };
         self.states.insert(
             id,
             Sequence {
@@ -828,13 +844,12 @@ impl CudaExecutor {
                 prefix_reused: false,
                 home: Some(slot),
                 program: home.program,
-                speculation: home
-                    .draft
-                    .map(|program| super::Speculation::new(program, depth)),
+                speculation: drafting.map(|program| super::Speculation::new(program, depth)),
+                parked_draft,
                 record: SequenceRecord::new(capacity, readout),
                 // The pool paid for the slot's storage and programs when it was built.
-                budget: 0,
-                media_budget: 0,
+                budget: media_bytes,
+                media_budget: media_bytes,
                 hidden: Vec::new(),
                 media: None,
                 rotary_base: 0,

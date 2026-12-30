@@ -19,7 +19,7 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
     ) -> Result<()> {
-        self.prepare_reservation_for(capacity, readout, true, 0)
+        self.prepare_reservation_for(capacity, readout, 0)
     }
 
     pub(super) fn prepare_state_reservation_for_media(
@@ -32,7 +32,7 @@ impl CudaExecutor {
             return Ok(());
         }
         let media_bytes = self.loaded.media_footprint(media)?;
-        self.prepare_reservation_for(capacity, readout, false, media_bytes)
+        self.prepare_reservation_for(capacity, readout, media_bytes)
     }
 
     pub(super) fn state_reservation_bytes_for(
@@ -59,9 +59,9 @@ impl CudaExecutor {
         if self.loaded.is_encoder() {
             return Ok(Some(0));
         }
-        // Media prefill bypasses slot/home programs and additionally retains encoded rows plus
-        // the bounded encoder transient peak; price the same allowance reserve_media charges.
-        let private = true;
+        // A media prompt additionally retains encoded rows plus the bounded encoder transient
+        // peak; price the same allowance reserve_media charges.
+        let private = self.private_verification_for(capacity, readout, false);
         let encoded = self.loaded.media_footprint(media)?;
         self.reservation_budget(capacity, readout, private)
             .and_then(|bytes| {

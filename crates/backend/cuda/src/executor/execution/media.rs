@@ -4,7 +4,7 @@ use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower};
 use crate::resident::MediaRows;
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout};
+use infer_ir::{ExecutionTask, MediaItem, MediaPlan, OutputReadout};
 use infer_spi::media::media_plan_layout;
 use std::ops::Range;
 
@@ -38,9 +38,9 @@ impl Sequence {
         plan: &MediaPlan,
         loaded: &LoadedModel,
     ) -> Result<ModelOutput> {
-        if self.speculation.is_some() {
-            return Err(Error::unsupported(
-                "multimodal prefill with MTP speculation is not supported",
+        if self.speculation.is_some() || self.draft.is_some() {
+            return Err(Error::invariant(
+                "a media sequence was reserved with a draft",
             ));
         }
         let tokens = task.tokens.delta(self.record.tokens.len())?;
@@ -161,26 +161,11 @@ impl Sequence {
             if image.span.end <= from {
                 continue;
             }
-            let encoded = match &image.pixels {
-                MediaPixels::Patches(pixels) => {
-                    tower.encode_pixels(loaded.device(), image.grid, pixels)?
-                }
-                MediaPixels::Image(input) => {
-                    tower
-                        .encode_image(loaded.device(), image.grid, input)
-                        .await?
-                }
-                MediaPixels::EncodedImage(input) => {
-                    tower
-                        .encode_encoded_image(loaded.device(), image.grid, input)
-                        .await?
-                }
-                MediaPixels::Segments(_) => {
-                    return Err(Error::unsupported(
-                        "segmented media is not supported by the vision tower",
-                    ));
-                }
-            };
+            let keys = plan
+                .identity()
+                .get(image.span.clone())
+                .ok_or_else(|| Error::invariant("media identity is shorter than its prompt"))?;
+            let encoded = tower.encode_item(loaded.device(), image, keys).await?;
             if encoded.features.len() != levels
                 || encoded
                     .features
@@ -191,9 +176,9 @@ impl Sequence {
                     "vision deepstack features do not match the text graph",
                 ));
             }
-            data.extend(encoded.embeddings);
-            for (level, rows) in features.iter_mut().zip(encoded.features) {
-                level.extend(rows);
+            data.extend_from_slice(&encoded.embeddings);
+            for (level, rows) in features.iter_mut().zip(&encoded.features) {
+                level.extend_from_slice(rows);
             }
         }
         let rows = data.len() / hidden;

@@ -45,7 +45,6 @@ pub(in crate::executor) fn reusable_prefix(
     inside: bool,
 ) -> Option<usize> {
     if state.poisoned
-        || state.media.is_some()
         || !is_compact_readout(state.record.readout)
         || !matches!(
             task.tokens,
@@ -63,10 +62,9 @@ pub(in crate::executor) fn reusable_prefix(
         _ if end.is_multiple_of(prefix::PREFIX_GRANULARITY) => end,
         _ => return None,
     };
-    // Rotary positions up to the last media item are not kept once the prompt finished, so
-    // nothing could resume there.
-    let resumable = covered > 0 && covered >= state.media_prompt_len;
-    (resumable && covered <= state.record.capacity && covered.is_multiple_of(KV_BLOCK_TOKENS))
+    // A prefix may end inside a media item: only a prompt with the same item matches its keys,
+    // and that prompt's own plan gives the rows and rotary positions that follow.
+    (covered > 0 && covered <= state.record.capacity && covered.is_multiple_of(KV_BLOCK_TOKENS))
         .then_some(covered)
 }
 
@@ -307,7 +305,13 @@ fn cached(
         .bytes
         .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes))
         .saturating_add(ring.as_ref().map_or(0, |r| r.bytes));
-    let rotary_base = state.rotary_at(covered);
+    // Up to the last media item the sequence keeps no rotary position, and needs none: the
+    // prompt that resumes there sets its own once it is done.
+    let rotary_base = if covered < state.media_prompt_len {
+        covered
+    } else {
+        state.rotary_at(covered)
+    };
     prefix::CachedPrefix {
         tokens: state.record.tokens[..covered].to_vec(),
         value: prefix::Snapshot {

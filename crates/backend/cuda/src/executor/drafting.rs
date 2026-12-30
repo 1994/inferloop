@@ -21,7 +21,50 @@ pub fn serial_steps() -> usize {
     SERIAL_STEPS.load(Ordering::Acquire)
 }
 
+/// Whether the task's sequence has a draft head of its own.
+fn drafts(states: &BTreeMap<StateId, Sequence>, task: &ExecutionTask) -> bool {
+    states
+        .get(&task.state)
+        .is_some_and(|state| state.speculation.is_some())
+}
+
+/// Batched chains for every participant. One that does not draft verifies its submitted token
+/// alone, and does not keep the others from drafting together.
 pub(super) async fn propose(
+    pool: &mut SlotPool,
+    states: &mut BTreeMap<StateId, Sequence>,
+    device: &CudaDevice,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    width: usize,
+) -> Result<Option<Vec<Vec<u32>>>> {
+    let (rows, drafting): (Vec<_>, Vec<_>) = participants
+        .iter()
+        .enumerate()
+        .filter(|(_, (index, _))| drafts(states, &tasks[*index]))
+        .map(|(row, &participant)| (row, participant))
+        .unzip();
+    let Some(proposed) = propose_heads(pool, states, device, tasks, &drafting, width).await? else {
+        return Ok(None);
+    };
+    if rows.len() == participants.len() {
+        return Ok(Some(proposed));
+    }
+    let mut chains = Vec::with_capacity(participants.len());
+    for &(index, _) in participants {
+        let ExecutionInput::Decode { token, .. } = tasks[index].tokens else {
+            return Err(Error::invariant("draft decode task"));
+        };
+        chains.push(vec![token]);
+    }
+    for (row, chain) in rows.into_iter().zip(proposed) {
+        chains[row] = chain;
+    }
+    Ok(Some(chains))
+}
+
+/// [`propose`] over participants that all have a draft head.
+async fn propose_heads(
     pool: &mut SlotPool,
     states: &mut BTreeMap<StateId, Sequence>,
     device: &CudaDevice,
@@ -303,12 +346,20 @@ impl CatchUp {
         self.sequences.clear();
     }
 
-    /// Record the accepted tokens of a verified step, including full acceptance.
+    /// Record the accepted tokens of a verified step, including full acceptance, for the
+    /// sequences that draft.
     /// # Errors
     /// Rejects tasks without an output.
-    pub(super) fn record(&mut self, verified: &Verified<'_>) -> Result<()> {
+    pub(super) fn record(
+        &mut self,
+        states: &BTreeMap<StateId, Sequence>,
+        verified: &Verified<'_>,
+    ) -> Result<()> {
         for &(index, slot) in verified.participants {
             let task = &verified.tasks[index];
+            if !drafts(states, task) {
+                continue;
+            }
             let ExecutionInput::Decode { position, .. } = task.tokens else {
                 return Err(Error::invariant("draft catch-up decode"));
             };

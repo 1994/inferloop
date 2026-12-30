@@ -15,7 +15,7 @@ fn deferred_pool_supports_future_concurrent_requests_with_a_small_model_context(
 }
 
 #[test]
-fn media_reservation_marks_slot_pool_incompatible() {
+fn media_that_does_not_fit_beside_the_pool_marks_it_incompatible() {
     assert!(CudaExecutor::pool_incompatible_for_reservation(
         false, true, true
     ));
