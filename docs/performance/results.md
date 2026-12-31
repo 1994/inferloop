@@ -1,12 +1,12 @@
 # 第 30 章 版本性能
 
-本章给出 0.1.0 版的实测性能，并与同一台机器上的其他引擎对照，包括落后的场景。数值只对应所列模型、硬件与负载；测量规则见[第 27 章](methodology.md)，原始汇总在 [`benchmarks/releases/0.1.0`](../../benchmarks/releases/0.1.0/README.md)。每次测量样本不多，相差 5% 以内应视为持平。
+本章给出 0.1.0 版的实测性能，并与同一台机器上的其他引擎对照，包括落后的场景。数值只对应所列模型、硬件与负载；测量规则见[第 27 章](methodology.md)，各引擎版本、设置与 GGUF 的逐次汇总在 [`benchmarks/releases/0.1.0`](../../benchmarks/releases/0.1.0/README.md)。每次测量样本不多，相差 5% 以内应视为持平。
 
 除非另行说明，两边都是默认参数、贪心采样、流式请求；“/”左边是 inferloop，右边是对照引擎。
 
 ## 30.1 Safetensors 对话模型（RTX 5090，对照 SGLang）
 
-约 1.8K token 的 prompt，输出 256 token，无前缀复用；三轮的中位数。NVFP4 模型两边都带 DFlash2 草稿模型。
+约 1.8K token 的 prompt，输出 256 token，无前缀复用；三轮的中位数。NVFP4 模型两边都带 DFlash2 草稿模型。KV 精度按各自默认：27B 上 inferloop 用 4 位、SGLang 用 FP8，35B 两边都是 4 位，2B 两边都是 BF16。
 
 | 模型 | 并发 | tok/s | 每 token ms | 首 token ms |
 |---|---:|---:|---:|---:|
@@ -21,7 +21,7 @@
 
 ## 30.2 多轮长对话（RTX 5090，对照 SGLang）
 
-约 2.5 万 token 的文章问答，开启思考与前缀缓存，用模型推荐的采样参数。
+约 2.5 万 token 的文章问答，开启思考与前缀缓存，用模型推荐的采样参数；KV 精度同上，因此 27B 在 inferloop 上能驻留更多 token。
 
 | 模型 | 用户 | 首轮首 token ms | 后续轮首 token ms | 每 token ms | 答对 |
 |---|---:|---:|---:|---:|---:|
@@ -34,9 +34,9 @@
 
 ## 30.3 GGUF（RTX 5090，对照 llama.cpp）
 
-每个用户两段对话，每段先总结一篇约 1.4K token 的文章，再追问一次，每次回答 128 token。llama.cpp 的槽位数等于用户数。“已缓存”是同样的对话再跑一遍。首 token 与每 token 时间取自新 prompt。
+每个用户两段对话，每段先总结一篇约 1.4K token 的文章，再追问一次，每次回答 128 token。llama.cpp 的槽位数等于用户数，总上下文 65536 token；槽位多时每个槽位分到的上下文变小，留不住所有对话，所以 16 与 32 个用户的“已缓存”一列同时反映了缓存容量的差别。“已缓存”是同样的对话再跑一遍。首 token 与每 token 时间取自新 prompt。
 
-Qwen3.5-35B-A3B Q4_K_M：
+Qwen3.5-35B-A3B 的一个社区微调版，Q4_K_M：
 
 | 并发用户 | 新 prompt tok/s | 已缓存 prompt tok/s | 首 token ms | 每 token ms |
 |---:|---:|---:|---:|---:|
@@ -45,7 +45,7 @@ Qwen3.5-35B-A3B Q4_K_M：
 | 8 | 699 / 604 | 1020 / 898 | 543 / 837 | 7.65 / 8.57 |
 | 16 | 818 / 667 | 1355 / 772 | 1018 / 1154 | 13.60 / 16.61 |
 
-Qwen3.5-2B Q4_K_M（inferloop 自动使用模型自带的 MTP 头）：
+Qwen3.5-2B Q4_K_M（inferloop 默认使用模型自带的 MTP 头，llama.cpp 未开推测解码）：
 
 | 并发用户 | 新 prompt tok/s | 已缓存 prompt tok/s | 首 token ms | 每 token ms |
 |---:|---:|---:|---:|---:|
@@ -72,7 +72,7 @@ Qwen3.5-2B Q4_K_M（inferloop 自动使用模型自带的 MTP 头）：
 
 ## 30.5 图像输入（RTX 5090，对照 SGLang）
 
-十张图，每张问两个问题。
+十张图，每张问两个问题。Qwen3.5-2B 一行 inferloop 默认使用 MTP 头，SGLang 按默认未开推测解码，差距主要来自这里。
 
 | 模型 | 用户 | tok/s | 每 token ms | 首问 / 追问首 token ms |
 |---|---:|---:|---:|---:|
