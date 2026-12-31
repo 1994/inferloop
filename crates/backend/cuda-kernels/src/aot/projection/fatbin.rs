@@ -656,9 +656,10 @@ fn launch_grouped_int(
     if shape.rows > 1 && SegmentWeight::takes(weight.format, shape.outputs, shape.columns) {
         let segment = DenseSegment {
             weight: SegmentWeight::Coded(weight),
-            out,
+            out: out.slice(0..shape.rows * shape.outputs)?,
         };
-        if grouped_rows::project(ordinal, recording, shape.rows, x, &[segment])? {
+        let input = x.slice(0..shape.rows * shape.columns)?;
+        if grouped_rows::project(ordinal, recording, shape.rows, input, &[segment])? {
             return Ok(());
         }
     }

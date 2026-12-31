@@ -11,7 +11,7 @@ use crate::resident::shaped::StateTensor;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_core::{ModelId, RequestId};
 use infer_ir::OutputReadout;
-use infer_ir::{ExecutionInput, ExecutionTask, TokenBuffer};
+use infer_ir::{ExecutionInput, ExecutionTask, KvCacheEncoding, TokenBuffer};
 use infer_model_providers::{attach_draft, default_registry};
 use infer_models::QuantizedPackage;
 use infer_spi::media::MediaLimits;
@@ -24,6 +24,11 @@ fn fixture() -> Result<CudaExecutor> {
 
 /// The fixture with `mtp_depth` draft steps; none loads the model without its draft head.
 fn drafting_fixture(mtp_depth: usize) -> Result<CudaExecutor> {
+    cached_fixture(mtp_depth, None)
+}
+
+/// The drafting fixture that stores its KV as `kv_cache`; none follows the checkpoint.
+fn cached_fixture(mtp_depth: usize, kv_cache: Option<KvCacheEncoding>) -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
         default_registry()?,
@@ -33,6 +38,7 @@ fn drafting_fixture(mtp_depth: usize) -> Result<CudaExecutor> {
         LoadOptions {
             prefill_width: 0,
             mtp_depth,
+            kv_cache,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
             media: MediaLimits::NONE,
@@ -312,6 +318,17 @@ fn pool_captured_at_load_binds_the_first_requests_to_slots() -> Result<()> {
     // Capture is idempotent once a pool exists.
     backend.capture_funded_pool();
     assert_eq!(backend.slots.as_ref().map(SlotPool::width), Some(width));
+    Ok(())
+}
+
+/// F32 KV has no pages, so each graph of a drafting pool, down to one row per slot, attends over
+/// the pool's own state roots.
+#[test]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+fn a_drafting_pool_captures_over_unpaged_kv() -> Result<()> {
+    let mut backend = cached_fixture(2, Some(KvCacheEncoding::F32))?;
+    backend.capture_funded_pool();
+    assert!(backend.slots.is_some());
     Ok(())
 }
 

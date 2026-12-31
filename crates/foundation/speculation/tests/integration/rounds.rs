@@ -90,3 +90,38 @@ fn a_depth_that_keeps_losing_is_measured_less_and_less() {
     );
     assert!(late[1] > 0 && late[2] > 0, "{late:?}");
 }
+
+#[test]
+fn a_depth_out_of_reach_leaves_the_others_measured() {
+    let mut planner = RoundPlanner::default();
+    let us = [1000.0, 1100.0];
+    let mut used = [0; DEEPEST + 1];
+    for _ in 0..WARMUP {
+        let depth = planner.plan(1, DEEPEST);
+        used[depth] += 1;
+        // The sequence never has room for more than one candidate.
+        if depth > 1 {
+            planner.missed(1, depth);
+        } else {
+            planner.observe(depth, depth);
+            planner.record(1, depth, us[depth]);
+        }
+    }
+    assert!(mostly(used, 1), "{used:?}");
+}
+
+#[test]
+fn a_round_after_an_unrecorded_one_is_not_priced() {
+    let mut planner = RoundPlanner::default();
+    let us = [1000.0, 1100.0, 1200.0];
+    let all = |_| DEEPEST;
+    serve(&mut planner, (1, 1), us, WARMUP, all);
+    // A failed round leaves its cost to the next one, which is recorded far slower.
+    for _ in 0..WARMUP / 8 {
+        planner.plan(1, DEEPEST);
+        let depth = planner.plan(1, DEEPEST);
+        planner.record(1, depth, 9000.0);
+    }
+    let used = serve(&mut planner, (1, 1), us, WARMUP / 8, all);
+    assert!(mostly(used, 2), "{used:?}");
+}

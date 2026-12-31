@@ -90,15 +90,19 @@ pub(super) fn project(
     if !aligned || grouped_int_tile::fills(rows, total, entries.multiprocessors) {
         return Ok(false);
     }
+    let blocks = |tile: Tile| -> usize {
+        operands
+            .iter()
+            .map(|(_, outputs)| outputs.div_ceil(tile.outputs))
+            .sum()
+    };
+    // The widest tile takes any row count, and the outputs that overflow a narrower one's grid.
     let index = TILES
         .iter()
-        .position(|tile| tile.rows >= rows)
+        .position(|&tile| tile.rows >= rows && blocks(tile) <= MAX_GRID_Y)
         .unwrap_or(TILES.len() - 1);
     let tile = TILES[index];
-    let blocks: usize = operands
-        .iter()
-        .map(|(_, outputs)| outputs.div_ceil(tile.outputs))
-        .sum();
+    let blocks = blocks(tile);
     if blocks > MAX_GRID_Y {
         return Ok(false);
     }

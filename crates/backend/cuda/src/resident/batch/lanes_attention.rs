@@ -6,6 +6,7 @@ use crate::resident::attention_lanes::Buffers;
 use crate::resident::attention_lowering::{LanesBacking, decode_plan};
 use crate::resident::dense_attention::DenseAttention;
 use crate::resident::narrow_kv;
+use crate::resident::states::States;
 use crate::resident::{ActivationArena, batch::BatchBuilder};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
@@ -17,13 +18,14 @@ use infer_ir::TensorNode;
 use std::cell::Cell;
 
 impl BatchBuilder<'_> {
-    /// Record a lane-batched launch whose `backing` and `stacked` decision were already lowered.
+    /// Record a lane-batched launch whose `backing` and `stacked` decision were already lowered;
+    /// `caches` and `roots` are the graph's lanes and their pooled states.
     pub(in crate::resident) fn record_lanes_with(
         &self,
         scope: &Recording<'_>,
         (node, dense): (&TensorNode, DenseAttention),
         arena: &ActivationArena,
-        caches: &[narrow_kv::NarrowCaches],
+        (caches, roots): (&[narrow_kv::NarrowCaches], &States),
         (metadata, table_group): (&Allocation<i32>, usize),
         (backing, stacked): (LanesBacking, bool),
     ) -> Result<()> {
@@ -51,8 +53,7 @@ impl BatchBuilder<'_> {
                 )
             }
             LanesBacking::PooledRoot => {
-                let owned = self
-                    .states
+                let owned = roots
                     .get(&state)
                     .ok_or_else(|| error("missing pooled attention state"))?;
                 let [keys, values] = owned.as_slice() else {

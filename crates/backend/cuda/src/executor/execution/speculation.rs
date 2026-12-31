@@ -329,6 +329,8 @@ impl Pace {
         if depth == deepest {
             let elapsed = started.elapsed().as_secs_f64() * MICROSECONDS;
             self.rounds.record(slots, depth, elapsed);
+        } else {
+            self.rounds.missed(slots, depth);
         }
     }
 

@@ -19,11 +19,25 @@ const LONGEST_PROBE_INTERVAL: u64 = 1024;
 /// Measured cost of a round that proposes one number of candidates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RoundCost {
-    us: f64,
-    /// The round that measured it last.
-    at: u64,
+    /// Absent until a round that filled the depth was measured.
+    us: Option<f64>,
+    /// The round that measured it last, or tried to.
+    at: Option<u64>,
     /// Rounds without a measurement after which it is due for one.
     wait: u64,
+}
+
+impl RoundCost {
+    const UNTRIED: Self = Self {
+        us: None,
+        at: None,
+        wait: PROBE_INTERVAL,
+    };
+
+    /// The last round before it is due; none when it was never tried.
+    fn rests_until(&self) -> Option<u64> {
+        self.at.map(|at| at + self.wait)
+    }
 }
 
 /// Chooses each round's depth: the one that yields the most tokens per second, from measured
@@ -38,10 +52,10 @@ pub struct RoundPlanner {
     /// Probability that a position's candidate is accepted once those before it were.
     acceptance: Vec<f64>,
     /// Per slot count, the cost of a round by its candidates.
-    costs: BTreeMap<usize, Vec<Option<RoundCost>>>,
+    costs: BTreeMap<usize, Vec<RoundCost>>,
     round: u64,
-    /// Slot count and candidates of the last round.
-    last: Option<(usize, usize)>,
+    /// Slot count, candidates and number of the last recorded round.
+    last: Option<(usize, usize, u64)>,
     /// The slot count and depth being measured, and the rounds left for it.
     probe: Option<(usize, usize, u32)>,
 }
@@ -55,7 +69,7 @@ impl RoundPlanner {
         }
         let costs = self.costs.entry(slots).or_default();
         if costs.len() <= deepest {
-            costs.resize(deepest + 1, None);
+            costs.resize(deepest + 1, RoundCost::UNTRIED);
         }
         let probed = self
             .probe
@@ -68,21 +82,22 @@ impl RoundPlanner {
             return depth;
         }
         let best = fastest(&costs[..=deepest], &self.acceptance);
-        if let Some((_, depth, _)) = probed
-            && let Some(cost) = &mut costs[depth]
-        {
+        if let Some((_, depth, _)) = probed {
+            let cost = &mut costs[depth];
             cost.wait = if depth == best {
                 PROBE_INTERVAL
             } else {
                 (2 * cost.wait).min(LONGEST_PROBE_INTERVAL)
             };
         }
-        // Never measured sorts first, then the longest overdue.
+        // Never tried sorts first, then the longest overdue.
         let next = (0..=deepest)
             .rev()
-            .min_by_key(|&depth| costs[depth].map(|cost| cost.at + cost.wait));
+            .min_by_key(|&depth| costs[depth].rests_until());
         if let Some(depth) = next
-            && costs[depth].is_none_or(|cost| self.round > cost.at + cost.wait)
+            && costs[depth]
+                .rests_until()
+                .is_none_or(|until| self.round > until)
         {
             self.probe = Some((slots, depth, PROBE_ROUNDS - 1));
             return depth;
@@ -92,23 +107,33 @@ impl RoundPlanner {
 
     /// Record a round over `slots` slots that proposed `depth` candidates and took `elapsed_us`.
     pub fn record(&mut self, slots: usize, depth: usize, elapsed_us: f64) {
-        let settled = self.last.replace((slots, depth)) == Some((slots, depth));
         let round = self.round;
+        let settled = self.last.replace((slots, depth, round))
+            == Some((slots, depth, round.saturating_sub(1)));
         if let Some(cost) = self
             .costs
             .get_mut(&slots)
             .and_then(|costs| costs.get_mut(depth))
             .filter(|_| settled && elapsed_us.is_finite() && elapsed_us > 0.0)
         {
-            let us = cost.map_or(elapsed_us, |cost| {
-                TIME_WEIGHT.mul_add(elapsed_us - cost.us, cost.us)
-            });
-            let wait = cost.map_or(PROBE_INTERVAL, |cost| cost.wait);
-            *cost = Some(RoundCost {
-                us,
-                at: round,
-                wait,
-            });
+            cost.us = Some(
+                cost.us
+                    .map_or(elapsed_us, |us| TIME_WEIGHT.mul_add(elapsed_us - us, us)),
+            );
+            cost.at = Some(round);
+        }
+    }
+
+    /// Record that no sequence of a round over `slots` slots had room for the planned `depth`. The
+    /// depth waits its turn again, so that one out of reach does not keep the others unmeasured.
+    pub fn missed(&mut self, slots: usize, depth: usize) {
+        self.probe = None;
+        if let Some(cost) = self
+            .costs
+            .get_mut(&slots)
+            .and_then(|costs| costs.get_mut(depth))
+        {
+            cost.at = Some(self.round);
         }
     }
 
@@ -124,14 +149,14 @@ impl RoundPlanner {
 }
 
 /// The depth of the most tokens per microsecond among the measured `costs`.
-fn fastest(costs: &[Option<RoundCost>], acceptance: &[f64]) -> usize {
+fn fastest(costs: &[RoundCost], acceptance: &[f64]) -> usize {
     let mut best = (0, 0.0);
     let (mut tokens, mut reached) = (1.0, 1.0);
     for (depth, cost) in costs.iter().enumerate() {
-        if let Some(cost) = cost
-            && tokens / cost.us > best.1
+        if let Some(us) = cost.us
+            && tokens / us > best.1
         {
-            best = (depth, tokens / cost.us);
+            best = (depth, tokens / us);
         }
         if let Some(acceptance) = acceptance.get(depth) {
             reached *= acceptance;

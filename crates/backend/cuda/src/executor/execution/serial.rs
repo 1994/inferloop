@@ -120,6 +120,7 @@ impl CudaExecutor {
             _ => false,
         };
         task.media.is_none()
+            && !state.shifted_positions()
             && state.home.is_some()
             && follows
             && task.tokens.delta(position).is_ok_and(|tokens| {

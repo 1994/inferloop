@@ -248,7 +248,7 @@ impl BatchBuilder<'_> {
                     scope,
                     (node, dense),
                     arena,
-                    lane_fp8,
+                    (lane_fp8, self.states),
                     (metadata_owner, 1),
                     (backing, stacked),
                 )
