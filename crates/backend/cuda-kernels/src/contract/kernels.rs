@@ -100,14 +100,15 @@ pub trait Projection: Send + Sync {
     }
 
     /// Project a `[rows, columns]` batch (`2 <= rows <= MAX_DENSE_SEGMENT_ROWS`) by up to
-    /// [`MAX_DENSE_SEGMENTS`] BF16 weights in one launch (or two when deterministic Split-K uses
-    /// `scratch` on narrow output widths), reading each weight once across all rows.
+    /// [`MAX_DENSE_SEGMENTS`] weights, all BF16 or all [`SegmentWeight::Coded`], in one launch (or
+    /// two when deterministic Split-K uses `scratch` on narrow output widths), reading each weight
+    /// once across all rows.
     ///
     /// Returns `false` and records nothing when this device cannot load the kernel or an operand
     /// is not 16-byte aligned.
     /// # Errors
     /// Fails when `rows` is outside `2..=MAX_DENSE_SEGMENT_ROWS`, there are no segments or more
-    /// than [`MAX_DENSE_SEGMENTS`], a segment is not BF16, extents disagree, or the launch fails.
+    /// than [`MAX_DENSE_SEGMENTS`], the weights are of another or a mixed storage, extents disagree, or the launch fails.
     fn dense_segments_rows(
         &self,
         recording: &Recording<'_>,

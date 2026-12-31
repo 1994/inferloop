@@ -1,19 +1,23 @@
-//! Grouped-int projections over one to nine activation rows, every format, against an independent
+//! Grouped-int projections over one to sixteen activation rows, every format, against an independent
 //! scalar dequantization of the stored GGML blocks.
 use super::super::super::grouped_int_tiled::GroupedIntTiled;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaBackend;
 use crate::mlp::{Matrix, ProjectionWeight};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{RowsKernel, RowsPlan, TermForm};
+use infer_cuda_kernels::contract::{
+    DenseSegment, RowsKernel, RowsPlan, SegmentWeight, TermForm, WeightRef,
+};
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{ExecutableEncoding, GROUPED_INT_SPAN, GroupedIntFormat};
 
-const OUTPUTS: usize = 64;
+/// An odd number of sixteen-output tiles, enough of them that sixteen rows fill the device in the
+/// tile of 32 outputs, whose last block then holds one.
+const OUTPUTS: usize = 720;
 const COLUMNS: usize = 8 * GROUPED_INT_SPAN;
 /// Row counts across the single-row GEMV, partial and full row blocks, a full block followed by
-/// each partial one, two full blocks and the GEMM.
-const ROWS: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+/// each partial one, and the partial and full sixteen-row tile.
+const ROWS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 16];
 /// Largest error allowed relative to the sum of absolute products of one output.
 const TOLERANCE: f64 = 2e-6;
 /// Most rows that keep F32 operands.
@@ -160,6 +164,67 @@ fn every_format_projects_each_row_like_the_scalar_reference() -> Result<()> {
                 let output = project(&device, &weight, rows)?;
                 check_rows(format, &reference, rows, &output)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Row counts that take each of the shared launch's tiles.
+const SHARED_ROWS: [usize; 5] = [2, 3, 4, 7, 16];
+
+/// Weights of different formats over one input give the outputs of their own launches.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn weights_of_one_input_project_together_as_apart() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let runtime = device.runtime();
+    let kernels = device.kernels();
+    let formats = [
+        GroupedIntFormat::Q4K,
+        GroupedIntFormat::Q6K,
+        GroupedIntFormat::Q8_0,
+    ];
+    let weights = formats
+        .into_iter()
+        .map(|format| {
+            let form = kernels.projection.term_form(format);
+            Ok(upload_weight(&device, format, form)?.0)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for rows in SHARED_ROWS {
+        let input = runtime.upload(activations(rows))?;
+        let outputs = weights
+            .iter()
+            .map(|_| runtime.upload(vec![f32::NAN; rows * OUTPUTS]))
+            .collect::<Result<Vec<_>>>()?;
+        let mut segments = Vec::with_capacity(weights.len());
+        for (weight, output) in weights.iter().zip(&outputs) {
+            let WeightRef::GroupedInt(weight) = weight.weight_ref()? else {
+                return Err(Error::invariant("grouped-int weight"));
+            };
+            segments.push(DenseSegment {
+                weight: SegmentWeight::Coded(weight),
+                out: output.buffer(),
+            });
+        }
+        let graph = runtime.capture(|recording| {
+            let recorded = kernels.projection.dense_segments_rows(
+                recording,
+                rows,
+                input.buffer(),
+                &segments,
+                None,
+            )?;
+            if recorded {
+                Ok(())
+            } else {
+                Err(Error::unsupported("shared grouped-int launch"))
+            }
+        })?;
+        block_on(runtime.run(graph.launch()))?;
+        for (weight, output) in weights.iter().zip(&outputs) {
+            assert_eq!(runtime.read(output)?, project(&device, weight, rows)?);
         }
     }
     Ok(())

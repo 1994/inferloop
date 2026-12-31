@@ -76,3 +76,17 @@ fn resumes_when_the_text_turns_predictable() {
     let used = serve(&mut planner, (8, 8), us, WARMUP, |_| DEEPEST);
     assert!(mostly(used, 2), "{used:?}");
 }
+
+#[test]
+fn a_depth_that_keeps_losing_is_measured_less_and_less() {
+    let mut planner = RoundPlanner::default();
+    let us = [1000.0, 1750.0, 2500.0];
+    let early = serve(&mut planner, (4, 4), us, WARMUP, |_| 0);
+    serve(&mut planner, (4, 4), us, 10 * WARMUP, |_| 0);
+    let late = serve(&mut planner, (4, 4), us, 10 * WARMUP, |_| 0);
+    assert!(
+        late[1] + late[2] < 4 * (early[1] + early[2]),
+        "{early:?} {late:?}"
+    );
+    assert!(late[1] > 0 && late[2] > 0, "{late:?}");
+}

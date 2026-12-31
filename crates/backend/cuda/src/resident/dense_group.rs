@@ -60,7 +60,7 @@ impl Capture<'_> {
                 codes,
                 terms,
                 format,
-            } if rows == 1 && SegmentWeight::takes(*format, outputs, columns) => {
+            } if SegmentWeight::takes(*format, outputs, columns) => {
                 SegmentWeight::Coded(GroupedIntWeight {
                     format: *format,
                     codes: buffer(codes).ok()?,
@@ -127,7 +127,8 @@ impl Capture<'_> {
     }
 
     /// Filter the declared dense-group members by their weights and output geometry, stopping
-    /// at the first unsupported projection.
+    /// at the first unsupported projection, and for several rows where the weights turn from BF16
+    /// to grouped-integer or back.
     fn segment_members(
         &self,
         tensors: &[TensorSpec],
@@ -137,6 +138,7 @@ impl Capture<'_> {
         columns: usize,
     ) -> Vec<(TensorId, SegmentWeight<'_>)> {
         let single = self.arena.single_row();
+        let mut coded = None;
         outputs
             .iter()
             .zip(weights)
@@ -151,7 +153,8 @@ impl Capture<'_> {
                 }
                 let outputs = total_outputs / rows;
                 let weight = self.segment_weight(*weight_id, rows, (outputs, columns))?;
-                Some((*output, weight))
+                let kind = matches!(weight, SegmentWeight::Coded(_));
+                (rows == 1 || *coded.get_or_insert(kind) == kind).then_some((*output, weight))
             })
             .collect()
     }
@@ -204,8 +207,8 @@ impl Capture<'_> {
     /// For single-row captures (`lanes == 1`), a run is two or more BF16 or grouped-integer weights,
     /// one grouped-integer weight, or one BF16 weight of at least [`MIN_BF16_ALONE_ROWS`] rows.
     /// For multi-row captures (`2 <= lanes <= MAX_DENSE_SEGMENT_ROWS`), any one or more BF16
-    /// weights reading the same `[lanes, columns]` input record through `dense_segments_rows`,
-    /// keeping exact per-row F32 arithmetic and split-K saturation across small-`N` shapes.
+    /// weights, or any one or more grouped-integer ones, reading the same `[lanes, columns]` input
+    /// record through `dense_segments_rows`.
     /// # Errors
     /// Returns a missing activation slot or a rejected launch.
     pub(super) fn record_dense_group(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {

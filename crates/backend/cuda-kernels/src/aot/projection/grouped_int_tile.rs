@@ -29,12 +29,7 @@ struct Tile {
 }
 
 /// Compiled tiles in the order of [`ENTRIES`], narrowest first.
-const TILES: [Tile; 3] = [
-    Tile {
-        rows: 16,
-        outputs: 32,
-        teams: 4,
-    },
+const TILES: [Tile; 2] = [
     Tile {
         rows: 32,
         outputs: 64,
@@ -50,47 +45,38 @@ const TILES: [Tile; 3] = [
 /// Entry names by [`Kind`] and tile.
 const ENTRIES: [[&str; TILES.len()]; Kind::COUNT] = [
     [
-        "proj_grouped_mma_nibble_zero_m16",
         "proj_grouped_mma_nibble_zero_m32",
         "proj_grouped_mma_nibble_zero_m64",
     ],
     [
-        "proj_grouped_mma_nibble_bias_m16",
         "proj_grouped_mma_nibble_bias_m32",
         "proj_grouped_mma_nibble_bias_m64",
     ],
     [
-        "proj_grouped_mma_high1_zero_m16",
         "proj_grouped_mma_high1_zero_m32",
         "proj_grouped_mma_high1_zero_m64",
     ],
     [
-        "proj_grouped_mma_high1_bias_m16",
         "proj_grouped_mma_high1_bias_m32",
         "proj_grouped_mma_high1_bias_m64",
     ],
     [
-        "proj_grouped_mma_high2_zero_m16",
         "proj_grouped_mma_high2_zero_m32",
         "proj_grouped_mma_high2_zero_m64",
     ],
     [
-        "proj_grouped_mma_byte_zero_m16",
         "proj_grouped_mma_byte_zero_m32",
         "proj_grouped_mma_byte_zero_m64",
     ],
     [
-        "proj_grouped_mma_nibble_scaled_m16",
         "proj_grouped_mma_nibble_scaled_m32",
         "proj_grouped_mma_nibble_scaled_m64",
     ],
     [
-        "proj_grouped_mma_high1_scaled_m16",
         "proj_grouped_mma_high1_scaled_m32",
         "proj_grouped_mma_high1_scaled_m64",
     ],
     [
-        "proj_grouped_mma_high2_scaled_m16",
         "proj_grouped_mma_high2_scaled_m32",
         "proj_grouped_mma_high2_scaled_m64",
     ],
@@ -148,13 +134,24 @@ pub(super) fn split_codes<'a>(
     }
 }
 
-/// The widest tile that still launches a team per multiprocessor, as it decodes each weight for
-/// the most rows; a projection too small to fill the device takes the narrowest.
-fn tile(rows: usize, outputs: usize, multiprocessors: usize) -> usize {
-    TILES
+/// The widest tile that the rows need and that still launches a team per multiprocessor, as it
+/// decodes each weight for the most rows.
+fn filling_tile(rows: usize, outputs: usize, multiprocessors: usize) -> Option<usize> {
+    let needed = TILES
+        .iter()
+        .position(|tile| tile.rows >= rows)
+        .map_or(TILES.len(), |index| index + 1);
+    TILES[..needed]
         .iter()
         .rposition(|tile| tile.launched_teams(rows, outputs) >= multiprocessors)
-        .unwrap_or(0)
+}
+
+/// Whether `rows` rows fill a tile here and their projection the device; the narrower tiles of
+/// `grouped_rows` take the others. On RTX 5090, sixteen rows by a 2048 x 6144 weight took 13.6 us
+/// there and 16.6 us here, 24 rows by a 6144 x 2048 one, which launches too few blocks, 16.5 and
+/// 46 us.
+pub(super) fn fills(rows: usize, outputs: usize, multiprocessors: usize) -> bool {
+    rows > TILES[0].rows / 2 && filling_tile(rows, outputs, multiprocessors).is_some()
 }
 
 /// Whether these kernels take this projection of `x` by `weight`.
@@ -198,7 +195,7 @@ pub(super) fn project(
     let blocks = |extent: usize, tile: usize| {
         u32::try_from(extent.div_ceil(tile)).map_err(|_| Error::invalid("grouped-int grid"))
     };
-    let index = tile(rows, outputs, entries.multiprocessors());
+    let index = filling_tile(rows, outputs, entries.multiprocessors()).unwrap_or(0);
     let tile = TILES[index];
     let grid = (blocks(rows, tile.rows)?, blocks(outputs, tile.outputs)?, 1);
     let function = entries.function(ENTRIES[kind as usize][index])?;

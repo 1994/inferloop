@@ -10,8 +10,11 @@ const TIME_WEIGHT: f64 = 0.2;
 /// Rounds in a row that measure one depth. The first still pays for what the round before left on
 /// the device, such as the draft's catch-up, so its duration is not recorded.
 const PROBE_ROUNDS: u32 = 3;
-/// Rounds after which a depth that was not used is measured again.
+/// Rounds after which a depth that was not used is measured again. Each measurement that leaves it
+/// unused doubles the wait, so that depths which never pay cost next to nothing.
 const PROBE_INTERVAL: u64 = 128;
+/// Longest wait: a few seconds of rounds, after which the text may have turned predictable.
+const LONGEST_PROBE_INTERVAL: u64 = 1024;
 
 /// Measured cost of a round that proposes one number of candidates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +22,8 @@ struct RoundCost {
     us: f64,
     /// The round that measured it last.
     at: u64,
+    /// Rounds without a measurement after which it is due for one.
+    wait: u64,
 }
 
 /// Chooses each round's depth: the one that yields the most tokens per second, from measured
@@ -52,38 +57,37 @@ impl RoundPlanner {
         if costs.len() <= deepest {
             costs.resize(deepest + 1, None);
         }
-        if let Some((probed, depth, left)) = self.probe.take()
-            && probed == slots
-            && depth <= deepest
+        let probed = self
+            .probe
+            .take()
+            .filter(|&(probed, depth, _)| probed == slots && depth <= deepest);
+        if let Some((_, depth, left)) = probed
             && left > 0
         {
             self.probe = Some((slots, depth, left - 1));
             return depth;
         }
-        // Never measured sorts first, then the longest ago.
-        let oldest = (0..=deepest)
+        let best = fastest(&costs[..=deepest], &self.acceptance);
+        if let Some((_, depth, _)) = probed
+            && let Some(cost) = &mut costs[depth]
+        {
+            cost.wait = if depth == best {
+                PROBE_INTERVAL
+            } else {
+                (2 * cost.wait).min(LONGEST_PROBE_INTERVAL)
+            };
+        }
+        // Never measured sorts first, then the longest overdue.
+        let next = (0..=deepest)
             .rev()
-            .min_by_key(|&depth| costs[depth].map(|cost| cost.at));
-        if let Some(depth) = oldest
-            && costs[depth].is_none_or(|cost| self.round > cost.at + PROBE_INTERVAL)
+            .min_by_key(|&depth| costs[depth].map(|cost| cost.at + cost.wait));
+        if let Some(depth) = next
+            && costs[depth].is_none_or(|cost| self.round > cost.at + cost.wait)
         {
             self.probe = Some((slots, depth, PROBE_ROUNDS - 1));
             return depth;
         }
-        let mut best = (0, 0.0);
-        let (mut tokens, mut reached) = (1.0, 1.0);
-        for (depth, cost) in costs.iter().enumerate().take(deepest + 1) {
-            if let Some(cost) = cost
-                && tokens / cost.us > best.1
-            {
-                best = (depth, tokens / cost.us);
-            }
-            if let Some(acceptance) = self.acceptance.get(depth) {
-                reached *= acceptance;
-                tokens += reached;
-            }
-        }
-        best.0
+        best
     }
 
     /// Record a round over `slots` slots that proposed `depth` candidates and took `elapsed_us`.
@@ -99,7 +103,12 @@ impl RoundPlanner {
             let us = cost.map_or(elapsed_us, |cost| {
                 TIME_WEIGHT.mul_add(elapsed_us - cost.us, cost.us)
             });
-            *cost = Some(RoundCost { us, at: round });
+            let wait = cost.map_or(PROBE_INTERVAL, |cost| cost.wait);
+            *cost = Some(RoundCost {
+                us,
+                at: round,
+                wait,
+            });
         }
     }
 
@@ -112,4 +121,22 @@ impl RoundPlanner {
             *estimate = ACCEPTANCE_WEIGHT.mul_add(outcome - *estimate, *estimate);
         }
     }
+}
+
+/// The depth of the most tokens per microsecond among the measured `costs`.
+fn fastest(costs: &[Option<RoundCost>], acceptance: &[f64]) -> usize {
+    let mut best = (0, 0.0);
+    let (mut tokens, mut reached) = (1.0, 1.0);
+    for (depth, cost) in costs.iter().enumerate() {
+        if let Some(cost) = cost
+            && tokens / cost.us > best.1
+        {
+            best = (depth, tokens / cost.us);
+        }
+        if let Some(acceptance) = acceptance.get(depth) {
+            reached *= acceptance;
+            tokens += reached;
+        }
+    }
+    best.0
 }

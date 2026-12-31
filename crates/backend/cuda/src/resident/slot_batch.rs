@@ -72,10 +72,6 @@ use std::iter::successors;
 use std::sync::Arc;
 use verify::{SlotVerifyGraph, SlotVerifyLane};
 
-/// Widest plain-decode rung that records one recurrent launch per lane; wider rungs batch the
-/// lanes' states, as the full-width graph does.
-const MAX_LANE_STATE_SLOTS: usize = 4;
-
 /// Slot counts of the narrow graphs a pool of `width` slots captures: powers of two below
 /// the width. A graph computes every lane it has, busy or not, so its rungs keep a step from
 /// paying for more than twice the live sequences. A verify pool needs fused recurrent state
@@ -176,13 +172,13 @@ pub fn pool_widths(
     widths
 }
 
-/// State roots of each decode rung in `rungs`: the first lanes of the pool's roots where the rung
-/// batches its states, none where it launches them lane by lane.
+/// State roots of each decode rung in `rungs`: the first lanes of the pool's roots, which one launch
+/// advances together; one slot launches its own lane.
 fn narrow_decode_roots(states: &SlotStates, rungs: &[Rung]) -> Result<Vec<States>> {
     rungs
         .iter()
         .map(|&Rung { slots, .. }| {
-            if slots > MAX_LANE_STATE_SLOTS {
+            if slots > 1 {
                 states.prefix(slots)
             } else {
                 Ok(States::new())

@@ -11,6 +11,16 @@ enum GroupedPacking { GROUPED_NIBBLE = 0, GROUPED_HIGH1 = 1, GROUPED_HIGH2 = 2, 
 
 constexpr int GROUPED_SPAN = 256;
 
+// The planes of one `[outputs, cols]` matrix; `zero` is the zero point of an unbiased one.
+struct GroupedMatrix {
+    const uint8_t* codes;
+    const uint32_t* high;
+    const float* factors;
+    const float* biases;
+    int cols;
+    int zero;
+};
+
 // How a matrix stores the terms of its groups (`TermForm` in infer-cuda-kernels): one F32 factor per
 // group and row, a factor and a bias in two buffers, or multipliers of a base per span and row.
 enum GroupedTerms { TERMS_FACTOR = 0, TERMS_BIASED = 1, TERMS_SCALED = 2, TERMS_SCALED_BIASED = 3 };

@@ -15,150 +15,21 @@
 // Numeric contract: activations and decoded weights round to BF16, products accumulate in F32.
 #pragma once
 
+#include "common/grouped_stage.cuh"
+
 namespace {
 
 using namespace infer_cuda;
 
 struct GroupedMma {
+    GroupedMatrix weight;
     float* out;
     const float* x;
-    const uint8_t* codes;
-    const uint32_t* high;
-    const float* factors;
-    const float* biases;
     int rows;
     int outputs;
-    int cols;
-    int zero;
 };
 
-constexpr int GROUPED_STEP = 64;
 constexpr int GROUPED_THREADS = 256;
-
-// Column of value `k` of `row` in a staged tile. The 16-byte columns rotate from row to row, so
-// the eight rows one `ldmatrix` reads, and the row pairs one warp stores, use distinct banks.
-__device__ __forceinline__ int grouped_column(int row, int k) {
-    return k ^ (((row & 7) ^ ((row & 8) >> 1)) << 3);
-}
-
-// The stored words of one thread's two values, 32 apart, for 16 outputs.
-template <int PACK, int TERMS>
-struct GroupedRaw {
-    uint4 low;
-    uint4 upper;
-    uint4 high[2];
-    GroupedQuad<TERMS> quad[2][2];
-};
-
-template <int PACK, int TERMS, int GROUP>
-__device__ __forceinline__ void grouped_raw_load(
-    const GroupedMma& p, GroupedRaw<PACK, TERMS>& raw, int tile, int step, int lane
-) {
-    const int spans = p.cols / GROUPED_SPAN;
-    const size_t tile_span = static_cast<size_t>(tile) * spans + step / 4;
-    const int g = step % 4;
-    if constexpr (PACK == GROUPED_BYTE) {
-        const uint4* base = reinterpret_cast<const uint4*>(p.codes) + tile_span * GROUPED_SPAN;
-        raw.low = base[g * GROUPED_STEP + lane];
-        raw.upper = base[g * GROUPED_STEP + 32 + lane];
-    } else {
-        raw.low = reinterpret_cast<const uint4*>(p.codes)[tile_span * (GROUPED_SPAN / 2) + g * 32 + lane];
-    }
-    if constexpr (PACK == GROUPED_HIGH1) {
-        raw.high[0] = reinterpret_cast<const uint4*>(p.high)[tile_span * 32 + lane];
-    } else if constexpr (PACK == GROUPED_HIGH2) {
-        const uint4* base = reinterpret_cast<const uint4*>(p.high) + tile_span * 64 + lane;
-        raw.high[0] = base[0];
-        raw.high[1] = base[32];
-    }
-    // After the swap a thread holds outputs 8 half .. 8 half + 7 of its tile.
-    const int half = lane & 1;
-#pragma unroll
-    for (int part = 0; part < 2; ++part) {
-        const int group = (g * GROUPED_STEP + 32 * part + lane) / GROUP;
-#pragma unroll
-        for (int w = 0; w < 2; ++w) {
-            grouped_quad_load<TERMS, GROUP>(
-                raw.quad[part][w], p.factors, p.biases, tile_span, group, 2 * half + w);
-        }
-    }
-}
-
-// Swap halves with the neighbouring lane: `even` and `odd` become the words of outputs
-// `8 half ..` for the even and the odd value of the lane pair.
-__device__ __forceinline__ void grouped_swap(
-    const uint4& own, int half, uint32_t (&even)[2], uint32_t (&odd)[2]
-) {
-    const uint32_t other0 = __shfl_xor_sync(0xffffffffu, half ? own.x : own.z, 1);
-    const uint32_t other1 = __shfl_xor_sync(0xffffffffu, half ? own.y : own.w, 1);
-    even[0] = half ? other0 : own.x;
-    even[1] = half ? other1 : own.y;
-    odd[0] = half ? own.z : other0;
-    odd[1] = half ? own.w : other1;
-}
-
-template <int PACK, int TERMS>
-__device__ __forceinline__ void grouped_decode(
-    const GroupedMma& p, const GroupedRaw<PACK, TERMS>& raw, int step, int lane,
-    __nv_bfloat16 (&sw)[16][GROUPED_STEP]
-) {
-    const int half = lane & 1;
-    const int pair = lane & ~1;
-    const int g = step % 4;
-    // Codes by [part][even or odd value][word of four outputs].
-    uint32_t code[2][2][2];
-    if constexpr (PACK == GROUPED_BYTE) {
-        grouped_swap(raw.low, half, code[0][0], code[0][1]);
-        grouped_swap(raw.upper, half, code[1][0], code[1][1]);
-    } else {
-        uint32_t both[2][2];
-        grouped_swap(raw.low, half, both[0], both[1]);
-#pragma unroll
-        for (int v = 0; v < 2; ++v)
-#pragma unroll
-            for (int w = 0; w < 2; ++w) {
-                code[0][v][w] = both[v][w] & 0x0f0f0f0fu;
-                code[1][v][w] = (both[v][w] >> 4) & 0x0f0f0f0fu;
-            }
-    }
-    if constexpr (PACK == GROUPED_HIGH1 || PACK == GROUPED_HIGH2) {
-        constexpr int BITS = PACK == GROUPED_HIGH1 ? 1 : 2;
-        uint32_t top[2][2][2];
-        grouped_swap(raw.high[0], half, top[0][0], top[0][1]);
-        if constexpr (BITS == 2) grouped_swap(raw.high[1], half, top[1][0], top[1][1]);
-#pragma unroll
-        for (int part = 0; part < 2; ++part)
-#pragma unroll
-            for (int v = 0; v < 2; ++v)
-#pragma unroll
-                for (int w = 0; w < 2; ++w)
-                    code[part][v][w] |= BITS == 1 ? grouped_spread<1>(top[0][v][w], 2 * g + part)
-                                                  : grouped_spread<2>(top[part][v][w], g);
-    }
-#pragma unroll
-    for (int part = 0; part < 2; ++part) {
-#pragma unroll
-        for (int w = 0; w < 2; ++w) {
-            float factor[4], bias[4];
-            grouped_quad_terms(raw.quad[part][w], factor, bias);
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const float scale = 256.f * factor[b];
-                float shift;
-                if constexpr (grouped_biased(TERMS)) {
-                    shift = scale + bias[b];
-                } else {
-                    shift = factor[b] * (256.f + p.zero);
-                }
-                const float even = fmaf(scale, grouped_mantissa(code[part][0][w], b), -shift);
-                const float odd = fmaf(scale, grouped_mantissa(code[part][1][w], b), -shift);
-                const int row = 8 * half + 4 * w + b;
-                *reinterpret_cast<__nv_bfloat162*>(&sw[row][grouped_column(row, 32 * part + pair)]) =
-                    __floats2bfloat162_rn(even, odd);
-            }
-        }
-    }
-}
 
 template <int BM, int BN, int KSPLIT>
 struct GroupedBuffers {
@@ -187,7 +58,8 @@ __device__ __forceinline__ void grouped_int_mma(const GroupedMma& p) {
     const int warp = t / 32;
     const int m_base = blockIdx.x * BM;
     const int n_base = blockIdx.y * BN;
-    const int steps = p.cols / GROUPED_STEP;
+    const int cols = p.weight.cols;
+    const int steps = cols / GROUPED_STEP;
     const int m0 = warp / WN * (BM / WM);
     const int n0 = warp % WN * (BN / WN);
     const int tile = n_base / 16 + t / 32;
@@ -205,7 +77,7 @@ __device__ __forceinline__ void grouped_int_mma(const GroupedMma& p) {
     float4 xs[X_LOADS];
     auto load = [&](int step) {
         if (step >= steps) return;
-        if (decodes) grouped_raw_load<PACK, TERMS, GROUP>(p, raw, tile, step, lane);
+        if (decodes) grouped_raw_load<PACK, TERMS, GROUP>(p.weight, raw, tile, step, lane);
 #pragma unroll
         for (int i = 0; i < X_LOADS; ++i) {
             const int at = t + i * TEAM;
@@ -213,7 +85,7 @@ __device__ __forceinline__ void grouped_int_mma(const GroupedMma& p) {
             xs[i] = make_float4(0.f, 0.f, 0.f, 0.f);
             if (row < p.rows) {
                 xs[i] = *reinterpret_cast<const float4*>(
-                    p.x + static_cast<size_t>(row) * p.cols + step * GROUPED_STEP + at % 16 * 4);
+                    p.x + static_cast<size_t>(row) * cols + step * GROUPED_STEP + at % 16 * 4);
             }
         }
     };
@@ -223,7 +95,7 @@ __device__ __forceinline__ void grouped_int_mma(const GroupedMma& p) {
         const int step = round * KSPLIT + k;
         const int b = round & 1;
         if (step < steps) {
-            if (decodes) grouped_decode<PACK, TERMS>(p, raw, step, lane, s.stage.w[k][b][t / 32]);
+            if (decodes) grouped_decode<PACK, TERMS>(p.weight, raw, step, lane, s.stage.w[k][b][t / 32]);
 #pragma unroll
             for (int i = 0; i < X_LOADS; ++i) {
                 const int at = t + i * TEAM;
@@ -287,14 +159,14 @@ __device__ __forceinline__ void grouped_int_mma(const GroupedMma& p) {
         float* out, const float* x, const uint8_t* codes, const uint32_t* high,                  \
         const float* factors, const float* biases, int rows, int outputs, int cols, int zero) {  \
         grouped_int_mma<PACK, TERMS, GROUP, BM, BN, WM, KSPLIT>(                                  \
-            GroupedMma{out, x, codes, high, factors, biases, rows, outputs, cols, zero});        \
+            GroupedMma{{codes, high, factors, biases, cols, zero}, out, x, rows, outputs});      \
     }
 
-// One entry per activation-row tile; the narrower the batch, the more the reduction is split. The
-// narrow tiles launch fewer blocks than an SM can hold and keep the registers of a whole SM; the
-// wide one runs two blocks per SM.
+// One entry per activation-row tile; narrower batches and weights
+// too small to fill the device take the tiles of `dense-gemv/grouped_warps.cuh`. The 32-row tile
+// splits the reduction and launches fewer blocks than an SM can hold, so it keeps the registers of
+// a whole SM; the wide one runs two blocks per SM.
 #define GROUPED_INT_MMA_ENTRIES(NAME, PACK, TERMS, GROUP)                    \
-    GROUPED_INT_MMA_ENTRY(NAME, PACK, TERMS, GROUP, m16, 16, 32, 1, 4, 1)       \
     GROUPED_INT_MMA_ENTRY(NAME, PACK, TERMS, GROUP, m32, 32, 64, 1, 2, 1)       \
     GROUPED_INT_MMA_ENTRY(NAME, PACK, TERMS, GROUP, m64, 64, 128, 2, 1, 2)
 
