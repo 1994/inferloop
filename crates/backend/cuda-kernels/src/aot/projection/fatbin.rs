@@ -7,16 +7,16 @@ use super::super::driver::Function;
 use super::super::runtime::{
     Allocation, Argument, DType, Device, Graph, bf16, f4e2m1fnx2, f8e4m3fn, f16,
 };
-use super::grouped_int_dot::RowsShape;
-use super::{dense_gemv, grouped_int_dot, grouped_int_tile};
+use super::grouped_int_tile::RowsShape;
+use super::{dense_gemv, grouped_int_tile};
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
-    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
+    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight, TermForm,
 };
 use crate::contract::kernels::{
     DenseBf16Out, DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LmHeadExactScratch,
-    LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_MMA_ROWS, Projection, SegmentBf16Input,
-    SegmentInput, SegmentWeight, WeightRef,
+    LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_MMA_ROWS, Projection,
+    ResidualProjectionBuffers, SegmentBf16Input, SegmentInput, SegmentWeight, WeightRef,
 };
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, FUSED_THREE_OUTPUTS,
@@ -27,7 +27,7 @@ use crate::contract::plan::{
 use crate::contract::recording::Recording;
 use crate::contract::{MatvecGeometry, ProbeGeometry};
 use infer_core::{Error, Result};
-use infer_ir::CodeOffset;
+use infer_ir::{CodeOffset, GroupedIntFormat};
 use std::any::{TypeId, type_name};
 use std::sync::{Arc, OnceLock};
 
@@ -38,7 +38,7 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 59] = [
+const DENSE_ENTRIES: [&str; 68] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -98,6 +98,15 @@ const DENSE_ENTRIES: [&str; 59] = [
     "proj_grouped_mma_byte_zero_m16",
     "proj_grouped_mma_byte_zero_m32",
     "proj_grouped_mma_byte_zero_m64",
+    "proj_grouped_mma_nibble_scaled_m16",
+    "proj_grouped_mma_nibble_scaled_m32",
+    "proj_grouped_mma_nibble_scaled_m64",
+    "proj_grouped_mma_high1_scaled_m16",
+    "proj_grouped_mma_high1_scaled_m32",
+    "proj_grouped_mma_high1_scaled_m64",
+    "proj_grouped_mma_high2_scaled_m16",
+    "proj_grouped_mma_high2_scaled_m32",
+    "proj_grouped_mma_high2_scaled_m64",
 ];
 
 const FP8_ROWS_MIN: usize = 2;
@@ -397,7 +406,6 @@ fn proj_function(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
 pub fn preload(ordinal: usize) -> Result<()> {
     let _ = proj_function(ordinal, "proj_dense_bf16")?;
     dense_gemv::preload(ordinal)?;
-    grouped_int_dot::preload(ordinal)?;
     Ok(())
 }
 
@@ -677,10 +685,10 @@ fn launch_grouped_int_general(
     if rows == 0 {
         return Err(Error::unsupported("grouped-int projection over zero rows"));
     }
-    grouped_int_dot::validate_grouped_int(&weight, outputs, columns, 1)?;
+    grouped_int_tile::validate_grouped_int(&weight, outputs, columns, 1)?;
     let _ = out.require("grouped-int output", rows * outputs)?;
     let _ = x.require("grouped-int input", rows * columns)?;
-    let (codes, high) = grouped_int_dot::split_codes(&weight, outputs * columns)?;
+    let (codes, high) = grouped_int_tile::split_codes(&weight, outputs * columns)?;
     let (packing, high_bits) = match CodePacking::of(weight.format) {
         CodePacking::Nibble => (PACKING_NIBBLE, 0i32),
         CodePacking::NibbleHigh { high_bits } => (PACKING_HIGH, idx(high_bits as usize)?),
@@ -693,10 +701,8 @@ fn launch_grouped_int_general(
     recording.retain(out);
     recording.retain(x);
     recording.retain(weight.codes);
-    recording.retain(weight.factors);
-    if let Some(biases) = weight.biases {
-        recording.retain(biases);
-    }
+    let (factors, biases) = weight.terms.values()?;
+    weight.terms.retain(recording);
     let (grid, threads) = gemm_grid(rows, outputs)?;
     launch_record(
         ordinal,
@@ -709,8 +715,8 @@ fn launch_grouped_int_general(
             Argument::buffer(x),
             Argument::buffer(codes),
             Argument::Address(high.map_or(0, Buffer::address)),
-            Argument::buffer(weight.factors),
-            Argument::Address(weight.biases.map_or(0, Buffer::address)),
+            Argument::buffer(factors),
+            Argument::Address(biases.map_or(0, Buffer::address)),
             Argument::I32(idx(rows)?),
             Argument::I32(idx(outputs)?),
             Argument::I32(idx(columns)?),
@@ -1644,16 +1650,16 @@ impl Projection for FatbinProjection {
             WeightRef::GroupedInt(w) => {
                 let aligned = outputs.is_multiple_of(GROUPED_INT_TILE_ROWS)
                     && x.address().is_multiple_of(VECTOR_BYTES)
-                    && w.factors.address().is_multiple_of(VECTOR_BYTES)
-                    && w.biases
-                        .is_none_or(|b| b.address().is_multiple_of(VECTOR_BYTES));
+                    && w.terms.aligned(VECTOR_BYTES);
                 let shape = RowsShape {
                     rows,
                     outputs,
                     columns,
                 };
-                if aligned && grouped_int_dot::available(self.ordinal, w.format, rows)? {
-                    return grouped_int_dot::project(self.ordinal, recording, shape, out, x, w);
+                if aligned
+                    && dense_gemv::project_grouped_rows(self.ordinal, recording, shape, out, x, w)?
+                {
+                    return Ok(());
                 }
                 launch_grouped_int(self.ordinal, recording, shape, out, x, w)
             }
@@ -1763,6 +1769,22 @@ impl Projection for FatbinProjection {
         scratch: Option<Buffer<'_, f32>>,
     ) -> Result<bool> {
         dense_gemv::project_rows(self.ordinal, recording, rows, x, segments, scratch)
+    }
+
+    fn term_form(&self, format: GroupedIntFormat) -> TermForm {
+        TermForm::smallest(format)
+    }
+
+    fn supports_residual_projection(&self) -> bool {
+        dense_gemv::available(self.ordinal)
+    }
+
+    fn residual_projection(
+        &self,
+        recording: &Recording<'_>,
+        run: &ResidualProjectionBuffers<'_>,
+    ) -> Result<bool> {
+        dense_gemv::project_residual(self.ordinal, recording, run)
     }
 
     fn dense_segments_bf16(

@@ -485,13 +485,15 @@ fn scatter_norm_matches_the_scalar_reference() {
     for width in [64, 100, 256] {
         for narrow in [false, true] {
             for gated in [false, true] {
-                check_scatter_norm(width, narrow, gated);
+                for injected in [false, true] {
+                    check_scatter_norm(width, narrow, gated, injected);
+                }
             }
         }
     }
 }
 
-fn check_scatter_norm(width: usize, narrow: bool, gated: bool) {
+fn check_scatter_norm(width: usize, narrow: bool, gated: bool, injected: bool) {
     let (device, _) = Device::open(0).expect("CUDA device");
     let bench = Bench {
         device,
@@ -500,11 +502,14 @@ fn check_scatter_norm(width: usize, narrow: bool, gated: bool) {
     };
     let total = ROWS * STREAMS * width;
     let (x, weight) = (pattern(total, 1), pattern(STREAMS * width, 2));
+    // The injected form also covers a stored weight that is an offset from one.
+    let offset = if injected { 1.0 } else { 0.0 };
+    let scale: Vec<f32> = weight.iter().map(|value| value + offset).collect();
     let (block, shared) = (pattern(ROWS * width, 3), pattern(ROWS * width, 4));
     let (inject, scalar) = (pattern(ROWS * STREAMS, 5), pattern(ROWS, 6));
     let [residual, d_block, d_shared, d_inject, d_scalar] =
         [&x, &block, &shared, &inject, &scalar].map(|values| bench.upload(values));
-    let gamma = bench.device.upload(weight.clone()).expect("upload");
+    let gamma = bench.device.upload(weight).expect("upload");
     let normalized_out = bench.zeros(total);
     bench.run(|recording, kernels| {
         let covered = kernels.stream_residual.scatter_norm(
@@ -515,8 +520,8 @@ fn check_scatter_norm(width: usize, narrow: bool, gated: bool) {
                 residual: residual.buffer(),
                 block: d_block.buffer(),
                 shared: gated.then(|| (d_shared.buffer(), d_scalar.buffer())),
-                inject: d_inject.buffer(),
-                weight: gamma.buffer(),
+                inject: injected.then(|| d_inject.buffer()),
+                weight: (gamma.buffer(), offset),
             },
             shape(width),
             EPSILON,
@@ -541,7 +546,12 @@ fn check_scatter_norm(width: usize, narrow: bool, gated: bool) {
             } else {
                 0.0
             };
-            kept((2.0 * sigmoid(inject[stream])).mul_add(block[at] + extra, x[i]))
+            let weight = if injected {
+                2.0 * sigmoid(inject[stream])
+            } else {
+                1.0
+            };
+            kept(weight.mul_add(block[at] + extra, x[i]))
         })
         .collect();
     bench.check(&residual, &updated, "updated residual");
@@ -550,7 +560,7 @@ fn check_scatter_norm(width: usize, narrow: bool, gated: bool) {
         .enumerate()
         .flat_map(|(group, values)| {
             let at = group % STREAMS * width;
-            normalized(values, &weight[at..at + width])
+            normalized(values, &scale[at..at + width])
         })
         .collect();
     bench.check(&normalized_out, &expected, "normalized residual");

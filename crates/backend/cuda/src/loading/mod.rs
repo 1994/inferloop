@@ -14,7 +14,7 @@ use head_padding::pad_package;
 mod concurrency;
 pub(crate) mod draft;
 pub(crate) mod grouped_int_tiled;
-pub use grouped_int_tiled::GroupedIntTiled;
+pub use grouped_int_tiled::{GroupedIntTiled, TiledTerms};
 mod kv_policy;
 mod kv_scales;
 mod projection_quantization;

@@ -4,12 +4,13 @@
 //! Zero `unsafe`: launches delegate to `aot::core_module::record_3d` over checked operand buffers.
 use super::super::core_module::{CoreEntries, record_3d};
 use super::super::runtime::Argument;
-use super::grouped_int_dot::{RowsShape, split_codes, validate_grouped_int};
 use crate::contract::buffer::Buffer;
-use crate::contract::grouped_int::{GroupedIntKind as Kind, GroupedIntWeight};
+use crate::contract::grouped_int::{
+    CodePacking, GroupedIntKind as Kind, GroupedIntLayout, GroupedIntWeight,
+};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
-use infer_ir::CodeOffset;
+use infer_ir::{CodeOffset, GROUPED_INT_SPAN};
 
 /// Threads of one CTA (`GROUPED_THREADS`).
 const THREADS: u32 = 256;
@@ -78,12 +79,72 @@ const ENTRIES: [[&str; TILES.len()]; Kind::COUNT] = [
         "proj_grouped_mma_byte_zero_m32",
         "proj_grouped_mma_byte_zero_m64",
     ],
+    [
+        "proj_grouped_mma_nibble_scaled_m16",
+        "proj_grouped_mma_nibble_scaled_m32",
+        "proj_grouped_mma_nibble_scaled_m64",
+    ],
+    [
+        "proj_grouped_mma_high1_scaled_m16",
+        "proj_grouped_mma_high1_scaled_m32",
+        "proj_grouped_mma_high1_scaled_m64",
+    ],
+    [
+        "proj_grouped_mma_high2_scaled_m16",
+        "proj_grouped_mma_high2_scaled_m32",
+        "proj_grouped_mma_high2_scaled_m64",
+    ],
 ];
 
 impl Tile {
     /// Warp teams of a whole launch, each walking its own share of the weights.
     const fn launched_teams(self, rows: usize, outputs: usize) -> usize {
         rows.div_ceil(self.rows) * outputs.div_ceil(self.outputs) * self.teams
+    }
+}
+
+/// Matrix extents of a multi-row projection: `[rows, outputs]` from `[rows, columns]`.
+#[derive(Clone, Copy)]
+pub(super) struct RowsShape {
+    pub(super) rows: usize,
+    pub(super) outputs: usize,
+    pub(super) columns: usize,
+}
+
+/// Check `weight` holds an `[outputs, columns]` matrix whose spans a kernel decoding
+/// `spans_per_step` spans per iteration can walk.
+pub(super) fn validate_grouped_int(
+    weight: &GroupedIntWeight<'_>,
+    outputs: usize,
+    columns: usize,
+    spans_per_step: usize,
+) -> Result<()> {
+    let format = weight.format;
+    let layout = GroupedIntLayout::new(format, outputs, columns)?;
+    if !columns.is_multiple_of(GROUPED_INT_SPAN * spans_per_step)
+        || weight.codes.len() != layout.codes
+        || !weight.terms.fills(format, &layout)
+    {
+        return Err(Error::unsupported(format!(
+            "{} projection shape or layout",
+            format.label()
+        )));
+    }
+    Ok(())
+}
+
+/// The codes of `weight`, `values` of them, as the kernels bind them: nibble plane then optional high plane.
+pub(super) fn split_codes<'a>(
+    weight: &GroupedIntWeight<'a>,
+    values: usize,
+) -> Result<(Buffer<'a, u8>, Option<Buffer<'a, u8>>)> {
+    let codes = weight.codes;
+    match CodePacking::of(weight.format).nibble_plane(values) {
+        Some(plane) => Ok((
+            codes.slice(0..plane)?,
+            Some(codes.slice(plane..codes.len())?),
+        )),
+        None => Ok((codes, None)),
     }
 }
 
@@ -99,16 +160,11 @@ fn tile(rows: usize, outputs: usize, multiprocessors: usize) -> usize {
 /// Whether these kernels take this projection of `x` by `weight`.
 pub(super) fn takes(shape: RowsShape, x: Buffer<'_, f32>, weight: &GroupedIntWeight<'_>) -> bool {
     shape.rows > 0
-        && Kind::of(weight.format).is_some()
+        && weight.kind().is_some()
         && shape.outputs.div_ceil(TILES[0].outputs) <= MAX_GRID_Y
-        && [
-            x.address(),
-            weight.codes.address(),
-            weight.factors.address(),
-        ]
-        .into_iter()
-        .chain(weight.biases.map(Buffer::address))
-        .all(|address| address.is_multiple_of(VECTOR_BYTES))
+        && x.address().is_multiple_of(VECTOR_BYTES)
+        && weight.codes.address().is_multiple_of(VECTOR_BYTES)
+        && weight.terms.aligned(VECTOR_BYTES)
 }
 
 /// Record the `[rows, outputs]` projection of `x` by `weight` into `out` through the projection
@@ -128,12 +184,16 @@ pub(super) fn project(
         outputs,
         columns,
     } = shape;
-    let kind = Kind::of(weight.format).ok_or_else(|| {
+    let kind = weight.kind().ok_or_else(|| {
         Error::unsupported(format!("{} tensor-core kernel", weight.format.label()))
     })?;
     validate_grouped_int(&weight, outputs, columns, 1)?;
-    let _ = out.require("grouped-int output", rows * outputs)?;
-    let _ = x.require("grouped-int input", rows * columns)?;
+    let elements = |width: usize| {
+        rows.checked_mul(width)
+            .ok_or_else(|| Error::invalid("grouped-int extents"))
+    };
+    let _ = out.require("grouped-int output", elements(outputs)?)?;
+    let _ = x.require("grouped-int input", elements(columns)?)?;
     let (codes, high) = split_codes(&weight, outputs * columns)?;
     let blocks = |extent: usize, tile: usize| {
         u32::try_from(extent.div_ceil(tile)).map_err(|_| Error::invalid("grouped-int grid"))
@@ -151,17 +211,15 @@ pub(super) fn project(
     recording.retain(out);
     recording.retain(x);
     recording.retain(weight.codes);
-    recording.retain(weight.factors);
-    if let Some(biases) = weight.biases {
-        recording.retain(biases);
-    }
+    weight.terms.retain(recording);
+    let (factors, biases) = weight.terms.addresses();
     let arguments = vec![
         Argument::buffer(out),
         Argument::buffer(x),
         Argument::buffer(codes),
         Argument::Address(high.map_or(0, Buffer::address)),
-        Argument::buffer(weight.factors),
-        Argument::Address(weight.biases.map_or(0, Buffer::address)),
+        Argument::Address(factors),
+        Argument::Address(biases.unwrap_or(0)),
         Argument::I32(extent(rows)?),
         Argument::I32(extent(outputs)?),
         Argument::I32(extent(columns)?),

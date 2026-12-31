@@ -15,6 +15,12 @@ const SIGMOID_GATED_NORM_NODES: usize = 3;
 const GATED_ADD_SCATTER_NODES: usize = 4;
 /// Nodes a [`ScatterNorm`] run covers when it adds one block output.
 const SCATTER_NORM_NODES: usize = 2;
+/// Nodes a [`ResidualProjection`] run covers without its optional steps: `Linear` and `Add`.
+const RESIDUAL_PROJECTION_NODES: usize = 2;
+/// Nodes a [`ResidualNorm`] run covers when it adds one block output.
+const RESIDUAL_NORM_NODES: usize = 2;
+/// Nodes that add a gated shared output to the block output of a [`ResidualNorm`].
+const GATED_SHARED_NODES: usize = 3;
 /// Nodes a [`ExpertSwiGLU`] run covers.
 const EXPERT_SWIGLU_NODES: usize = 4;
 /// Maximum consecutive same-input projections in a [`DenseGroup`].
@@ -289,6 +295,39 @@ pub struct ScatterNorm {
     pub epsilon: f32,
 }
 
+/// `Add(residual, block)` and the `Norm` that opens the next block. Later nodes read both the
+/// updated residual and its normalized form.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResidualNorm {
+    /// The block output the residual receives.
+    pub block: TensorId,
+    /// A second output and its gate: the block is then `block + sigmoid(gate) * output`.
+    pub shared: Option<(TensorId, TensorId)>,
+    pub residual: TensorId,
+    pub weight: TensorId,
+    pub updated: TensorId,
+    pub normalized: TensorId,
+    pub head_dim: usize,
+    pub epsilon: f32,
+    pub offset: f32,
+}
+
+/// The projection that closes a residual block and the steps around it:
+/// `residual + W * (silu(gate) * value)`, or with a gated shared output
+/// `residual + (block + sigmoid(scale) * W * (silu(gate) * value))`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidualProjection {
+    /// The projected row, before `gate` scales it.
+    pub value: TensorId,
+    /// The `silu` gate of the projected row; `None` projects `value` as it is.
+    pub gate: Option<TensorId>,
+    pub weight: TensorId,
+    /// `(block, scale)`: the output is scaled by `sigmoid(scale)` and added to `block`.
+    pub shared: Option<(TensorId, TensorId)>,
+    pub residual: TensorId,
+    pub updated: TensorId,
+}
+
 /// A fused run of graph nodes and the tensors it reads and writes.
 ///
 /// The run's intermediate tensors have no reader after it, so a fused kernel writes only
@@ -303,6 +342,8 @@ pub enum FusedRun {
     DepthMixNorm(DepthMixNorm),
     GatedAddScatter(GatedAddScatter),
     ScatterNorm(ScatterNorm),
+    ResidualNorm(ResidualNorm),
+    ResidualProjection(ResidualProjection),
     ScaledSilu(ScaledSilu),
     ScaleSplitSilu(ScaleSplitSilu),
     ScalePairSilu(ScalePairSilu),
@@ -338,6 +379,8 @@ impl FusedRun {
             Self::attention_inputs(graph, index).map(Self::AttentionInputs),
             Self::norm_rope(graph, index).map(Self::NormRope),
             Self::norm_consumer(graph, index).map(Self::NormConsumer),
+            Self::residual_norm(graph, index).map(Self::ResidualNorm),
+            Self::residual_projection(graph, index).map(Self::ResidualProjection),
         ];
         candidates.into_iter().flatten().find(|run| {
             graph
@@ -360,6 +403,23 @@ impl FusedRun {
             Self::ScatterNorm(run) => match run.shared {
                 None => SCATTER_NORM_NODES,
                 Some(_) => GATED_ADD_SCATTER_NODES + 1,
+            },
+            Self::ResidualProjection(run) => {
+                let product = if run.gate.is_some() {
+                    GATED_PRODUCT_NODES
+                } else {
+                    0
+                };
+                let shared = if run.shared.is_some() {
+                    GATED_SHARED_NODES
+                } else {
+                    0
+                };
+                product + shared + RESIDUAL_PROJECTION_NODES
+            }
+            Self::ResidualNorm(run) => match run.shared {
+                None => RESIDUAL_NORM_NODES,
+                Some(_) => GATED_SHARED_NODES + RESIDUAL_NORM_NODES,
             },
             Self::ScaleSplitSilu(_) | Self::ScalePairSilu(_) => SCALE_SILU_NODES,
             Self::ExpertDownCombine(_) => 2,
@@ -406,6 +466,25 @@ impl FusedRun {
             }
             Self::ScatterNorm(run) => {
                 let mut inputs = vec![run.block, run.residual, run.inject, run.weight];
+                inputs.extend(
+                    run.shared
+                        .iter()
+                        .flat_map(|&pair| <[TensorId; 2]>::from(pair)),
+                );
+                inputs
+            }
+            Self::ResidualProjection(run) => {
+                let mut inputs = vec![run.value, run.weight, run.residual];
+                inputs.extend(run.gate);
+                inputs.extend(
+                    run.shared
+                        .iter()
+                        .flat_map(|&pair| <[TensorId; 2]>::from(pair)),
+                );
+                inputs
+            }
+            Self::ResidualNorm(run) => {
+                let mut inputs = vec![run.block, run.residual, run.weight];
                 inputs.extend(
                     run.shared
                         .iter()
@@ -472,6 +551,8 @@ impl FusedRun {
             Self::DepthMixNorm(run) => run.output,
             Self::GatedAddScatter(run) => run.output,
             Self::ScatterNorm(run) => run.normalized,
+            Self::ResidualNorm(run) => run.normalized,
+            Self::ResidualProjection(run) => run.updated,
             Self::ScaledSilu(run) => run.output,
             Self::ScaleSplitSilu(run) => run.silu_output,
             Self::ScalePairSilu(run) => run.silu_output,
@@ -1100,6 +1181,124 @@ impl FusedRun {
         })
     }
 
+    /// The residual update and norm opening at `index`, also where [`Self::at`] prefers the
+    /// [`NormConsumer`] that includes the projection after it.
+    #[must_use]
+    pub fn residual_norm_at(graph: &DataflowGraph, index: usize) -> Option<ResidualNorm> {
+        let run = Self::residual_norm(graph, index)?;
+        let candidate = Self::ResidualNorm(run);
+        let members = graph.nodes.get(index..index + candidate.nodes())?;
+        candidate.closed(graph, index, members).then_some(run)
+    }
+
+    fn residual_norm(graph: &DataflowGraph, index: usize) -> Option<ResidualNorm> {
+        let gated = Self::gated_shared(graph, index);
+        let add = index + gated.map_or(0, |_| GATED_SHARED_NODES);
+        let [add, norm] = graph
+            .nodes
+            .get(add..)?
+            .first_chunk::<RESIDUAL_NORM_NODES>()?;
+        let TensorOp::Norm {
+            head_dim,
+            epsilon,
+            offset,
+        } = norm.op
+        else {
+            return None;
+        };
+        let &[lhs, rhs] = add.inputs.as_array()?;
+        let &[updated] = add.outputs.as_array()?;
+        let &[normed, weight] = norm.inputs.as_array()?;
+        let &[normalized] = norm.outputs.as_array()?;
+        let (residual, block, shared) = match gated {
+            None => (lhs, rhs, None),
+            Some((block, shared, sum)) if rhs == sum => (lhs, block, Some(shared)),
+            Some((block, shared, sum)) if lhs == sum => (rhs, block, Some(shared)),
+            Some(_) => return None,
+        };
+        (add.op == TensorOp::Add && normed == updated).then_some(ResidualNorm {
+            block,
+            shared,
+            residual,
+            weight,
+            updated,
+            normalized,
+            head_dim,
+            epsilon,
+            offset,
+        })
+    }
+
+    /// The residual projection opening at `index`, also where [`Self::at`] prefers the narrower
+    /// [`GatedProduct`] or [`DenseGroup`] that opens it.
+    #[must_use]
+    pub fn residual_projection_at(
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Option<ResidualProjection> {
+        let run = Self::residual_projection(graph, index)?;
+        let candidate = Self::ResidualProjection(run);
+        let members = graph.nodes.get(index..index + candidate.nodes())?;
+        candidate.closed(graph, index, members).then_some(run)
+    }
+
+    fn residual_projection(graph: &DataflowGraph, index: usize) -> Option<ResidualProjection> {
+        let product =
+            Self::gated_product(graph, index).filter(|run| run.activation == GateActivation::Silu);
+        let linear = index + product.map_or(0, |_| GATED_PRODUCT_NODES);
+        let node = graph.nodes.get(linear)?;
+        let &[input, weight] = node.inputs.as_array()?;
+        let &[projected] = node.outputs.as_array()?;
+        if node.op != TensorOp::Linear || product.is_some_and(|run| run.output != input) {
+            return None;
+        }
+        let (shared, sum, add) = match Self::gated_shared(graph, linear + 1) {
+            Some((block, (output, scale), sum)) if output == projected => {
+                (Some((block, scale)), sum, linear + 1 + GATED_SHARED_NODES)
+            }
+            _ => (None, projected, linear + 1),
+        };
+        let add = graph.nodes.get(add)?;
+        let &[lhs, rhs] = add.inputs.as_array()?;
+        let &[updated] = add.outputs.as_array()?;
+        let residual = match (lhs == sum, rhs == sum) {
+            (false, true) => lhs,
+            (true, false) => rhs,
+            _ => return None,
+        };
+        (add.op == TensorOp::Add).then_some(ResidualProjection {
+            value: product.map_or(input, |run| run.value),
+            gate: product.map(|run| run.gate),
+            weight,
+            shared,
+            residual,
+            updated,
+        })
+    }
+
+    /// `Add(block, Scale(shared, Sigmoid(gate)))` as `(block, (shared, gate), sum)`.
+    fn gated_shared(
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Option<(TensorId, (TensorId, TensorId), TensorId)> {
+        let [sigmoid, scale, add] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<GATED_SHARED_NODES>()?;
+        let &[gate] = sigmoid.inputs.as_array()?;
+        let &[coefficient] = sigmoid.outputs.as_array()?;
+        let &[shared, factor] = scale.inputs.as_array()?;
+        let &[scaled] = scale.outputs.as_array()?;
+        let &[block, contribution] = add.inputs.as_array()?;
+        let &[sum] = add.outputs.as_array()?;
+        (sigmoid.op == TensorOp::Sigmoid
+            && scale.op == TensorOp::Scale
+            && add.op == TensorOp::Add
+            && factor == coefficient
+            && contribution == scaled)
+            .then_some((block, (shared, gate), sum))
+    }
+
     fn depth_mix_norm(graph: &DataflowGraph, index: usize) -> Option<DepthMixNorm> {
         let [mix, norm] = graph.nodes.get(index..)?.first_chunk::<2>()?;
         let (
@@ -1173,6 +1372,8 @@ impl FusedRun {
             Self::DepthMixNorm(run) => vec![run.output],
             Self::GatedAddScatter(run) => vec![run.output],
             Self::ScatterNorm(run) => vec![run.updated, run.normalized],
+            Self::ResidualNorm(run) => vec![run.updated, run.normalized],
+            Self::ResidualProjection(run) => vec![run.updated],
             Self::ScaledSilu(run) => vec![run.output],
             Self::ScaleSplitSilu(run) => vec![run.silu_output, run.split_output],
             Self::ScalePairSilu(run) => vec![run.silu_output, run.pair_output],

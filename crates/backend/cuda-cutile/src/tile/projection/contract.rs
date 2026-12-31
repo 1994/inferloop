@@ -1,8 +1,8 @@
 //! cuTile implementation of the projection family.
 use super::{
-    BLOCK_BYTES, compensated_gemm, dense_gemv, entries, fp8_gemm, fp8_quant_reduction,
-    grouped_int_byte, grouped_int_dot, grouped_int_high, grouped_int_nibble, linear, linear_batch,
-    nvfp4_gemm, pool_gemv, prefill_gemm, prompt_logits, small_gemm, swizzle, vendor_fp8,
+    compensated_gemm, dense_gemv, fp8_gemm, fp8_quant_reduction, grouped_int_byte,
+    grouped_int_high, grouped_int_nibble, linear, linear_batch, nvfp4_gemm, pool_gemv,
+    prefill_gemm, prompt_logits, small_gemm, vendor_fp8,
 };
 use crate::tile::attention::attention as attention_model;
 use crate::tile::{backend_error, borrowed, capture_scope};
@@ -22,9 +22,9 @@ use infer_cuda_kernels::contract::kernels::{
 };
 use infer_cuda_kernels::contract::plan::{
     DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantKind,
-    Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, LastRowsKind,
-    LastRowsPlan, LinearRowsPlan, NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsKernel, RowsPlan,
-    SplitGemmPlan, THREE_ROWS,
+    Fp4QuantPlan, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, LastRowsKind, LastRowsPlan,
+    LinearRowsPlan, NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsKernel, RowsPlan, SplitGemmPlan,
+    THREE_ROWS,
 };
 use infer_cuda_kernels::contract::recording::Recording;
 use infer_ir::{CodeOffset, GROUPED_INT_SPAN};
@@ -288,9 +288,9 @@ fn grouped_int_rows(
     generics.insert(0, GROUPED_INT_GEMM_ROWS.to_string());
     let mut out = projection.matrix(recording, out, "projection output", (rows, outputs))?;
     let x = projection.matrix(recording, x, "projection input", (rows, columns))?;
-    let factors = projection.flat(recording, weight.factors)?;
-    let biases = weight
-        .biases
+    let (factors, biases) = weight.terms.values()?;
+    let factors = projection.flat(recording, factors)?;
+    let biases = biases
         .map(|biases| projection.flat(recording, biases))
         .transpose()?;
     let tile = (&mut out).partition([GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS]);
@@ -335,10 +335,9 @@ fn grouped_int_rows(
     .map_err(backend_error)
 }
 
-/// The grouped-int GEMV over `shape.rows` activation rows. Two or more rows take the int8
-/// dot-product kernel where the device loads it (`grouped_int_dot`); otherwise each CTA decodes
-/// its codes once for a block of up to [`GROUPED_INT_GEMV_ROWS`] rows and accumulates every row in
-/// F32 like the single-row GEMV, rather than through the GEMM's BF16 operands.
+/// The grouped-int GEMV over `shape.rows` activation rows. Each CTA decodes its codes once for a
+/// block of up to [`GROUPED_INT_GEMV_ROWS`] rows and accumulates every row in F32 like the
+/// single-row GEMV, rather than through the GEMM's BF16 operands.
 fn grouped_int_gemv(
     projection: &TileProjection,
     recording: &Recording<'_>,
@@ -354,9 +353,6 @@ fn grouped_int_gemv(
         columns,
     } = shape;
     let packing = CodePacking::of(format);
-    if grouped_int_dot::available(projection.ordinal, format, rows)? {
-        return grouped_int_dot::project(projection.ordinal, recording, shape, out, x, weight);
-    }
     let block = gemv_block_rows(rows);
     if block == 1 && packing == CodePacking::Nibble {
         return nibble_gemv(projection, recording, columns, out, x, weight);
@@ -445,8 +441,9 @@ fn gemv_launch(
             (buffer.len() / GROUPED_INT_TILE_ROWS, GROUPED_INT_TILE_ROWS),
         )
     };
-    let factors = terms(weight.factors)?;
-    let biases = weight.biases.map(terms).transpose()?;
+    let (factors, biases) = weight.terms.values()?;
+    let factors = terms(factors)?;
+    let biases = biases.map(terms).transpose()?;
     let options = CompileOptions::default().occupancy(GEMV_OCCUPANCY);
     match (packing, biases, high) {
         (CodePacking::NibbleHigh { .. }, Some(biases), Some(high)) => scope
@@ -532,9 +529,10 @@ fn nibble_gemv(
             (buffer.len() / GROUPED_INT_TILE_ROWS, GROUPED_INT_TILE_ROWS),
         )
     };
-    let factors = terms(weight.factors)?;
+    let (factors, biases) = weight.terms.values()?;
+    let factors = terms(factors)?;
     let options = CompileOptions::default().occupancy(GEMV_OCCUPANCY);
-    match weight.biases.map(terms).transpose()? {
+    match biases.map(terms).transpose()? {
         Some(biases) => scope
             .record(
                 grouped_int_nibble::gemv(out, &x, &codes, &factors, &biases)
@@ -565,8 +563,7 @@ pub(super) fn validate_grouped_int(
     let layout = GroupedIntLayout::new(format, outputs, columns)?;
     if !columns.is_multiple_of(GROUPED_INT_SPAN * spans_per_step)
         || weight.codes.len() != layout.codes
-        || weight.factors.len() != layout.terms
-        || weight.biases.map(Buffer::len) != format.has_biases().then_some(layout.terms)
+        || !weight.terms.fills(format, &layout)
     {
         return Err(Error::unsupported(format!(
             "{} projection shape or layout",

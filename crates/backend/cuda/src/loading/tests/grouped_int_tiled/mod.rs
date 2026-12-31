@@ -1,7 +1,7 @@
-use super::super::grouped_int_tiled::GroupedIntTiled;
+use super::super::grouped_int_tiled::{GroupedIntTiled, TiledTerms};
 use crate::mlp::code_shape;
-use infer_cuda_kernels::contract::{CodePacking, GROUPED_INT_TILE_ROWS};
-use infer_format::span_bytes;
+use infer_cuda_kernels::contract::{CodePacking, GROUPED_INT_TILE_ROWS, TermForm};
+use infer_format::{half_to_f32, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
 
 const ROWS: usize = 32;
@@ -45,8 +45,45 @@ fn packed_value(tiled: &GroupedIntTiled, row: usize, column: usize) -> f32 {
     let term = (tile_span * format.span_groups() + within / format.group_values())
         * GROUPED_INT_TILE_ROWS
         + lane_row;
-    let bias = tiled.biases().map_or(0.0, |biases| biases[term]);
-    format.value(code, tiled.factors()[term], bias)
+    let (factor, bias) = match tiled.terms() {
+        TiledTerms::Values { factors, biases } => (
+            factors[term],
+            biases.as_ref().map_or(0.0, |biases| biases[term]),
+        ),
+        TiledTerms::Scaled(terms) => {
+            let group = within / format.group_values();
+            scaled_terms(format, terms, tile_span, group, lane_row)
+        }
+    };
+    format.value(code, factor, bias)
+}
+
+/// The factor and bias of `group` in row `lane_row`, by the documented layout of
+/// `TermForm::Scaled`: a span's 16 bases, then its multipliers group by group.
+fn scaled_terms(
+    format: GroupedIntFormat,
+    terms: &[u8],
+    tile_span: usize,
+    group: usize,
+    lane_row: usize,
+) -> (f32, f32) {
+    let biased = format.has_biases();
+    let width = if biased { 2 } else { 1 };
+    let groups = format.span_groups();
+    let span = &terms[tile_span * 16 * width * (2 + groups)..];
+    let base = |term: usize| {
+        let at = (lane_row * width + term) * 2;
+        half_to_f32(u16::from_le_bytes([span[at], span[at + 1]]))
+    };
+    let multiplier = |term: usize| span[32 * width + (group * 16 + lane_row) * width + term];
+    if biased {
+        (
+            base(0) * f32::from(multiplier(0)),
+            base(1) * f32::from(multiplier(1)),
+        )
+    } else {
+        (base(0) * f32::from(multiplier(0).cast_signed()), 0.0)
+    }
 }
 
 /// The nibble of `within` in its span, from the nibble plane at the head of `codes`.
@@ -64,29 +101,38 @@ fn every_format_round_trips_through_the_tiled_layout() {
         let mut expected = vec![0.0f32; ROWS * COLUMNS];
         let ty = infer_format::stored_type(format);
         infer_format::dequantize(ty, &blocks, &mut expected).unwrap();
-        let tiled = GroupedIntTiled::from_blocks(format, ROWS, COLUMNS, &blocks).unwrap();
-        assert_eq!(tiled.code_shape(), code_shape(format, ROWS, COLUMNS));
-        assert_eq!(tiled.biases().is_some(), format.has_biases());
-        for row in 0..ROWS {
-            for column in 0..COLUMNS {
-                let actual = packed_value(&tiled, row, column);
-                assert_eq!(
-                    actual.to_bits(),
-                    expected[row * COLUMNS + column].to_bits(),
-                    "{} at ({row}, {column})",
-                    format.label()
-                );
+        for form in [TermForm::Values, TermForm::smallest(format)] {
+            let tiled = GroupedIntTiled::from_blocks(format, form, ROWS, COLUMNS, &blocks).unwrap();
+            assert_eq!(tiled.code_shape(), code_shape(format, ROWS, COLUMNS));
+            if let TiledTerms::Values { biases, .. } = tiled.terms() {
+                assert_eq!(biases.is_some(), format.has_biases());
+            }
+            for row in 0..ROWS {
+                for column in 0..COLUMNS {
+                    let actual = packed_value(&tiled, row, column);
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected[row * COLUMNS + column].to_bits(),
+                        "{} {form:?} at ({row}, {column})",
+                        format.label()
+                    );
+                }
             }
         }
     }
 }
 
 #[test]
-fn rejects_partial_tiles_and_short_payloads() {
+fn rejects_partial_tiles_short_payloads_and_foreign_forms() {
     let format = GroupedIntFormat::Q8_0;
     let blocks = payload(format);
-    assert!(GroupedIntTiled::from_blocks(format, ROWS - 1, COLUMNS, &blocks).is_err());
-    assert!(GroupedIntTiled::from_blocks(format, ROWS, COLUMNS, &blocks[1..]).is_err());
+    let pack = |form, rows, blocks: &[u8]| {
+        GroupedIntTiled::from_blocks(format, form, rows, COLUMNS, blocks)
+    };
+    assert!(pack(TermForm::Values, ROWS, &blocks).is_ok());
+    assert!(pack(TermForm::Values, ROWS - 1, &blocks).is_err());
+    assert!(pack(TermForm::Values, ROWS, &blocks[1..]).is_err());
+    assert!(pack(TermForm::Scaled, ROWS, &blocks).is_err());
 }
 
 mod rows;

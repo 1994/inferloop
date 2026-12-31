@@ -18,12 +18,14 @@ fn fused_run_order_preserves_mode_sets_and_priorities() {
     assert_eq!(
         eligible_kinds(CaptureMode::Flat),
         vec![
+            FusedRunKind::ResidualProjection,
             FusedRunKind::StreamGateProjection,
             FusedRunKind::DenseGroup,
             FusedRunKind::NormedMix,
             FusedRunKind::NormedGroup,
             FusedRunKind::MoeFusedRun,
             FusedRunKind::StreamResidualFusedRun,
+            FusedRunKind::ResidualNorm,
             FusedRunKind::NormRopeFlat,
             FusedRunKind::ProductRun,
             FusedRunKind::AttentionInputBatch,
@@ -39,6 +41,7 @@ fn fused_run_order_preserves_mode_sets_and_priorities() {
             FusedRunKind::NormedMix,
             FusedRunKind::MoeFusedRun,
             FusedRunKind::StreamResidualFusedRun,
+            FusedRunKind::ResidualNorm,
             FusedRunKind::ProductRun,
         ]
     );
@@ -51,6 +54,7 @@ fn fused_run_order_preserves_mode_sets_and_priorities() {
             FusedRunKind::DenseGroup,
             FusedRunKind::MoeFusedRun,
             FusedRunKind::StreamResidualFusedRun,
+            FusedRunKind::ResidualNorm,
             FusedRunKind::ProductRun,
         ]
     );

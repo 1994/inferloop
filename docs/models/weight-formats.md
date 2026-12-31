@@ -45,14 +45,16 @@ GGML 的 Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K 走同一条路径，每个事�
 |---|---|
 | 格式标签与几何（code 位宽、group 大小、zero point / bias） | `infer_ir::GroupedIntFormat` |
 | GGML block 的位布局 | `infer_format::gguf::grouped::decode_span`（CPU 参考 `dequantize` 也走它） |
-| 设备布局（packing、tile、term 下标） | `infer_cuda_kernels::contract::{CodePacking, GroupedIntLayout}` |
+| 设备布局（packing、tile、term 下标与存储形式） | `infer_cuda_kernels::contract::{CodePacking, GroupedIntLayout, TermForm}` |
 | CUDA host 打包 | `loading::GroupedIntTiled`（按 packing 分支，不按格式） |
-| 设备上已编译的编码组合（packing × 零点或 bias × group） | `infer_cuda_kernels::contract::GroupedIntKind` |
+| 设备上已编译的编码组合（packing × 零点或 bias × group × 存储形式） | `infer_cuda_kernels::contract::GroupedIntKind` |
 | CUDA kernel | 解码原语只在 `kernels/common/grouped_int.cuh`，按 `GroupedIntKind` 实例化，不按格式名分支 |
 
 每种格式解码为每值一个无符号 code 加每组一个 factor（和 bias）。4-bit code 两个一字节；5/6-bit 的低 4 位同样打包，高 1–2 位放在 nibble 之后的高位平面；8-bit 按字节存放。
 
-CUDA 按激活行数选 kernel：单行走带宽型 GEMV，同一输入的多个投影（格式可以不同，可与 BF16 混排）合成一次启动；两到四行走 int8 点积；更多行走 BF16 张量核 tile，每个块把权重解码一次、供 16 / 32 / 64 行激活共用。没有编译对应组合的格式由通用行 kernel 执行。
+factor 与 bias 有两种存储形式（`TermForm`）。`Values` 每组直接存 F32。`Scaled` 保留 Q4_K / Q5_K / Q6_K 的两级缩放：每 256 值一个半精度基数，每组一个 8-bit 乘数，kernel 解码时相乘，得到的 F32 与 `Values` 逐位相同。Q4_K 因此从每权重 6 bit 降到 4.6 bit，Q6_K 从 8 bit 降到 6.6 bit。后端用 `ProjectionOps::term_form` 声明它的 kernel 读哪种形式，加载时只上传那一种。
+
+CUDA 按激活行数选 kernel：单行走带宽型 GEMV，同一输入的多个投影（格式可以不同，可与 BF16 混排）合成一次启动，投影前的归一化与收尾投影后的残差加也并入同一次启动；两到四行走同一种带宽型 GEMV，code 只解码一次、与每行的激活各做一次 F32 乘加；更多行走 BF16 张量核 tile，每个块把权重解码一次、供 16 / 32 / 64 行激活共用。没有编译对应组合的格式由通用行 kernel 执行。
 
 `GgufPackage` 只返回原始 block，由各后端自己打包，Metal 复用 `decode_span` 与 `GroupedIntFormat`。新增一个与现有 packing 兼容的格式只需：`GroupedIntFormat` 一个变体、`decode_span` 一个分支、后端声明一行。
 

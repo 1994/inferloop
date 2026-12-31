@@ -15,9 +15,7 @@ use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::aot::fatbin::embedded;
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer, Owner};
-use infer_cuda_kernels::contract::grouped_int::{
-    GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntLayout,
-};
+use infer_cuda_kernels::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
 use infer_cuda_kernels::contract::kernels::{
     DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS,
     LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
@@ -364,25 +362,23 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
             }
         }
         SegmentWeight::Coded(weight) => {
-            let kind = GroupedIntKind::of(weight.format)
+            let kind = weight
+                .kind()
                 .ok_or_else(|| Error::unsupported("dense GEMV grouped segment format"))?;
             let zero = match weight.format.offset() {
                 CodeOffset::Zero(zero) => i32::from(zero),
                 CodeOffset::Bias => 0,
             };
             let layout = GroupedIntLayout::new(weight.format, outputs, columns)?;
-            if weight.codes.len() != layout.codes
-                || weight.factors.len() != layout.terms
-                || weight.biases.map(Buffer::len)
-                    != weight.format.has_biases().then_some(layout.terms)
-            {
+            if weight.codes.len() != layout.codes || !weight.terms.fills(weight.format, &layout) {
                 return Err(Error::invalid("dense GEMV grouped segment layout"));
             }
+            let (factors, biases) = weight.terms.addresses();
             Operands {
                 storage: GROUPED_STORAGE | (kind as i32) << KIND_SHIFT | zero << ZERO_SHIFT,
                 weight: weight.codes.address(),
-                factors: weight.factors.address(),
-                biases: weight.biases.map(Buffer::address),
+                factors,
+                biases,
                 units: outputs / GROUPED_INT_TILE_ROWS,
             }
         }
@@ -519,10 +515,7 @@ pub(super) fn project(
             SegmentWeight::Bf16(weight) => recording.retain(weight),
             SegmentWeight::Coded(weight) => {
                 recording.retain(weight.codes);
-                recording.retain(weight.factors);
-                if let Some(biases) = weight.biases {
-                    recording.retain(biases);
-                }
+                weight.terms.retain(recording);
             }
             SegmentWeight::Fp8Block { .. } | SegmentWeight::Fp8Channel { .. } => {}
         }

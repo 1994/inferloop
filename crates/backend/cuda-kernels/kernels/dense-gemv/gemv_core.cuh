@@ -59,44 +59,10 @@ __device__ __forceinline__ float dot8(uint4 packed, float4 low, float4 high, flo
     return sum;
 }
 
-// The input row a launch projects, optionally RMS-normalized (`inverse`, 1 when not) and then
-// scaled by `weight + offset` per value.
-struct Input {
-    const float* row;
-    float inverse;
-    const float* weight;
-    float offset;
-};
-
-// Four consecutive input values from column `c`, a multiple of four.
-__device__ __forceinline__ float4 load4(const Input& in, int c) {
-    float4 v = *reinterpret_cast<const float4*>(in.row + c);
-    v.x *= in.inverse;
-    v.y *= in.inverse;
-    v.z *= in.inverse;
-    v.w *= in.inverse;
-    if (in.weight != nullptr) {
-        const float4 w = *reinterpret_cast<const float4*>(in.weight + c);
-        v.x *= w.x + in.offset;
-        v.y *= w.y + in.offset;
-        v.z *= w.z + in.offset;
-        v.w *= w.w + in.offset;
-    }
-    return v;
-}
-
-// One input value at column `c`.
-__device__ __forceinline__ float load1(const Input& in, int c) {
-    float v = in.row[c] * in.inverse;
-    if (in.weight != nullptr) {
-        v *= in.weight[c] + in.offset;
-    }
-    return v;
-}
-
 // One BF16 output row: this warp's share of the columns, reduced over the warp.
+template <typename In>
 __device__ __forceinline__ float bf16_row(
-    const Input& x, const __nv_bfloat16* weights, int columns, int row, int part, int split,
+    const In& x, const __nv_bfloat16* weights, int columns, int row, int part, int split,
     int lane) {
     const uint4* weight =
         reinterpret_cast<const uint4*>(weights + static_cast<int64_t>(row) * columns);

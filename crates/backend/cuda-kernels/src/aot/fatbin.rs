@@ -162,8 +162,6 @@ pub mod embedded {
         include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-qsa.fatbin"));
     pub const EXPERT_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert-ops.fatbin"));
     pub const DENSE_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense-gemv.fatbin"));
-    pub const GROUPED_INT_DOT: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/grouped-int-dot.fatbin"));
     pub const IMAGE_PREPROCESS: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/image-preprocess.fatbin"));
     pub const SIMT_ATTENTION: &[u8] =

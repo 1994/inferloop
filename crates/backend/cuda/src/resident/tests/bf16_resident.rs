@@ -1354,7 +1354,16 @@ fn expert_stream_graph() -> Result<DataflowGraph> {
     let block = b.node(TensorOp::Add, vec![combined, shared], HIDDEN_DIM)?;
     let scatter = TensorOp::StreamScatterAdd { streams };
     let output = b.node(scatter, vec![residual, block, inject], total)?;
-    let hidden = b.node(mean(), vec![output, output], HIDDEN_DIM)?;
+    // The next block's norm. Its weights hold the declared offset, as the loader leaves them.
+    let gamma = b.weight([1, total])?;
+    let norm = TensorOp::GroupedRmsNorm {
+        streams,
+        head_dim: HIDDEN_DIM,
+        epsilon: SPARSE_NORM_EPS,
+        offset: 1.0,
+    };
+    let normed = b.node(norm, vec![output, gamma], total)?;
+    let hidden = b.node(mean(), vec![normed, output], HIDDEN_DIM)?;
     let logits = b.linear(hidden, VOCAB_SIZE)?;
     let mut graph = b.graph;
     graph.input = Some(input);

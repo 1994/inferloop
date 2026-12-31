@@ -6,13 +6,14 @@ use super::super::core_module::record_3d;
 use super::super::driver::Function;
 use super::super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::super::runtime::Argument;
+use super::grouped_int_tile::RowsShape;
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer};
-use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntLayout};
+use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntWeight};
 use crate::contract::kernels::{
     DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK,
     LMHEAD_TOP_BLOCKS, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers,
-    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput,
-    SegmentWeight,
+    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, ResidualProjectionBuffers,
+    SegmentBf16Input, SegmentInput, SegmentWeight,
 };
 use crate::contract::plan::{DENSE_GEMV_VECTOR, DENSE_MMA_K_STEP, hc_up_gate_columns_supported};
 use crate::contract::recording::Recording;
@@ -73,6 +74,18 @@ const BF16_SINGLE_LEADING_ARGUMENTS: usize = 3;
 const BF16_ROWS_LEADING_ARGUMENTS: usize = 5;
 const BF16_SEGMENT_ARGUMENTS: usize = 3;
 const MIN_BLOCKS_PER_MULTIPROCESSOR: usize = 2;
+/// Fewest rows of the grouped-integer few-row kernels; one row has its own launch.
+const MIN_GROUPED_ROWS: usize = 2;
+/// Most rows of the grouped-integer few-row kernels; the tensor cores run five rows as fast as
+/// sixteen.
+const MAX_GROUPED_ROWS: usize = 4;
+/// Outputs one CTA of those kernels covers: half a tile.
+const GROUPED_ROWS_OUTPUTS: usize = 8;
+/// Most rows that the split GEMV takes from a tensor-core launch without split-K. A tile walks its
+/// columns serially, so a launch of few tiles waits a memory latency for each step: on RTX 5090
+/// three rows over 2048 columns took 4.3 us for 16 outputs against 2.1 us here, and 8.1 against
+/// 4.0 us for 1024.
+const MAX_SPLIT_GEMV_ROWS: usize = 4;
 const LMHEAD_VERIFY_THREADS: u32 = 256;
 const LMHEAD_FINISH_THREADS: u32 = 512;
 const LMHEAD_COLUMN_STEP: usize = 128;
@@ -83,10 +96,15 @@ enum EntryKind {
     SingleBf16Io,
     SingleGrouped,
     SingleFp8,
+    Block,
+    BlockBf16Io,
+    BlockGrouped,
     Rows8,
     Rows8Bf16Io,
     Rows16,
     Rows16Bf16Io,
+    GroupedRows2,
+    GroupedRows4,
 }
 
 impl EntryKind {
@@ -96,19 +114,28 @@ impl EntryKind {
             Self::SingleBf16Io => "dense_gemv_bf16_",
             Self::SingleGrouped => "dense_gemv_grouped_",
             Self::SingleFp8 => "dense_gemv_fp8_",
+            Self::Block => "dense_gemv_block_",
+            Self::BlockBf16Io => "dense_gemv_bf16_block_",
+            Self::BlockGrouped => "dense_gemv_grouped_block_",
             Self::Rows8 => "dense_gemv_rows8_",
             Self::Rows8Bf16Io => "dense_gemv_rows8_bf16_",
             Self::Rows16 => "dense_gemv_rows16_",
             Self::Rows16Bf16Io => "dense_gemv_rows16_bf16_",
+            Self::GroupedRows2 => "dense_gemv_grouped_rows2_",
+            Self::GroupedRows4 => "dense_gemv_grouped_rows4_",
         }
     }
 
     const fn splits(self) -> &'static [usize] {
         match self {
-            Self::SingleGrouped => &[SPLIT_8],
+            Self::SingleGrouped | Self::BlockGrouped | Self::GroupedRows2 | Self::GroupedRows4 => {
+                &[SPLIT_8]
+            }
             Self::SingleBf16
             | Self::SingleBf16Io
             | Self::SingleFp8
+            | Self::Block
+            | Self::BlockBf16Io
             | Self::Rows8
             | Self::Rows8Bf16Io
             | Self::Rows16
@@ -183,10 +210,15 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         EntryKind::SingleBf16Io,
         EntryKind::SingleGrouped,
         EntryKind::SingleFp8,
+        EntryKind::Block,
+        EntryKind::BlockBf16Io,
+        EntryKind::BlockGrouped,
         EntryKind::Rows8,
         EntryKind::Rows8Bf16Io,
         EntryKind::Rows16,
         EntryKind::Rows16Bf16Io,
+        EntryKind::GroupedRows2,
+        EntryKind::GroupedRows4,
     ] {
         for &split in kind.splits() {
             let threads = cta_threads(split);
@@ -275,7 +307,7 @@ fn split(
     } else {
         MIN_SPLIT_8_COLUMNS
     };
-    if kind == EntryKind::SingleGrouped {
+    if matches!(kind, EntryKind::SingleGrouped | EntryKind::BlockGrouped) {
         return Ok(SPLIT_8);
     }
     if columns >= min_split8
@@ -323,11 +355,14 @@ struct Operands {
 }
 
 fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
-    let outputs = segment.out.len();
+    weight_operands(segment.weight, segment.out.len(), columns)
+}
+
+fn weight_operands(weight: SegmentWeight<'_>, outputs: usize, columns: usize) -> Result<Operands> {
     if outputs == 0 {
         return Err(Error::invalid("dense GEMV segment extents"));
     }
-    Ok(match segment.weight {
+    Ok(match weight {
         SegmentWeight::Bf16(weight) => {
             if outputs.checked_mul(columns) != Some(weight.len()) {
                 return Err(Error::invalid("dense GEMV segment extents"));
@@ -341,25 +376,23 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
             }
         }
         SegmentWeight::Coded(weight) => {
-            let kind = GroupedIntKind::of(weight.format)
+            let kind = weight
+                .kind()
                 .ok_or_else(|| Error::unsupported("dense GEMV grouped segment format"))?;
             let zero = match weight.format.offset() {
                 CodeOffset::Zero(zero) => i32::from(zero),
                 CodeOffset::Bias => 0,
             };
             let layout = GroupedIntLayout::new(weight.format, outputs, columns)?;
-            if weight.codes.len() != layout.codes
-                || weight.factors.len() != layout.terms
-                || weight.biases.map(Buffer::len)
-                    != weight.format.has_biases().then_some(layout.terms)
-            {
+            if weight.codes.len() != layout.codes || !weight.terms.fills(weight.format, &layout) {
                 return Err(Error::invalid("dense GEMV grouped segment layout"));
             }
+            let (factors, biases) = weight.terms.addresses();
             Operands {
                 storage: GROUPED_STORAGE | (kind as i32) << KIND_SHIFT | zero << ZERO_SHIFT,
                 weight: weight.codes.address(),
-                factors: weight.factors.address(),
-                biases: weight.biases.map(Buffer::address),
+                factors,
+                biases,
                 units: outputs / GROUPED_INT_TILE_ROWS,
             }
         }
@@ -433,23 +466,110 @@ fn extent_i32(value: usize) -> Result<i32> {
 
 fn retain_segments(recording: &Recording<'_>, segments: &[DenseSegment<'_>]) {
     for segment in segments {
-        match segment.weight {
-            SegmentWeight::Bf16(weight) => recording.retain(weight),
-            SegmentWeight::Coded(weight) => {
-                recording.retain(weight.codes);
-                recording.retain(weight.factors);
-                if let Some(biases) = weight.biases {
-                    recording.retain(biases);
-                }
-            }
-            SegmentWeight::Fp8Block { weight, scales, .. }
-            | SegmentWeight::Fp8Channel { weight, scales } => {
-                recording.retain(weight);
-                recording.retain(scales);
-            }
-        }
+        retain_weight(recording, segment.weight);
         recording.retain(segment.out);
     }
+}
+
+fn retain_weight(recording: &Recording<'_>, weight: SegmentWeight<'_>) {
+    match weight {
+        SegmentWeight::Bf16(weight) => recording.retain(weight),
+        SegmentWeight::Coded(weight) => {
+            recording.retain(weight.codes);
+            weight.terms.retain(recording);
+        }
+        SegmentWeight::Fp8Block { weight, scales, .. }
+        | SegmentWeight::Fp8Channel { weight, scales } => {
+            recording.retain(weight);
+            recording.retain(scales);
+        }
+    }
+}
+
+/// Record one row's projection with the product before it and the residual update after it.
+/// # Errors
+/// Rejects mismatched extents or element types, or driver launch failures.
+pub(super) fn project_residual(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    run: &ResidualProjectionBuffers<'_>,
+) -> Result<bool> {
+    let (columns, outputs) = (run.value.len(), run.out.len());
+    let mut floats = vec![run.out, run.value, run.residual];
+    floats.extend(run.gate);
+    floats.extend(run.shared.iter().flat_map(|&pair| <[_; 2]>::from(pair)));
+    let narrow = matches!(run.out, FloatBuffer::Bf16(_));
+    if columns == 0
+        || !columns.is_multiple_of(VECTOR)
+        || run.gate.is_some_and(|gate| gate.len() != columns)
+        || run.residual.len() != outputs
+        || run
+            .shared
+            .is_some_and(|(block, scale)| block.len() != outputs || scale.len() != 1)
+        || floats
+            .iter()
+            .any(|buffer| matches!(buffer, FloatBuffer::Bf16(_)) != narrow)
+    {
+        return Err(Error::invalid("residual projection operands"));
+    }
+    let kind = match (run.weight, narrow) {
+        (SegmentWeight::Bf16(_), false) => EntryKind::Block,
+        (SegmentWeight::Bf16(_), true) => EntryKind::BlockBf16Io,
+        (SegmentWeight::Coded(_), false) => EntryKind::BlockGrouped,
+        _ => return Ok(false),
+    };
+    let operand = weight_operands(run.weight, outputs, columns)?;
+    let biases = operand.biases.unwrap_or(0);
+    let gate = run.gate.map_or(0, |gate| gate.address());
+    let aligned = [
+        run.value.address(),
+        gate,
+        operand.weight,
+        operand.factors,
+        biases,
+    ]
+    .into_iter()
+    .all(|address| address.is_multiple_of(VECTOR_BYTES));
+    let Some(entries) = entries(ordinal)?.filter(|_| aligned) else {
+        return Ok(false);
+    };
+    let split = split(&entries, kind, false, &[operand.units], columns)?;
+    let function = &entries
+        .functions
+        .get(&(kind, split))
+        .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
+        .function;
+    let grid = u32::try_from(blocks(&[operand.units], split))
+        .map_err(|_| Error::invalid("dense GEMV grid"))?;
+    for buffer in floats {
+        recording.retain_float(buffer);
+    }
+    retain_weight(recording, run.weight);
+    let (block, scale) = run
+        .shared
+        .map_or((0, 0), |(block, scale)| (block.address(), scale.address()));
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        cta_threads(split),
+        entries.pdl,
+        vec![
+            Argument::Address(run.out.address()),
+            Argument::Address(run.value.address()),
+            Argument::Address(gate),
+            Argument::Address(run.residual.address()),
+            Argument::Address(block),
+            Argument::Address(scale),
+            Argument::I32(extent_i32(columns)?),
+            Argument::I32(extent_i32(outputs)?),
+            Argument::I32(operand.storage),
+            Argument::Address(operand.weight),
+            Argument::Address(operand.factors),
+            Argument::Address(biases),
+        ],
+    )?;
+    Ok(true)
 }
 
 fn build_single_arguments(
@@ -595,6 +715,23 @@ fn bf16_bucket_functions(
     let [a, b, c, d] = MMA_BF16_ROW_BUCKETS
         .map(|capacity| fetch(&format!("dense_mma_rows{capacity}{suffix}_bf16")));
     Ok([a?, b?, c?, d?])
+}
+
+/// Whether few rows leave the tensor cores for the split GEMV: when their launch has too few tiles
+/// to fill the device and no split-K to add some.
+fn prefers_split_gemv(
+    entries: &Entries,
+    rows: usize,
+    units: &[usize],
+    columns: usize,
+    scratch: Option<Buffer<'_, f32>>,
+) -> bool {
+    let tiles = units.iter().map(|n| n.div_ceil(MMA_M)).sum();
+    let total = units.iter().sum();
+    let sms = entries.multiprocessors;
+    rows <= MAX_SPLIT_GEMV_ROWS
+        && tiles < sms
+        && mma_split_k(sms, tiles, total, rows, columns, scratch) == 1
 }
 
 fn mma_split_k(
@@ -846,6 +983,73 @@ fn record_mma_rows(
     )
 }
 
+/// Record a `[rows, outputs]` projection by one grouped-integer weight whose codes the CTAs decode
+/// once for every row; `false` when the rows, the format or the device have no such kernel.
+/// # Errors
+/// Rejects operands that disagree with `shape` and driver launch failures.
+pub(super) fn project_grouped_rows(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    shape: RowsShape,
+    out: Buffer<'_, f32>,
+    x: Buffer<'_, f32>,
+    weight: GroupedIntWeight<'_>,
+) -> Result<bool> {
+    let RowsShape {
+        rows,
+        outputs,
+        columns,
+    } = shape;
+    if !(MIN_GROUPED_ROWS..=MAX_GROUPED_ROWS).contains(&rows) || weight.kind().is_none() {
+        return Ok(false);
+    }
+    let kind = if rows == MIN_GROUPED_ROWS {
+        EntryKind::GroupedRows2
+    } else {
+        EntryKind::GroupedRows4
+    };
+    if rows.checked_mul(outputs) != Some(out.len()) || rows.checked_mul(columns) != Some(x.len()) {
+        return Err(Error::invalid("grouped-int row projection extents"));
+    }
+    let operand = weight_operands(SegmentWeight::Coded(weight), outputs, columns)?;
+    let aligned = [x.address(), operand.weight, operand.factors]
+        .into_iter()
+        .chain(operand.biases)
+        .all(|address| address.is_multiple_of(VECTOR_BYTES));
+    let Some(entries) = entries(ordinal)?.filter(|_| aligned) else {
+        return Ok(false);
+    };
+    let function = &entries
+        .functions
+        .get(&(kind, SPLIT_8))
+        .ok_or_else(|| Error::invariant("dense GEMV entry missing from its module"))?
+        .function;
+    let grid = u32::try_from(outputs / GROUPED_ROWS_OUTPUTS)
+        .map_err(|_| Error::invalid("dense GEMV grid"))?;
+    recording.retain(out);
+    recording.retain(x);
+    retain_weight(recording, SegmentWeight::Coded(weight));
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        cta_threads(SPLIT_8),
+        entries.pdl,
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::I32(extent_i32(rows)?),
+            Argument::I32(extent_i32(columns)?),
+            Argument::I32(extent_i32(outputs)?),
+            Argument::I32(operand.storage),
+            Argument::Address(operand.weight),
+            Argument::Address(operand.factors),
+            Argument::Address(operand.biases.unwrap_or(0)),
+        ],
+    )?;
+    Ok(true)
+}
+
 /// Record a multi-row BF16 projection (`2..=MAX_DENSE_SEGMENT_ROWS`) across up to [`MAX_DENSE_SEGMENTS`].
 /// # Errors
 /// Rejects invalid row counts, segment counts, non-BF16 segments, or mismatched extents.
@@ -897,7 +1101,9 @@ pub(super) fn project_rows(
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
-    if columns.is_multiple_of(MMA_K_STEP) {
+    if columns.is_multiple_of(MMA_K_STEP)
+        && !prefers_split_gemv(&entries, rows, &units, columns, scratch)
+    {
         return record_mma_rows(
             &entries, recording, rows, columns, x, segments, &weights, &units, scratch,
         );
@@ -1260,7 +1466,9 @@ pub(super) fn project_rows_bf16(
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
-    if columns.is_multiple_of(MMA_K_STEP) {
+    if columns.is_multiple_of(MMA_K_STEP)
+        && !prefers_split_gemv(&entries, rows, &units, columns, scratch)
+    {
         return record_mma_rows_bf16(
             &entries, recording, rows, columns, x, segments, &units, scratch,
         );

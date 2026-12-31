@@ -83,6 +83,12 @@ pub struct GroupedSpan {
     pub factors: [f32; GROUPED_INT_MAX_GROUPS],
     /// Per-group biases; zero for formats without a minimum.
     pub biases: [f32; GROUPED_INT_MAX_GROUPS],
+    /// F16 bits of the span's bases, for a format that stores its terms as multiples of one
+    /// (`Q4_K`, `Q5_K`, `Q6_K`): `factors[g]` is exactly `bases[0] * multipliers[g][0]`, and
+    /// `biases[g]` is `bases[1] * multipliers[g][1]`.
+    pub bases: [u16; 2],
+    /// Per-group multipliers of [`Self::bases`]: unsigned, or signed for a format without biases.
+    pub multipliers: [[u8; 2]; GROUPED_INT_MAX_GROUPS],
 }
 
 impl Default for GroupedSpan {
@@ -91,6 +97,8 @@ impl Default for GroupedSpan {
             codes: [0; GROUPED_INT_SPAN],
             factors: [0.0; GROUPED_INT_MAX_GROUPS],
             biases: [0.0; GROUPED_INT_MAX_GROUPS],
+            bases: [0; 2],
+            multipliers: [[0; 2]; GROUPED_INT_MAX_GROUPS],
         }
     }
 }
@@ -230,7 +238,11 @@ fn write_values(format: GroupedIntFormat, span: &GroupedSpan, values: &mut [f32]
 }
 
 fn half(bytes: &[u8], offset: usize) -> f32 {
-    half_to_f32(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
+    half_to_f32(half_bits(bytes, offset))
+}
+
+const fn half_bits(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
 /// Header fields of one legacy block: the scale, then the minimum when the format has one.
@@ -296,6 +308,7 @@ fn legacy_bytes(bytes: &[u8], span: &mut GroupedSpan) {
 fn k_quant(format: GroupedIntFormat, block: &[u8], span: &mut GroupedSpan) {
     let d = half(block, 0);
     let dmin = half(block, HALF_BYTES);
+    span.bases = [half_bits(block, 0), half_bits(block, HALF_BYTES)];
     let scales = &block[K_HEADER..K_PAYLOAD];
     let (high, low) = if format == GroupedIntFormat::Q5K {
         (
@@ -312,6 +325,7 @@ fn k_quant(format: GroupedIntFormat, block: &[u8], span: &mut GroupedSpan) {
             let (scale, min) = scale_min(group, scales);
             span.factors[group] = d * f32::from(scale);
             span.biases[group] = dmin * f32::from(min);
+            span.multipliers[group] = [scale, min];
             let bit = 1u8 << group;
             for lane in 0..K_LANES {
                 let nibble = if part == 0 {
@@ -328,12 +342,15 @@ fn k_quant(format: GroupedIntFormat, block: &[u8], span: &mut GroupedSpan) {
 
 fn q6_k(block: &[u8], span: &mut GroupedSpan) {
     let d = half(block, Q6_D_OFFSET);
-    for (factor, scale) in span
+    span.bases = [half_bits(block, Q6_D_OFFSET), 0];
+    for ((factor, multiplier), scale) in span
         .factors
         .iter_mut()
+        .zip(&mut span.multipliers)
         .zip(&block[Q6_SCALES_OFFSET..Q6_D_OFFSET])
     {
         *factor = d * f32::from(scale.cast_signed());
+        *multiplier = [*scale, 0];
     }
     for half_index in 0..2 {
         let low = &block[half_index * Q6_HALF_LOW..][..Q6_HALF_LOW];

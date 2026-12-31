@@ -1,12 +1,13 @@
 //! Grouped integer weight contracts.
 //!
 //! Every [`GroupedIntFormat`] shares one tile-major layout: rows are tiled by
-//! [`GROUPED_INT_TILE_ROWS`], and each 256-value span of a tile stores its codes followed by one
-//! factor (and bias) per group; a [`CodePacking::NibbleHigh`] matrix stores the bits above the
+//! [`GROUPED_INT_TILE_ROWS`], and each 256-value span of a tile stores its codes and the terms of
+//! its groups in a [`TermForm`]; a [`CodePacking::NibbleHigh`] matrix stores the bits above the
 //! nibbles in a second plane after the whole matrix's nibbles. Formats differ only in
 //! [`CodePacking`] and their [`infer_ir::CodeOffset`], so the host packer and the kernels branch
 //! on those two properties, never on a format name.
 use crate::contract::buffer::Buffer;
+use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use infer_ir::{CodeOffset, GROUPED_INT_SPAN, GroupedIntFormat};
 
@@ -92,11 +93,47 @@ impl CodePacking {
     }
 }
 
+/// How the per-group terms of a matrix occupy device memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermForm {
+    /// One F32 factor per group and row, and one F32 bias when the format has them.
+    Values,
+    /// The stored form of a super-block format. Each 256-value span of a tile holds the F16 base
+    /// of its 16 rows, followed by their byte multipliers group by group; a biased format holds
+    /// pairs of both, the factor's first. A decoded term is the exact F32 product, so both forms
+    /// give the same weights, and this one takes a third to a quarter of the bytes.
+    Scaled,
+}
+
+impl TermForm {
+    /// The smallest form that holds the terms of `format` exactly.
+    #[must_use]
+    pub const fn smallest(format: GroupedIntFormat) -> Self {
+        match format {
+            GroupedIntFormat::Q4K | GroupedIntFormat::Q5K | GroupedIntFormat::Q6K => Self::Scaled,
+            _ => Self::Values,
+        }
+    }
+}
+
+/// Bytes one row stores per group and per span of a [`TermForm::Scaled`] matrix, for one term.
+const MULTIPLIER_BYTES: usize = 1;
+const BASE_BYTES: usize = size_of::<u16>();
+
+/// Bytes of the bases and of a whole tile span of a [`TermForm::Scaled`] matrix of `format`.
+#[must_use]
+pub const fn scaled_span_bytes(format: GroupedIntFormat) -> (usize, usize) {
+    let terms = if format.has_biases() { 2 } else { 1 };
+    let bases = GROUPED_INT_TILE_ROWS * terms * BASE_BYTES;
+    let multipliers = format.span_groups() * GROUPED_INT_TILE_ROWS * terms * MULTIPLIER_BYTES;
+    (bases, bases + multipliers)
+}
+
 /// Values per term group of the kinds compiled with two high bits, and of all other kinds.
 const HIGH_TWO_GROUP: usize = 16;
 const WIDE_GROUP: usize = 32;
 
-/// The packing and offset pairs the hand-written kernels are compiled for. Their order
+/// The packing, offset and [`TermForm`] combinations the hand-written kernels are compiled for. Their order
 /// indexes entry tables and is the segment kinds of `gemv_grouped.cuh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GroupedIntKind {
@@ -112,15 +149,22 @@ pub enum GroupedIntKind {
     HighTwoZero,
     /// Byte codes with a zero point.
     ByteZero,
+    /// Nibbles with scaled factors and biases.
+    NibbleScaled,
+    /// Five-bit codes with scaled factors and biases.
+    HighOneScaled,
+    /// Six-bit codes with a zero point and scaled factors, in 16-value groups.
+    HighTwoScaled,
 }
 
 impl GroupedIntKind {
     /// Number of kinds.
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 9;
 
-    /// The kind that reads `format`, when one is compiled for its packing, offset and group.
+    /// The kind that reads `format` with its terms in `form`, when one is compiled for its packing,
+    /// offset and group.
     #[must_use]
-    pub const fn of(format: GroupedIntFormat) -> Option<Self> {
+    pub const fn of(format: GroupedIntFormat, form: TermForm) -> Option<Self> {
         let bias = matches!(format.offset(), CodeOffset::Bias);
         let packing = CodePacking::of(format);
         let group = match packing {
@@ -130,13 +174,26 @@ impl GroupedIntKind {
         if format.group_values() != group {
             return None;
         }
-        match (packing, bias) {
-            (CodePacking::Nibble, false) => Some(Self::NibbleZero),
-            (CodePacking::Nibble, true) => Some(Self::NibbleBias),
-            (CodePacking::NibbleHigh { high_bits: 1 }, false) => Some(Self::HighOneZero),
-            (CodePacking::NibbleHigh { high_bits: 1 }, true) => Some(Self::HighOneBias),
-            (CodePacking::NibbleHigh { high_bits: 2 }, false) => Some(Self::HighTwoZero),
-            (CodePacking::Byte, false) => Some(Self::ByteZero),
+        match (form, packing, bias) {
+            (TermForm::Values, CodePacking::Nibble, false) => Some(Self::NibbleZero),
+            (TermForm::Values, CodePacking::Nibble, true) => Some(Self::NibbleBias),
+            (TermForm::Values, CodePacking::NibbleHigh { high_bits: 1 }, false) => {
+                Some(Self::HighOneZero)
+            }
+            (TermForm::Values, CodePacking::NibbleHigh { high_bits: 1 }, true) => {
+                Some(Self::HighOneBias)
+            }
+            (TermForm::Values, CodePacking::NibbleHigh { high_bits: 2 }, false) => {
+                Some(Self::HighTwoZero)
+            }
+            (TermForm::Values, CodePacking::Byte, false) => Some(Self::ByteZero),
+            (TermForm::Scaled, CodePacking::Nibble, true) => Some(Self::NibbleScaled),
+            (TermForm::Scaled, CodePacking::NibbleHigh { high_bits: 1 }, true) => {
+                Some(Self::HighOneScaled)
+            }
+            (TermForm::Scaled, CodePacking::NibbleHigh { high_bits: 2 }, false) => {
+                Some(Self::HighTwoScaled)
+            }
             _ => None,
         }
     }
@@ -147,8 +204,10 @@ impl GroupedIntKind {
 pub struct GroupedIntLayout {
     /// Code bytes.
     pub codes: usize,
-    /// Factors, and biases when the format has them.
+    /// Factors, and biases when the format has them, of [`TermForm::Values`].
     pub terms: usize,
+    /// Term bytes of [`TermForm::Scaled`].
+    pub scaled: usize,
 }
 
 impl GroupedIntLayout {
@@ -174,6 +233,8 @@ impl GroupedIntLayout {
         Ok(Self {
             codes: CodePacking::of(format).code_bytes(values),
             terms: values / format.group_values(),
+            scaled: values / (GROUPED_INT_SPAN * GROUPED_INT_TILE_ROWS)
+                * scaled_span_bytes(format).1,
         })
     }
 }
@@ -194,8 +255,89 @@ pub struct GroupedIntWeight<'a> {
     pub format: GroupedIntFormat,
     /// Tile-major codes.
     pub codes: Buffer<'a, u8>,
-    /// Tile-major per-group factors.
-    pub factors: Buffer<'a, f32>,
-    /// Tile-major per-group biases, present exactly when the format has them.
-    pub biases: Option<Buffer<'a, f32>>,
+    /// Tile-major per-group terms.
+    pub terms: GroupedIntTerms<'a>,
+}
+
+/// The per-group terms of a [`GroupedIntWeight`], by [`TermForm`].
+#[derive(Clone, Copy, Debug)]
+pub enum GroupedIntTerms<'a> {
+    Values {
+        factors: Buffer<'a, f32>,
+        /// Present exactly when the format has biases.
+        biases: Option<Buffer<'a, f32>>,
+    },
+    Scaled(Buffer<'a, u8>),
+}
+
+impl<'a> GroupedIntTerms<'a> {
+    /// The form these terms are in.
+    #[must_use]
+    pub const fn form(&self) -> TermForm {
+        match self {
+            Self::Values { .. } => TermForm::Values,
+            Self::Scaled(_) => TermForm::Scaled,
+        }
+    }
+
+    /// The factor and bias operands the kernels bind; scaled terms are all in the first.
+    #[must_use]
+    pub fn addresses(&self) -> (u64, Option<u64>) {
+        match self {
+            Self::Values { factors, biases } => (factors.address(), biases.map(Buffer::address)),
+            Self::Scaled(terms) => (terms.address(), None),
+        }
+    }
+
+    /// Whether every operand is aligned to `bytes`.
+    #[must_use]
+    pub fn aligned(&self, bytes: u64) -> bool {
+        let (factors, biases) = self.addresses();
+        factors.is_multiple_of(bytes) && biases.is_none_or(|biases| biases.is_multiple_of(bytes))
+    }
+
+    /// Whether the buffers hold exactly the terms of a matrix of `format` laid out as `layout`.
+    #[must_use]
+    pub fn fills(&self, format: GroupedIntFormat, layout: &GroupedIntLayout) -> bool {
+        match self {
+            Self::Values { factors, biases } => {
+                factors.len() == layout.terms
+                    && biases.map(Buffer::len) == format.has_biases().then_some(layout.terms)
+            }
+            Self::Scaled(terms) => terms.len() == layout.scaled,
+        }
+    }
+
+    /// Keep the buffers alive as long as `recording`.
+    pub fn retain(&self, recording: &Recording<'_>) {
+        match self {
+            Self::Values { factors, biases } => {
+                recording.retain(*factors);
+                if let Some(biases) = biases {
+                    recording.retain(*biases);
+                }
+            }
+            Self::Scaled(terms) => recording.retain(*terms),
+        }
+    }
+
+    /// The factors and biases, for a kernel that reads [`TermForm::Values`] only.
+    /// # Errors
+    /// Rejects scaled terms.
+    pub fn values(&self) -> Result<(Buffer<'a, f32>, Option<Buffer<'a, f32>>)> {
+        match self {
+            Self::Values { factors, biases } => Ok((*factors, *biases)),
+            Self::Scaled(_) => Err(Error::unsupported(
+                "this grouped-int kernel does not read scaled terms",
+            )),
+        }
+    }
+}
+
+impl GroupedIntWeight<'_> {
+    /// The hand-written kernels' kind for this matrix.
+    #[must_use]
+    pub const fn kind(&self) -> Option<GroupedIntKind> {
+        GroupedIntKind::of(self.format, self.terms.form())
+    }
 }
