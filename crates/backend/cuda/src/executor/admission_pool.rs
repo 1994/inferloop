@@ -116,14 +116,17 @@ impl CudaExecutor {
             }
             return Ok(());
         };
-        if self.slots.is_some()
-            && self.pool_quote.as_ref().is_some_and(|current| {
-                current.width == plan.quote.width
-                    && current.capacity == plan.quote.capacity
-                    && current.prompt_width == plan.quote.prompt_width
-                    && current.kv_tokens >= plan.quote.kv_tokens
-            })
-        {
+        // Replacing a pool stops serving for as long as its graphs take to capture, so a new one
+        // must hold more requests like this one than the current pool does.
+        let planned = PoolFacts {
+            capacity: plan.quote.capacity,
+            width: plan.quote.width,
+            pages: plan.quote.kv_tokens / KV_BLOCK_TOKENS,
+        };
+        if request.pool.is_some_and(|current| {
+            let held = current.holds(demand, KV_BLOCK_TOKENS);
+            held > 0 && held >= planned.holds(demand, KV_BLOCK_TOKENS)
+        }) {
             return Ok(());
         }
         self.retire_request_pool()?;

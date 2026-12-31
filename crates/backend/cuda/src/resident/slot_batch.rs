@@ -434,6 +434,68 @@ impl PublishedKv {
             Self::Sparse(pool) => pool.bytes(),
         }
     }
+
+    /// An empty cache of this element and layout for `rows` positions; `ratio` is how many of
+    /// them one pooled key of a sparse index stands for.
+    /// # Errors
+    /// Rejects a sparse pool without a ratio and propagates allocation failures.
+    pub(crate) fn empty(
+        &self,
+        rows: usize,
+        ratio: Option<usize>,
+        device: &CudaDevice,
+    ) -> Result<Self> {
+        let wide = |layout: KvLayout| KvLayout { rows, ..layout };
+        Ok(match self {
+            Self::Narrow(cache) => Self::Narrow(match cache {
+                NarrowState::Fp8(kv) => {
+                    NarrowState::Fp8(KvState::zeros_ordered(device, wide(kv.layout))?)
+                }
+                NarrowState::F16(kv) => {
+                    NarrowState::F16(KvState::zeros_ordered(device, wide(kv.layout))?)
+                }
+                NarrowState::Bf16(kv) => {
+                    NarrowState::Bf16(KvState::zeros_ordered(device, wide(kv.layout))?)
+                }
+                NarrowState::NvFp4(kv) => {
+                    NarrowState::NvFp4(KvState::zeros_ordered(device, wide(kv.layout))?)
+                }
+            }),
+            Self::Sparse(pool) => {
+                let (&[one, _, dim], Some(ratio)) = (pool.dims(), ratio) else {
+                    return Err(Error::invariant("sparse pool layout of a page run"));
+                };
+                let shape = vec![one, rows / ratio, dim];
+                Self::Sparse(StateTensor::Bf16(Shaped::zeros_ordered(device, shape)?))
+            }
+        })
+    }
+
+    /// Copy `run`, the `rows` positions after the first `start`, into this contiguous cache.
+    /// # Errors
+    /// Rejects caches of different layouts and propagates copy failures.
+    pub(crate) fn place(
+        &self,
+        run: &Self,
+        ratio: Option<usize>,
+        (start, rows): (usize, usize),
+        device: &CudaDevice,
+    ) -> Result<()> {
+        // In a contiguous cache page `i` is where it would be mapped to page `i`.
+        let pages = start / KV_BLOCK_TOKENS..(start + rows).div_ceil(KV_BLOCK_TOKENS);
+        let pages: Vec<i32> = pages
+            .map(|page| i32::try_from(page).map_err(device_error))
+            .collect::<Result<_>>()?;
+        device.enqueue(|transfers| match (self, run, ratio) {
+            (Self::Narrow(to), Self::Narrow(from), _) => {
+                SlotPool::scatter_narrow(to, from, (rows, &pages), transfers)
+            }
+            (Self::Sparse(to), Self::Sparse(from), Some(ratio)) => {
+                SlotPool::copy_sparse_pool(to, from, (rows, ratio), Some(&pages), transfers)
+            }
+            _ => Err(Error::invariant("page run of another cache kind")),
+        })
+    }
 }
 
 /// [`gather_kv`] into a new narrow cache of `rows` positions and the same element.
@@ -1985,8 +2047,9 @@ impl SlotPool {
             })
     }
 
-    /// Gather published narrow KV pages for `tokens` into contiguous device buffers so a
-    /// page-backed prefix snapshot can be demoted to host RAM before its pool evicts or retires.
+    /// Gather the published narrow KV pages of `tokens` after the first `skip` tokens, a multiple
+    /// of the page, into contiguous device buffers so a page-backed prefix snapshot can be demoted
+    /// to host RAM before its pool evicts or retires.
     /// Each cache is handed to `each` before the next one is gathered, so only what `each` keeps
     /// takes device memory. `false` when the pool is unpaged or the ledger has already reclaimed
     /// those pages.
@@ -1994,7 +2057,7 @@ impl SlotPool {
     /// Propagates ledger, gather-copy, or drain failures and those of `each`.
     pub(crate) fn export_published_kv(
         &mut self,
-        tokens: &[u32],
+        (tokens, skip): (&[u32], usize),
         device: &CudaDevice,
         mut each: impl FnMut(TensorId, PublishedKv) -> Result<()>,
     ) -> Result<bool> {
@@ -2013,8 +2076,10 @@ impl SlotPool {
         let blocks: Vec<i32> = prefix
             .blocks
             .iter()
+            .skip(skip / KV_BLOCK_TOKENS)
             .map(|lease| i32::try_from(lease.index).map_err(device_error))
             .collect::<Result<_>>()?;
+        let rows = tokens.len().saturating_sub(skip);
         let caches = self
             .fp8
             .first()
@@ -2026,7 +2091,7 @@ impl SlotPool {
                         let cache = caches
                             .get(id)
                             .ok_or_else(|| Error::invariant("slot export fp8 cache"))?;
-                        let gathered = gather_narrow(cache, tokens.len(), Some(&blocks), device)?;
+                        let gathered = gather_narrow(cache, rows, Some(&blocks), device)?;
                         each(*id, PublishedKv::Narrow(gathered))?;
                     }
                     SlotCopy::SparseIndex { compress_ratio } => {
@@ -2036,7 +2101,7 @@ impl SlotPool {
                             .ok_or_else(|| Error::invariant("slot export sparse pool"))?;
                         let gathered_pool = gather_sparse_pool(
                             pool.bf16()?,
-                            tokens.len() / compress_ratio,
+                            rows / compress_ratio,
                             compress_ratio,
                             Some(&blocks),
                             device,
@@ -2055,8 +2120,8 @@ impl SlotPool {
         Ok(true)
     }
 
-    /// Copy one gathered cache's first `rows` positions into the pages `slot` owns: the inverse
-    /// of [`Self::export_published_kv`].
+    /// Copy one gathered cache, the `rows` positions after the first `start`, into the pages
+    /// `slot` owns: the inverse of [`Self::export_published_kv`].
     /// # Errors
     /// Rejects unpaged pools, unknown caches and rows beyond the slot's pages, and propagates
     /// copy failures.
@@ -2064,14 +2129,14 @@ impl SlotPool {
         &self,
         slot: usize,
         (id, cache): (TensorId, &PublishedKv),
-        rows: usize,
+        (start, rows): (usize, usize),
         device: &CudaDevice,
     ) -> Result<()> {
         self.wait_pending_commits(device)?;
         let blocks = self
             .paging
             .as_ref()
-            .and_then(|paging| paging.owned.get(slot))
+            .and_then(|paging| paging.owned.get(slot)?.get(start / KV_BLOCK_TOKENS..))
             .ok_or_else(|| Error::invariant("page fill of an unpaged slot"))?;
         device.enqueue(|transfers| match cache {
             PublishedKv::Narrow(from) => {

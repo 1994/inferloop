@@ -2,9 +2,9 @@
 use super::{
     Sequence,
     drafter::{DraftModelEngine, DraftRingSnapshot, HostDraftRingSnapshot},
+    host_pages::{HostPageIndex, HostPages, PageFill, PageRun},
     prefix_state::{
-        DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, HostPublishedKv, HostSink, PageFill,
-        ProgramSnapshot,
+        DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, HostSink, ProgramSnapshot,
     },
 };
 use crate::device::host_memory::{available_bytes, pinned_ahead};
@@ -22,6 +22,7 @@ use infer_state::cache::{
     PrefixTier, SnapshotScan, TieredPrefixCache,
 };
 use std::result::Result as StdResult;
+use std::sync::Arc;
 
 /// Prompt positions between prefix-cache snapshots, where a prefill state becomes a reusable
 /// prompt prefix. Each snapshot copies the covered KV and
@@ -91,6 +92,7 @@ pub struct HostSnapshot {
     pub draft: Option<HostDraftSnapshot>,
     pub ring: Option<HostDraftRingSnapshot>,
     pub rotary_base: usize,
+    /// Bytes besides the paged KV, which other snapshots may share.
     pub bytes: u64,
 }
 
@@ -144,6 +146,7 @@ pub type PrefixCache = SharedPrefixCache<Snapshot, SnapshotScan>;
 struct HostDemoter<'a> {
     device: &'a CudaDevice,
     shelf: &'a HostShelf,
+    pages: &'a mut HostPageIndex,
     slots: Option<&'a mut SlotPool>,
     /// Bytes of the host tier: a larger snapshot could not be kept there.
     limit: u64,
@@ -152,34 +155,41 @@ struct HostDemoter<'a> {
 }
 
 impl HostDemoter<'_> {
-    /// Whether the pages of a `tokens`-long prefix can be copied out: the host tier can keep the
-    /// copy beside the snapshot's `unpaged` bytes, and the ledger has room for one cache at a time.
-    fn can_gather(&self, pool: &SlotPool, tokens: usize, unpaged: u64) -> bool {
+    /// Whether `tokens` positions of pages can be copied out: the host tier can keep the copy
+    /// beside the `kept` bytes that belong to the same snapshot, and the ledger has room for one
+    /// cache at a time.
+    fn can_gather(&self, pool: &SlotPool, tokens: usize, kept: u64) -> bool {
         let (total, largest) = pool.gathered_bytes(tokens);
-        total.saturating_add(unpaged) <= self.limit && largest <= self.available_bytes
+        total.saturating_add(kept) <= self.limit && largest <= self.available_bytes
     }
 
-    /// Copy the published pages of `tokens` out cache by cache. The gathered copies in flight
+    /// Park the published pages of `tokens`: those after the first ones that are `shared` are
+    /// copied out cache by cache. The gathered copies in flight
     /// stay within the ledger's room: beyond it, later gathers reuse the memory of earlier ones
     /// once their copies have run, which the device waits for and the host does not.
     fn copy_pages(
         &mut self,
         sink: &mut HostSink<'_>,
         tokens: &[u32],
-    ) -> Result<Option<HostPublishedKv>> {
+        shared: Option<Arc<HostPages>>,
+    ) -> Result<Option<Arc<HostPages>>> {
+        let skip = shared.as_deref().map_or(0, HostPages::covered);
+        if skip == tokens.len() {
+            return Ok(shared);
+        }
         let (device, room) = (self.device, self.available_bytes);
         let Some(pool) = self.slots.as_deref_mut() else {
             return Ok(None);
         };
-        let (total, largest) = pool.gathered_bytes(tokens.len());
+        let (total, largest) = pool.gathered_bytes(tokens.len() - skip);
         if total > room {
             // Copies of prefixes parked before this one have usually finished by now.
             device.tile().reuse_dropped()?;
         }
-        let mut published = HostPublishedKv::default();
+        let mut run = PageRun::default();
         let mut in_flight = 0_u64;
-        let found = pool.export_published_kv(tokens, device, |id, cache| {
-            in_flight = in_flight.saturating_add(published.take(sink, id, &cache)?);
+        let found = pool.export_published_kv((tokens, skip), device, |id, cache| {
+            in_flight = in_flight.saturating_add(run.take(sink, id, &cache)?);
             drop(cache);
             if in_flight.saturating_add(largest) > room {
                 device.tile().reuse_dropped()?;
@@ -187,7 +197,9 @@ impl HostDemoter<'_> {
             }
             Ok(())
         })?;
-        Ok(found.then_some(published))
+        found
+            .then(|| self.pages.extend(shared, tokens, run))
+            .transpose()
     }
 }
 
@@ -252,32 +264,37 @@ impl HostDemoter<'_> {
     ) -> StdResult<Option<(HostSnapshot, u64)>, Error> {
         let token_count = tokens.len();
         let mut sink = HostSink::Parked(self.shelf.pack());
+        let shared = self.pages.longest(tokens);
+        let own_tokens = token_count - shared.as_deref().map_or(0, HostPages::covered);
+        let kept = shared
+            .as_deref()
+            .map_or(0, HostPages::bytes)
+            .saturating_add(hot.bytes());
         if hot.target.pages()
             && let Some(pool) = self.slots.as_deref()
-            && !self.can_gather(pool, token_count, hot.bytes())
+            && !self.can_gather(pool, own_tokens, kept)
         {
             tracing::debug!(
                 target: "infer::cuda",
                 tokens = token_count,
-                gathered_bytes = pool.gathered_bytes(token_count).0,
+                gathered_bytes = pool.gathered_bytes(own_tokens).0,
                 available_bytes = self.available_bytes,
                 "dropping GPU prefix: no room to gather its pages"
             );
             return Ok(None);
         }
-        let published_kv = if hot.target.pages() {
-            handle_demote_result(self.copy_pages(&mut sink, tokens), |error| {
+        let pages = if hot.target.pages() {
+            handle_demote_result(self.copy_pages(&mut sink, tokens, shared), |error| {
                 on_demote_capacity(token_count, error);
                 Ok(())
             })?
         } else {
             None
         };
-        let Some(target) =
-            handle_demote_result(hot.target.to_host(&mut sink, published_kv), |error| {
-                on_demote_capacity(token_count, error);
-                Ok(())
-            })?
+        let Some(target) = handle_demote_result(hot.target.to_host(&mut sink, pages), |error| {
+            on_demote_capacity(token_count, error);
+            Ok(())
+        })?
         else {
             return Ok(None);
         };
@@ -322,6 +339,8 @@ impl HostDemoter<'_> {
 /// Two-tier CUDA prefix store backed by the platform [`TieredPrefixCache`].
 pub struct PrefixStore {
     cache: TieredPrefixCache<Snapshot, HostSnapshot, SnapshotScan>,
+    /// Paged KV of the cold tier.
+    pages: HostPageIndex,
     /// Host memory of the cold tier.
     shelf: HostShelf,
     cold_budget: u64,
@@ -351,6 +370,7 @@ impl PrefixStore {
         let growth = if pinned_ahead == 0 { 0 } else { cold_budget };
         Ok(Self {
             cache,
+            pages: HostPageIndex::default(),
             shelf: HostShelf::new(device.tile(), pinned_ahead, growth)?,
             cold_budget,
         })
@@ -480,13 +500,16 @@ impl PrefixStore {
         let mut demoter = HostDemoter {
             device,
             shelf: &self.shelf,
+            pages: &mut self.pages,
             slots,
             limit: self.cold_budget,
             available_bytes,
         };
-        let _ = self
+        let published = self
             .cache
-            .publish_with_session(snapshot, session, &mut demoter)?;
+            .publish_with_session(snapshot, session, &mut demoter);
+        self.trim_host();
+        let _ = published?;
         if self.cache.demotions > before_demotions {
             tracing::debug!(
                 target: "infer::cuda",
@@ -516,13 +539,16 @@ impl PrefixStore {
         let mut demoter = HostDemoter {
             device,
             shelf: &self.shelf,
+            pages: &mut self.pages,
             slots,
             limit: self.cold_budget,
             available_bytes,
         };
-        let _ = self
+        let published = self
             .cache
-            .publish_pinned_with_session(snapshot, session, &mut demoter)?;
+            .publish_pinned_with_session(snapshot, session, &mut demoter);
+        self.trim_host();
+        let _ = published?;
         if self.cache.demotions > before_demotions {
             tracing::debug!(
                 target: "infer::cuda",
@@ -547,17 +573,28 @@ impl PrefixStore {
         let mut demoter = HostDemoter {
             device,
             shelf: &self.shelf,
+            pages: &mut self.pages,
             slots,
             limit: self.cold_budget,
             available_bytes,
         };
-        match self.cache.evict_hot_with(&mut demoter) {
+        let evicted = self.cache.evict_hot_with(&mut demoter);
+        self.trim_host();
+        match evicted {
             Ok(reclaimed) => reclaimed,
             Err(error) => {
                 tracing::warn!(target: "infer::cuda", %error, "host prefix demotion failed; dropped GPU prefix");
                 true
             }
         }
+    }
+
+    /// Drop the oldest parked prefixes while they and the pages they share exceed the budget. The
+    /// cache counts only what each prefix owns alone.
+    fn trim_host(&mut self) {
+        while self.cache.cold_bytes().saturating_add(self.pages.held()) > self.cold_budget
+            && self.cache.drop_oldest_cold()
+        {}
     }
 
     /// Restore the longest compatible prefix across GPU hot tier and host cold tier.
@@ -671,10 +708,10 @@ impl Restore<'_> {
         &mut self,
         slot: usize,
         tokens: &[u32],
-        cold: &HostSnapshot,
+        (cold, pages): (&HostSnapshot, &HostPages),
     ) -> Result<ColdRestore<usize, Snapshot>> {
         let rows = tokens.len();
-        let unpaged = cold.bytes.saturating_sub(cold.target.published_bytes());
+        let unpaged = cold.bytes;
         let largest = match self.pools.as_ref() {
             Some((target, _)) => target.gathered_bytes(rows).1,
             None => return Err(Error::invariant("slot-resident restore pool")),
@@ -691,15 +728,14 @@ impl Restore<'_> {
         let Some((target, _)) = self.pools.as_mut() else {
             return Err(Error::invariant("slot-resident restore pool"));
         };
-        let promoted = cold
-            .target
-            .fill_pages(&PageFill {
-                device,
-                pool: target,
-                slot,
-                rows,
-                room,
-            })
+        let fill = PageFill {
+            device,
+            pool: target,
+            slot,
+            room,
+        };
+        let promoted = fill
+            .fill(pages)
             .and_then(|()| cold.to_device_paged(device))
             .inspect_err(|error| {
                 if classify_best_effort_prefix_error(error) {
@@ -895,12 +931,18 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
         cold: &HostSnapshot,
     ) -> Result<ColdRestore<usize, Snapshot>> {
         if let Some(slot) = self.sequence.home
-            && cold.target.published_bytes() > 0
+            && let Some(pages) = cold.target.pages()
         {
-            return self.reuse_cold_paged(slot, tokens, cold);
+            return self.reuse_cold_paged(slot, tokens, (cold, pages));
         }
         // A host snapshot restores by copy: reserve what it needs before uploading it.
-        self.spare(cold.bytes)?;
+        // Pages of several runs are joined through one more buffer, at most a cache of them all.
+        let joining = cold.target.pages().filter(|pages| pages.joined());
+        let bytes = cold
+            .bytes
+            .saturating_add(cold.target.paged_bytes())
+            .saturating_add(joining.map_or(0, HostPages::largest_upload));
+        self.spare(bytes)?;
         let matched = tokens.len();
         self.lease_copied_rows(
             (true, cold.draft.is_some()),
@@ -908,13 +950,13 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
         )?;
         let promoted = cold.to_device(self.device).inspect_err(|error| {
             if classify_best_effort_prefix_error(error) {
-                self.refusal = Some(Refusal::Memory(cold.bytes));
+                self.refusal = Some(Refusal::Memory(bytes));
             }
         })?;
         let matched = self.reuse(tokens, &promoted)?;
         Ok(ColdRestore {
             output: matched,
-            promoted: Some((promoted, cold.bytes)),
+            promoted: Some((promoted, bytes)),
         })
     }
 }
