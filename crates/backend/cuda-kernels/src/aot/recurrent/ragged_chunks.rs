@@ -13,6 +13,9 @@ use crate::contract::plan::{RaggedChunks, RaggedDeltaPlan, RecurrentShape};
 use crate::contract::recording::Recording;
 use infer_core::Result;
 
+/// Buffers that describe a ragged batch.
+const BATCH_BUFFERS: usize = 3;
+
 /// The entries for one activation type.
 pub(super) struct Symbols {
     /// Walks the rows of the segments that take no chunks.
@@ -108,7 +111,8 @@ struct Stages<'r, 'g, 'p> {
     ordinal: usize,
     plan: &'p RaggedDeltaPlan,
     chunks: RaggedChunks,
-    batch: [Argument; 3],
+    /// Header, row metadata and segments.
+    batch: [Argument; BATCH_BUFFERS],
     scratch: Scratch<'p>,
 }
 
@@ -117,7 +121,7 @@ impl Stages<'_, '_, '_> {
     fn launch(
         &self,
         symbol: &'static str,
-        (grid, threads): ([usize; 3], u32),
+        ((heads, blocks, depth), threads): ((usize, usize, usize), u32),
         mut arguments: Vec<Argument>,
         extents: &[usize],
     ) -> Result<()> {
@@ -128,7 +132,7 @@ impl Stages<'_, '_, '_> {
         record_3d(
             self.recording,
             &recurrent_function(self.ordinal, symbol)?,
-            (u32_of(grid[0])?, u32_of(grid[1])?, u32_of(grid[2])?),
+            (u32_of(heads)?, u32_of(blocks)?, u32_of(depth)?),
             threads,
             false,
             arguments,
@@ -141,7 +145,7 @@ impl Stages<'_, '_, '_> {
         let (kh, vh) = (self.plan.key_heads, self.plan.value_heads);
         self.launch(
             symbol,
-            ([kh, lanes, 1], WARP_THREADS),
+            ((kh, lanes, 1), WARP_THREADS),
             vec![
                 Argument::buffer(self.scratch.queries),
                 Argument::buffer(self.scratch.keys),
@@ -158,7 +162,7 @@ impl Stages<'_, '_, '_> {
         let (kh, vh) = (plan.key_heads, plan.value_heads);
         self.launch(
             symbol,
-            ([vh, lanes / MAX_CHUNK, 1], CHUNK_PREPARE_THREADS),
+            ((vh, lanes / MAX_CHUNK, 1), CHUNK_PREPARE_THREADS),
             vec![
                 Argument::buffer(scratch.u),
                 Argument::buffer(scratch.w),
@@ -183,7 +187,7 @@ impl Stages<'_, '_, '_> {
         self.launch(
             "rec_ragged_scan",
             (
-                [vh, MMA_CHUNK_DIM / MMA_SCAN_V_TILE, segments],
+                (vh, MMA_CHUNK_DIM / MMA_SCAN_V_TILE, segments),
                 MMA_SCAN_THREADS,
             ),
             vec![
@@ -206,7 +210,7 @@ impl Stages<'_, '_, '_> {
         let vh = self.plan.value_heads;
         self.launch(
             symbol,
-            ([vh, lanes, 1], WARP_THREADS),
+            ((vh, lanes, 1), WARP_THREADS),
             vec![out, Argument::buffer(self.scratch.output)],
             &[vh, self.plan.dim, lanes, segments],
         )
