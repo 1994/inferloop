@@ -386,6 +386,12 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         true
     }
 
+    /// Drop the cold-tier snapshot next in line for eviction, for a backend whose snapshots hold
+    /// memory together that no single one is charged for. `false` when none is left.
+    pub fn drop_oldest_cold(&mut self) -> bool {
+        self.cold.evict_oldest_retired().is_some()
+    }
+
     /// Reclaim one hot-tier snapshot and demote it into the cold tier if supported.
     /// Returns `Ok(true)` when a hot entry was reclaimed.
     ///

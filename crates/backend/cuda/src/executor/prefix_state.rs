@@ -1,5 +1,6 @@
 //! Prefix snapshots preserve head-major KV strides and whole recurrent state.
 use super::drafter::{DraftRingSnapshot, HostDraftRingSnapshot};
+use super::host_pages::HostPages;
 use crate::constants::KV_CACHE_RANK;
 use crate::device::ColdPath;
 use crate::device::asynchronous::block_on;
@@ -20,9 +21,11 @@ use crate::{
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_ir::{DataflowGraph, KvCacheEncoding};
 use serde::{Deserialize, Serialize};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem::forget;
+use std::sync::Arc;
 
 /// The position a snapshot of `covered` rows records: the program's own, or `covered` when that is
 /// inside the forwarded history, where the rows before it are its whole state only when every
@@ -378,55 +381,38 @@ pub(super) async fn copy_kv(
 
 impl ProgramSnapshot {
     /// Copy a device snapshot into host RAM through `sink`. When `self.pages` is set, the caller
-    /// supplies the `published_kv` it copied from the owning slot pool; otherwise `Ok(None)` opts
-    /// out cleanly.
+    /// supplies the `pages` it parked from the owning slot pool; otherwise `Ok(None)` opts out
+    /// cleanly.
     ///
     /// # Errors
     /// Propagates host allocation and device-to-host copy failures.
     pub(super) fn to_host(
         &self,
         sink: &mut HostSink<'_>,
-        published_kv: Option<HostPublishedKv>,
+        pages: Option<Arc<HostPages>>,
     ) -> Result<Option<HostProgramSnapshot>> {
-        let mut published = match published_kv {
-            Some(published) if self.pages => published,
-            None if self.pages => return Ok(None),
-            _ => {
-                let mut own = HostPublishedKv::default();
-                for (id, narrow) in &self.fp8 {
-                    own.fp8.insert(*id, HostNarrowState::take(sink, narrow)?);
-                }
-                own
-            }
-        };
+        if self.pages != pages.is_some() {
+            return Ok(None);
+        }
+        let mut fp8 = BTreeMap::new();
+        for (id, narrow) in &self.fp8 {
+            fp8.insert(*id, HostNarrowState::take(sink, narrow)?);
+        }
         let mut states = BTreeMap::new();
         for (id, tensors) in &self.states {
-            let mut host_tensors = Vec::with_capacity(tensors.len() + 1);
-            for tensor in tensors {
-                let host = match tensor {
-                    StateTensor::F32(shaped) => HostStateTensor::F32 {
-                        data: sink.take(shaped.memory())?,
-                        dims: shaped.dims().to_vec(),
-                    },
-                    StateTensor::Bf16(shaped) => HostStateTensor::Bf16 {
-                        data: sink.take(shaped.memory())?,
-                        dims: shaped.dims().to_vec(),
-                    },
-                };
-                host_tensors.push(host);
-            }
-            host_tensors.extend(published.sparse.remove(id));
-            states.insert(*id, host_tensors);
+            let parked = tensors
+                .iter()
+                .map(|tensor| HostStateTensor::take(sink, tensor));
+            states.insert(*id, parked.collect::<Result<_>>()?);
         }
         Ok(Some(HostProgramSnapshot {
             states,
             kv: self.kv.clone(),
             sparse: self.sparse.clone(),
-            fp8: published.fp8,
+            fp8,
             position: self.position,
-            // `self.bytes` already counts what the snapshot itself owns.
-            bytes: self.bytes.saturating_add(published.bytes),
-            published: published.bytes,
+            bytes: self.bytes,
+            pages,
         }))
     }
 }
@@ -459,7 +445,7 @@ impl HostSink<'_> {
 }
 
 /// One tensor's contents on the host; see [`HostSink`].
-enum HostData<T> {
+pub(super) enum HostData<T> {
     Readable(Vec<T>),
     Parked(Parked<T>),
 }
@@ -486,7 +472,7 @@ impl<T> From<Vec<T>> for HostData<T> {
     }
 }
 
-enum HostStateTensor {
+pub(super) enum HostStateTensor {
     F32 {
         data: HostData<f32>,
         dims: Vec<usize>,
@@ -497,7 +483,7 @@ enum HostStateTensor {
     },
 }
 
-enum HostNarrowState {
+pub(super) enum HostNarrowState {
     Fp8 {
         keys: HostData<f8e4m3fn>,
         values: HostData<f8e4m3fn>,
@@ -521,7 +507,20 @@ enum HostNarrowState {
 }
 
 impl HostStateTensor {
-    fn to_device(&self, runtime: &Runtime) -> Result<StateTensor> {
+    pub(super) fn take(sink: &mut HostSink<'_>, tensor: &StateTensor) -> Result<Self> {
+        Ok(match tensor {
+            StateTensor::F32(shaped) => Self::F32 {
+                data: sink.take(shaped.memory())?,
+                dims: shaped.dims().to_vec(),
+            },
+            StateTensor::Bf16(shaped) => Self::Bf16 {
+                data: sink.take(shaped.memory())?,
+                dims: shaped.dims().to_vec(),
+            },
+        })
+    }
+
+    pub(super) fn to_device(&self, runtime: &Runtime) -> Result<StateTensor> {
         Ok(match self {
             Self::F32 { data, dims } => Shaped::new(data.to_device(runtime)?, dims.clone())?.into(),
             Self::Bf16 { data, dims } => {
@@ -532,7 +531,7 @@ impl HostStateTensor {
 }
 
 impl HostNarrowState {
-    fn to_device(&self, runtime: &Runtime) -> Result<NarrowState> {
+    pub(super) fn to_device(&self, runtime: &Runtime) -> Result<NarrowState> {
         Ok(match self {
             Self::Fp8 {
                 keys,
@@ -573,7 +572,7 @@ impl HostNarrowState {
         })
     }
 
-    fn take(sink: &mut HostSink<'_>, narrow: &NarrowState) -> Result<Self> {
+    pub(super) fn take(sink: &mut HostSink<'_>, narrow: &NarrowState) -> Result<Self> {
         Ok(match narrow {
             NarrowState::Fp8(kv) => Self::Fp8 {
                 keys: sink.take(&kv.keys)?,
@@ -599,45 +598,6 @@ impl HostNarrowState {
     }
 }
 
-/// The KV a page-backed snapshot refers to, on the host.
-#[derive(Default)]
-pub(super) struct HostPublishedKv {
-    fp8: BTreeMap<TensorId, HostNarrowState>,
-    sparse: BTreeMap<TensorId, HostStateTensor>,
-    /// Bytes copied from the slot pool; zero for KV the snapshot owns.
-    bytes: u64,
-}
-
-impl HostPublishedKv {
-    /// Copy one gathered cache out and return its bytes, which the device frees behind the copy.
-    /// # Errors
-    /// Propagates copy failures.
-    pub(super) fn take(
-        &mut self,
-        sink: &mut HostSink<'_>,
-        id: TensorId,
-        cache: &PublishedKv,
-    ) -> Result<u64> {
-        let bytes = match cache {
-            PublishedKv::Narrow(narrow) => {
-                self.fp8.insert(id, HostNarrowState::take(sink, narrow)?);
-                narrow.bytes()
-            }
-            PublishedKv::Sparse(pool) => {
-                let shaped = pool.bf16()?;
-                let host = HostStateTensor::Bf16 {
-                    data: sink.take(shaped.memory())?,
-                    dims: shaped.dims().to_vec(),
-                };
-                self.sparse.insert(id, host);
-                pool.bytes()
-            }
-        };
-        self.bytes = self.bytes.saturating_add(bytes);
-        Ok(bytes)
-    }
-}
-
 /// Host-resident mirror of a self-contained [`ProgramSnapshot`] for tiered cold prefix storage.
 pub struct HostProgramSnapshot {
     states: BTreeMap<TensorId, Vec<HostStateTensor>>,
@@ -645,62 +605,16 @@ pub struct HostProgramSnapshot {
     sparse: BTreeMap<TensorId, usize>,
     fp8: BTreeMap<TensorId, HostNarrowState>,
     position: usize,
+    /// Bytes the snapshot owns alone; [`Self::pages`] are not among them.
     pub bytes: u64,
-    /// How many of `bytes` were copied from a slot pool's pages.
-    published: u64,
-}
-
-/// One cache's KV on its way from the host into a slot's pages.
-pub(super) struct PageFill<'a> {
-    pub device: &'a CudaDevice,
-    pub pool: &'a SlotPool,
-    pub slot: usize,
-    pub rows: usize,
-    /// Device bytes the uploads in flight may take.
-    pub room: u64,
+    /// The KV copied from a slot pool's pages, which other snapshots may share.
+    pages: Option<Arc<HostPages>>,
 }
 
 impl HostProgramSnapshot {
-    /// Bytes of paged KV, which can return into a slot's pages cache by cache.
-    pub(super) const fn published_bytes(&self) -> u64 {
-        self.published
-    }
-
-    /// Upload the paged KV into the pages `fill.slot` owns, one cache at a time. Uploads beyond
-    /// `fill.room` reuse the memory of earlier ones once those have been copied into place, which
-    /// the device waits for and the host does not.
-    /// # Errors
-    /// Propagates upload and copy failures; the slot's pages then hold no usable prefix.
-    pub(super) fn fill_pages(&self, fill: &PageFill<'_>) -> Result<()> {
-        let PageFill {
-            device,
-            pool,
-            slot,
-            rows,
-            room,
-        } = *fill;
-        let runtime = device.runtime();
-        let (_, largest) = pool.gathered_bytes(rows);
-        let mut in_flight = 0_u64;
-        let mut place = |id: TensorId, cache: PublishedKv| -> Result<()> {
-            pool.fill_pages(slot, (id, &cache), rows, device)?;
-            in_flight = in_flight.saturating_add(cache.bytes());
-            drop(cache);
-            if in_flight.saturating_add(largest) > room {
-                device.tile().reuse_dropped()?;
-                in_flight = 0;
-            }
-            Ok(())
-        };
-        for (id, narrow) in &self.fp8 {
-            place(*id, PublishedKv::Narrow(narrow.to_device(&runtime)?))?;
-        }
-        for id in self.sparse.keys() {
-            let pooled = self.states.get(id).and_then(|tensors| tensors.get(1));
-            let pooled = pooled.ok_or_else(|| Error::invariant("host sparse pool"))?;
-            place(*id, PublishedKv::Sparse(pooled.to_device(&runtime)?))?;
-        }
-        Ok(())
+    /// The paged KV, which can return into a slot's pages cache by cache.
+    pub(super) fn pages(&self) -> Option<&HostPages> {
+        self.pages.as_deref()
     }
 
     /// Promote only what the snapshot owned itself, for KV already back in published pages.
@@ -710,12 +624,7 @@ impl HostProgramSnapshot {
         let runtime = device.runtime();
         let mut states = BTreeMap::new();
         for (id, tensors) in &self.states {
-            let owned = if self.sparse.contains_key(id) {
-                tensors.get(..1).unwrap_or(tensors)
-            } else {
-                tensors
-            };
-            let uploaded = owned.iter().map(|tensor| tensor.to_device(&runtime));
+            let uploaded = tensors.iter().map(|tensor| tensor.to_device(&runtime));
             states.insert(*id, uploaded.collect::<Result<_>>()?);
         }
         Ok(ProgramSnapshot {
@@ -725,7 +634,7 @@ impl HostProgramSnapshot {
             fp8: NarrowCaches::new(),
             pages: true,
             position: self.position,
-            bytes: self.bytes.saturating_sub(self.published),
+            bytes: self.bytes,
         })
     }
 
@@ -738,11 +647,22 @@ impl HostProgramSnapshot {
         let mut states = BTreeMap::new();
         for (id, tensors) in &self.states {
             let uploaded = tensors.iter().map(|tensor| tensor.to_device(&runtime));
-            states.insert(*id, uploaded.collect::<Result<_>>()?);
+            states.insert(*id, uploaded.collect::<Result<Vec<_>>>()?);
         }
         let mut fp8 = BTreeMap::new();
         for (id, narrow) in &self.fp8 {
             fp8.insert(*id, narrow.to_device(&runtime)?);
+        }
+        for (id, cache) in self.joined_pages(device)? {
+            match cache {
+                PublishedKv::Narrow(cache) => {
+                    fp8.insert(id, cache);
+                }
+                PublishedKv::Sparse(pool) => states
+                    .get_mut(&id)
+                    .ok_or_else(|| Error::invariant("sparse-index state of parked pages"))?
+                    .push(pool),
+            }
         }
         Ok(ProgramSnapshot {
             states,
@@ -751,8 +671,38 @@ impl HostProgramSnapshot {
             fp8,
             pages: false,
             position: self.position,
-            bytes: self.bytes,
+            bytes: self.bytes.saturating_add(self.paged_bytes()),
         })
+    }
+
+    /// Bytes of the paged KV, shared or not.
+    pub(super) fn paged_bytes(&self) -> u64 {
+        self.pages().map_or(0, HostPages::bytes)
+    }
+
+    /// Every paged cache as one piece, for a program without pages.
+    fn joined_pages(&self, device: &CudaDevice) -> Result<BTreeMap<TensorId, PublishedKv>> {
+        let mut whole: BTreeMap<TensorId, PublishedKv> = BTreeMap::new();
+        let Some(pages) = self.pages() else {
+            return Ok(whole);
+        };
+        let covered = pages.covered();
+        pages.upload(device, |id, run, (start, rows)| {
+            if rows == covered {
+                whole.insert(id, run);
+                return Ok(());
+            }
+            let ratio = self.sparse.get(&id).copied();
+            let target = match whole.entry(id) {
+                Entry::Occupied(target) => target.into_mut(),
+                Entry::Vacant(target) => target.insert(run.empty(covered, ratio, device)?),
+            };
+            target.place(&run, ratio, (start, rows), device)?;
+            // The next upload takes the memory of this one instead of growing beside `whole`.
+            drop(run);
+            device.tile().reuse_dropped()
+        })?;
+        Ok(whole)
     }
 }
 
@@ -1059,7 +1009,7 @@ impl HostProgramSnapshot {
             states,
             kv: serialized.kv.clone(),
             sparse: serialized.sparse.clone(),
-            published: 0,
+            pages: None,
             fp8,
             position: serialized.position,
             bytes,
@@ -1222,7 +1172,7 @@ impl HostProgramSnapshot {
                 ),
             ]),
             position: 4,
-            published: 0,
+            pages: None,
             bytes: 0,
         }
     }

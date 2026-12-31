@@ -9,6 +9,7 @@ mod compaction;
 mod drafter;
 mod drafting;
 mod execution;
+mod host_pages;
 mod hosted_embedding;
 mod memory_ledger;
 mod owner;

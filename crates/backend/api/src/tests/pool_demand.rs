@@ -115,3 +115,20 @@ fn an_eager_first_request_funds_the_pool_for_the_longest_demand() {
     );
     assert_eq!(retry, None);
 }
+
+#[test]
+fn a_pool_holds_what_its_slots_and_its_pages_allow() {
+    let by_pages = PoolFacts {
+        pages: 3 * 1024_usize.div_ceil(PAGE) + 1,
+        width: 4,
+        ..POOL
+    };
+    assert_eq!(by_pages.holds(1024, PAGE), 3);
+    assert_eq!(by_pages.holds(1, PAGE), 4);
+    assert_eq!(
+        by_pages.holds(0, PAGE),
+        4,
+        "nothing asked is no reason to rebuild"
+    );
+    assert_eq!(by_pages.holds(by_pages.capacity + 1, PAGE), 0);
+}

@@ -15,6 +15,23 @@ pub struct PoolFacts {
     pub pages: usize,
 }
 
+impl PoolFacts {
+    /// Requests of `tokens` tokens the pool holds at once.
+    #[must_use]
+    pub const fn holds(&self, tokens: usize, page_tokens: usize) -> usize {
+        if tokens > self.capacity || page_tokens == 0 {
+            return 0;
+        }
+        let pages = tokens.div_ceil(page_tokens);
+        let requests = self.pages / if pages == 0 { 1 } else { pages };
+        if requests < self.width {
+            requests
+        } else {
+            self.width
+        }
+    }
+}
+
 /// Live sequences as a pool decision sees them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveStates {
@@ -82,14 +99,10 @@ pub fn decide_pool(demand: &PoolDemand, retry: &mut PoolRetry) -> PoolAction {
         return PoolAction::Keep;
     }
     // A shorter request does not justify rebuilding a working pool.
-    if demand.pool.is_some_and(|pool| {
-        tokens <= pool.capacity
-            && demand.page_tokens > 0
-            && pool
-                .width
-                .saturating_mul(tokens.div_ceil(demand.page_tokens))
-                <= pool.pages
-    }) {
+    if demand
+        .pool
+        .is_some_and(|pool| pool.width > 0 && pool.holds(tokens, demand.page_tokens) == pool.width)
+    {
         return PoolAction::Keep;
     }
     PoolAction::Fund { demand: needed }
