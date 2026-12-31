@@ -33,7 +33,7 @@ const THREADS: u32 = 256;
 /// with eight reduction splits instead.
 const WIDE_TILES: usize = 4;
 /// Activation rows of each compiled variant; a launch takes the smallest that holds its rows.
-const ROW_VARIANTS: [usize; 3] = [2, 4, 8];
+const ROW_VARIANTS: [usize; 2] = [2, 4];
 /// Alignment of the activation and term rows the kernel reads as `float4`.
 const VECTOR_BYTES: u64 = 16;
 /// Entry name prefixes, by packing and offset kind; the variants append `_r{rows}`.

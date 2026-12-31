@@ -197,3 +197,80 @@ fn tiled_value_heads_are_declared_and_reach_the_delta_op() {
     );
     assert!(architecture("qwen35").validate(&uneven, &tensors).is_err());
 }
+
+/// [`metadata`] as `qwen35moe` declares it: its own key prefix, and experts for the dense width.
+fn moe_metadata() -> Metadata {
+    let dense = metadata();
+    let renamed = dense.keys().filter_map(|key| {
+        let value = dense.get(key)?.clone();
+        match key.strip_prefix("qwen35.") {
+            Some("feed_forward_length") => None,
+            Some(field) => Some((format!("qwen35moe.{field}"), value)),
+            None if key == "general.architecture" => {
+                Some((key.to_owned(), MetadataValue::String("qwen35moe".into())))
+            }
+            None => Some((key.to_owned(), value)),
+        }
+    });
+    let experts = [
+        ("expert_count", 8),
+        ("expert_used_count", 2),
+        ("expert_feed_forward_length", 32),
+        ("expert_shared_feed_forward_length", 48),
+    ]
+    .map(|(field, value)| (format!("qwen35moe.{field}"), MetadataValue::U64(value)));
+    Metadata::from_entries(renamed.chain(experts))
+}
+
+#[test]
+fn the_expert_architecture_routes_the_same_backbone() {
+    let file = moe_metadata();
+    let slot = |name: &str, shape: &[usize]| {
+        map(architecture("qwen35moe"), &file, &spec(name, shape)).unwrap()
+    };
+    assert_eq!(
+        slot("blk.0.ffn_down_exps.weight", &[8, 64, 32]).slot,
+        "model.language_model.layers.0.mlp.experts.down_proj.weight"
+    );
+    assert_eq!(
+        slot("blk.0.ffn_up_shexp.weight", &[48, 64]).slot,
+        "model.language_model.layers.0.mlp.shared_expert.up_proj.weight"
+    );
+    assert_eq!(
+        slot("blk.0.ffn_gate_inp.weight", &[8, 64]).slot,
+        "model.language_model.layers.0.mlp.gate.weight"
+    );
+    let gate = slot("blk.0.ffn_gate_inp_shexp.weight", &[64]);
+    assert_eq!(gate.shape, Some(vec![1, 64]));
+    assert_eq!(
+        slot("blk.0.attn_norm.weight", &[64]).transform,
+        ValueTransform::PlusOne
+    );
+    assert!(mapped("blk.0.ffn_down_exps.weight", &[8, 64, 32]).is_none());
+
+    let tensors = [spec("token_embd.weight", &[3, 64])];
+    let config = architecture("qwen35moe")
+        .config(&file, &tensors, None)
+        .unwrap();
+    let provider = infer_model_providers::default_registry()
+        .unwrap()
+        .resolve(&config)
+        .unwrap();
+    let imported = provider.import(infer_core::ModelId::ONE, &config).unwrap();
+    let graph = provider.graph(&imported.model).unwrap();
+    let routes = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.op,
+                TensorOp::MoeRoute {
+                    experts: 8,
+                    active: 2,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(routes, 4);
+}

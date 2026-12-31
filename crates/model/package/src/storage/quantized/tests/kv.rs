@@ -104,28 +104,3 @@ fn each_encoding_carries_its_own_token_input_flag() {
     assert!(!block.token_input());
     assert!(!DeviceWeight::Float { data: source() }.token_input());
 }
-
-#[test]
-fn checkpoint_dtype_reads_the_top_level_then_text_backbone_dtype() {
-    assert_eq!(
-        checkpoint_dtype(&serde_json::json!({"dtype": "float16"})),
-        Some(TensorDtype::F16)
-    );
-    assert_eq!(
-        checkpoint_dtype(&serde_json::json!({"torch_dtype": "bfloat16"})),
-        Some(TensorDtype::BF16)
-    );
-    assert_eq!(
-        checkpoint_dtype(&serde_json::json!({"dtype": "float32"})),
-        Some(TensorDtype::F32)
-    );
-    assert_eq!(checkpoint_dtype(&serde_json::json!({})), None);
-    assert_eq!(
-        checkpoint_dtype(&serde_json::json!({"text_config": {"torch_dtype": "float16"}})),
-        Some(TensorDtype::F16)
-    );
-    assert_eq!(
-        checkpoint_dtype(&serde_json::json!({"text_config": {"dtype": "bfloat16"}})),
-        Some(TensorDtype::BF16)
-    );
-}

@@ -9,7 +9,7 @@ use super::stream_residual::StreamResidualOps;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Fp4Pair, Fp8, Width};
 use crate::contract::grouped_int::{
-    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
+    GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntPlan, GroupedIntWeight,
 };
 use crate::contract::plan::{
     BinaryOp, DeltaKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan,
@@ -24,7 +24,7 @@ use crate::contract::plan::{
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
-use infer_ir::{CodeOffset, GROUPED_INT_SPAN, GroupedIntFormat};
+use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
 
 pub trait Projection: Send + Sync {
     /// Project `[rows, columns]` rows into `[rows, outputs]`, by the kernel the plan names.
@@ -1529,19 +1529,14 @@ pub enum SegmentWeight<'a> {
 
 impl SegmentWeight<'_> {
     /// Whether a shared-input launch reads a grouped-int `[outputs, columns]` matrix of `format`:
-    /// one byte per code, a zero point and no bias, 32-value groups, whole tiles and spans.
+    /// a compiled kind in whole tiles and spans.
     #[must_use]
-    pub fn takes(format: GroupedIntFormat, outputs: usize, columns: usize) -> bool {
-        CodePacking::of(format) == CodePacking::Byte
-            && matches!(format.offset(), CodeOffset::Zero(_))
-            && format.group_values() == SEGMENT_GROUP
+    pub const fn takes(format: GroupedIntFormat, outputs: usize, columns: usize) -> bool {
+        GroupedIntKind::of(format).is_some()
             && outputs.is_multiple_of(GROUPED_INT_TILE_ROWS)
             && columns.is_multiple_of(GROUPED_INT_SPAN)
     }
 }
-
-/// Values per factor of a coded segment.
-const SEGMENT_GROUP: usize = 32;
 
 /// A projection's weight, in the storage its checkpoint uses.
 #[derive(Clone, Copy, Debug)]
@@ -1957,6 +1952,12 @@ pub trait Moe: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, out, scores);
         Err(unsupported("Moe::route"))
+    }
+
+    /// Whether the fused expert launches also take raw GGML banks at batches that sort their
+    /// routes.
+    fn supports_raw_expert_tiles(&self) -> bool {
+        false
     }
 
     /// Whether this backend provides the SM80+ packed-expert `MoE` kernels (`route_and_compact`,

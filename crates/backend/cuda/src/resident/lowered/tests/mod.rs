@@ -196,6 +196,7 @@ fn default_model() -> ModelFacts {
             fp8_row_norm: true,
             dense_segments: true,
             packed_moe: true,
+            raw_expert_tiles: true,
             scatter_norm: true,
             conv_verify_staged: true,
             delta_verify_staged: true,
@@ -212,7 +213,6 @@ fn dense_fact(outputs: usize, columns: usize) -> ProjectionFact {
         fp8_input: false,
         has_compact_fp8_scale: false,
         grouped_int_format: None,
-        grouped_int_has_biases: false,
     }
 }
 
@@ -224,7 +224,6 @@ fn fp8_block_fact(outputs: usize, columns: usize) -> ProjectionFact {
         fp8_input: false,
         has_compact_fp8_scale: true,
         grouped_int_format: None,
-        grouped_int_has_biases: false,
     }
 }
 
@@ -236,7 +235,6 @@ fn fp4_fact(outputs: usize, columns: usize) -> ProjectionFact {
         fp8_input: false,
         has_compact_fp8_scale: false,
         grouped_int_format: None,
-        grouped_int_has_biases: false,
     }
 }
 

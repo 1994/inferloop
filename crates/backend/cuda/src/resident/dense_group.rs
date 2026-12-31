@@ -2,7 +2,7 @@
 //!
 //! A decode step projects one normalized row by several weights (query, key, value, gates). The
 //! tile GEMVs launch each alone, and the small ones run far below bandwidth; the `dense-gemv`
-//! kernel reads every BF16 or byte-coded weight of the run in one launch. Models place such
+//! kernels read every BF16 or grouped-integer weight of the run in one launch. Models place such
 //! projections next to each other in their graphs.
 use super::arena::{operand_elements, tensor_elements};
 use super::capture::{Capture, CaptureMode};
@@ -76,14 +76,14 @@ impl Capture<'_> {
                     ProjectionWeight::GroupedInt {
                         codes,
                         factors,
-                        biases: None,
+                        biases,
                         format,
                     } if rows == 1 && SegmentWeight::takes(*format, outputs, columns) => {
                         SegmentWeight::Coded(GroupedIntWeight {
                             format: *format,
                             codes: buffer(codes).ok()?,
                             factors: buffer(factors).ok()?,
-                            biases: None,
+                            biases: biases.as_ref().map(buffer).transpose().ok()?,
                         })
                     }
                     ProjectionWeight::Fp8Block(weight, scales, _) if rows == 1 => {
@@ -151,8 +151,8 @@ impl Capture<'_> {
     /// Record the run of projections of one input that opens `nodes` in one launch, and return
     /// how many nodes it recorded; zero when `nodes` opens no run.
     ///
-    /// For single-row captures (`lanes == 1`), a run is two or more BF16 or byte-coded weights,
-    /// one byte-coded weight, or one BF16 weight of at least [`MIN_BF16_ALONE_ROWS`] rows.
+    /// For single-row captures (`lanes == 1`), a run is two or more BF16 or grouped-integer weights,
+    /// one grouped-integer weight, or one BF16 weight of at least [`MIN_BF16_ALONE_ROWS`] rows.
     /// For multi-row captures (`2 <= lanes <= MAX_DENSE_SEGMENT_ROWS`), any one or more BF16
     /// weights reading the same `[lanes, columns]` input record through `dense_segments_rows`,
     /// keeping exact per-row F32 arithmetic and split-K saturation across small-`N` shapes.

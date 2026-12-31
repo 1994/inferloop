@@ -15,7 +15,9 @@ use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::aot::fatbin::embedded;
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer, Owner};
-use infer_cuda_kernels::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
+use infer_cuda_kernels::contract::grouped_int::{
+    GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntLayout,
+};
 use infer_cuda_kernels::contract::kernels::{
     DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS,
     LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
@@ -46,17 +48,20 @@ const VECTOR_BYTES: u64 = 16;
 const INPUT_ARGUMENTS: usize = 5;
 /// Input buffers the entry reads as 16-byte vectors: the row and the scale.
 const INPUT_VECTORS: usize = 2;
-/// Entry parameters after the input: its columns, the segment count and the code zero point.
-const LEADING_ARGUMENTS: usize = 3;
+/// Entry parameters after the input: its columns and the segment count.
+const LEADING_ARGUMENTS: usize = 2;
 /// Leading arguments of multi-row BF16 launches (`x`, `batch_rows`, `columns`, `segments`).
 const ROWS_LEADING_ARGUMENTS: usize = 4;
 /// Entry parameters per segment slot: its storage, weight, factors, output and rows.
-const SEGMENT_ARGUMENTS: usize = 5;
+const SEGMENT_ARGUMENTS: usize = 6;
 /// Multi-row BF16 parameters per segment slot: weight, output and rows.
 const ROWS_SEGMENT_ARGUMENTS: usize = 3;
 /// Storage codes of the entry: BF16 values and byte codes (the kernel's `BF16` and `CODED`).
 const BF16_STORAGE: i32 = 0;
-const CODED_STORAGE: i32 = 1;
+const GROUPED_STORAGE: i32 = 1;
+/// A grouped segment's storage also holds its kind and zero point from these bits.
+const KIND_SHIFT: u32 = 8;
+const ZERO_SHIFT: u32 = 16;
 /// Warps sharing one output row for 128-thread launches, in the order a launch prefers them.
 const SPLITS: [usize; 3] = [1, 2, 4];
 /// Warps sharing one BF16 output row across 128- and 256-thread launches.
@@ -96,7 +101,7 @@ const MIN_BLOCKS_PER_MULTIPROCESSOR: usize = 2;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EntryKind {
     SingleBf16,
-    SingleCoded,
+    SingleGrouped,
     Rows8,
     Rows16,
 }
@@ -105,7 +110,7 @@ impl EntryKind {
     const fn prefix(self) -> &'static str {
         match self {
             Self::SingleBf16 => "dense_gemv_",
-            Self::SingleCoded => "dense_gemv_coded_",
+            Self::SingleGrouped => "dense_gemv_grouped_",
             Self::Rows8 => "dense_gemv_rows8_",
             Self::Rows16 => "dense_gemv_rows16_",
         }
@@ -113,7 +118,7 @@ impl EntryKind {
 
     const fn splits(self) -> &'static [usize] {
         match self {
-            Self::SingleCoded => &SPLITS,
+            Self::SingleGrouped => &[SPLIT_8],
             Self::SingleBf16 | Self::Rows8 | Self::Rows16 => &BF16_SPLITS,
         }
     }
@@ -190,7 +195,7 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     let mut functions = BTreeMap::new();
     for kind in [
         EntryKind::SingleBf16,
-        EntryKind::SingleCoded,
+        EntryKind::SingleGrouped,
         EntryKind::Rows8,
         EntryKind::Rows16,
     ] {
@@ -249,8 +254,8 @@ fn blocks(units: &[usize], split: usize) -> usize {
     units.iter().map(|units| units.div_ceil(per_block)).sum()
 }
 
-/// The split of a launch over `units` warp units per segment, for the entries that read
-/// `coded` segments: the fewest warps per unit that offer every multiprocessor
+/// The split of a launch over `units` warp units per segment: eight warps per tile with a
+/// `grouped` segment, else the fewest warps per unit that offer every multiprocessor
 /// [`MIN_BLOCKS_PER_MULTIPROCESSOR`] CTAs, unless a launch just past one wave would leave its
 /// last wave mostly idle; then the split whose waves are fullest. Narrow BF16 launches whose
 /// split-4 grid still under-fills the device promote to split-8 (256 threads/CTA) whenever
@@ -258,18 +263,16 @@ fn blocks(units: &[usize], split: usize) -> usize {
 ///
 /// Multi-row BF16 launches reuse the `SingleBf16` wave table so `M = 1` and `M = 2..=16` choose
 /// the exact same split and produce bit-identical per-row F32 sums.
-fn split(entries: &Entries, coded: bool, units: &[usize], columns: usize) -> Result<usize> {
-    if !coded
-        && columns >= MIN_SPLIT_8_COLUMNS
+fn split(entries: &Entries, grouped: bool, units: &[usize], columns: usize) -> Result<usize> {
+    if grouped {
+        return Ok(SPLIT_8);
+    }
+    if columns >= MIN_SPLIT_8_COLUMNS
         && blocks(units, SPLIT_4) < entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR
     {
         return Ok(SPLIT_8);
     }
-    let kind = if coded {
-        EntryKind::SingleCoded
-    } else {
-        EntryKind::SingleBf16
-    };
+    let kind = EntryKind::SingleBf16;
     let widest = (columns / GROUPED_INT_SPAN).max(1);
     let mut chosen = SPLITS[0];
     let mut best_fill = None;
@@ -337,8 +340,8 @@ struct Operands {
     storage: i32,
     weight: u64,
     factors: u64,
+    biases: Option<u64>,
     units: usize,
-    zero: Option<u8>,
 }
 
 /// The operands of `segment` over `columns`, with its extents checked.
@@ -356,30 +359,31 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
                 storage: BF16_STORAGE,
                 weight: weight.address(),
                 factors: 0,
+                biases: None,
                 units: outputs,
-                zero: None,
             }
         }
         SegmentWeight::Coded(weight) => {
-            let CodeOffset::Zero(zero) = weight.format.offset() else {
-                return Err(Error::invalid(
-                    "dense GEMV coded segment without a zero point",
-                ));
+            let kind = GroupedIntKind::of(weight.format)
+                .ok_or_else(|| Error::unsupported("dense GEMV grouped segment format"))?;
+            let zero = match weight.format.offset() {
+                CodeOffset::Zero(zero) => i32::from(zero),
+                CodeOffset::Bias => 0,
             };
             let layout = GroupedIntLayout::new(weight.format, outputs, columns)?;
-            if !SegmentWeight::takes(weight.format, outputs, columns)
-                || weight.codes.len() != layout.codes
+            if weight.codes.len() != layout.codes
                 || weight.factors.len() != layout.terms
-                || weight.biases.is_some()
+                || weight.biases.map(Buffer::len)
+                    != weight.format.has_biases().then_some(layout.terms)
             {
-                return Err(Error::invalid("dense GEMV coded segment layout"));
+                return Err(Error::invalid("dense GEMV grouped segment layout"));
             }
             Operands {
-                storage: CODED_STORAGE,
+                storage: GROUPED_STORAGE | (kind as i32) << KIND_SHIFT | zero << ZERO_SHIFT,
                 weight: weight.codes.address(),
                 factors: weight.factors.address(),
+                biases: weight.biases.map(Buffer::address),
                 units: outputs / GROUPED_INT_TILE_ROWS,
-                zero: Some(zero),
             }
         }
         SegmentWeight::Fp8Block { .. } | SegmentWeight::Fp8Channel { .. } => {
@@ -418,7 +422,7 @@ fn input_operands(
 }
 
 /// Record the projection of `x` by every segment; `false` when the device lacks the kernel, an
-/// operand is misaligned, or coded segments disagree on their zero point.
+/// operand is misaligned.
 /// # Errors
 /// Rejects an empty or oversized segment list, a coded weight the kernel does not read, extents
 /// that disagree with `x` or exceed the kernel's `i32` indices.
@@ -442,31 +446,30 @@ pub(super) fn project(
     for segment in segments {
         index(segment.out.len())?;
     }
-    let mut zeros = operands.iter().filter_map(|operand| operand.zero);
-    let zero = zeros.next();
     let aligned = inputs
         .into_iter()
         .chain(
             operands
                 .iter()
-                .flat_map(|operand| [operand.weight, operand.factors]),
+                .flat_map(|operand| [operand.weight, operand.factors, operand.biases.unwrap_or(0)]),
         )
         .all(|address| address.is_multiple_of(VECTOR_BYTES));
-    let coded_columns = zero.is_none() || columns.is_multiple_of(GROUPED_INT_SPAN);
-    if !aligned || !coded_columns || zeros.any(|other| Some(other) != zero) {
+    if !aligned {
         return Ok(false);
     }
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
     let units: Vec<usize> = operands.iter().map(|operand| operand.units).collect();
-    let coded = zero.is_some();
-    let kind = if coded {
-        EntryKind::SingleCoded
+    let grouped = operands
+        .iter()
+        .any(|operand| operand.storage != BF16_STORAGE);
+    let kind = if grouped {
+        EntryKind::SingleGrouped
     } else {
         EntryKind::SingleBf16
     };
-    let split = split(&entries, coded, &units, columns)?;
+    let split = split(&entries, grouped, &units, columns)?;
     let function = &entries
         .functions
         .get(&(kind, split))
@@ -481,7 +484,6 @@ pub(super) fn project(
     arguments.extend([
         Argument::I32(index(columns)?),
         Argument::I32(index(segments.len())?),
-        Argument::I32(i32::from(zero.unwrap_or(0))),
     ]);
     let slot = |s: usize| operands.get(s);
     arguments.extend(
@@ -505,12 +507,22 @@ pub(super) fn project(
             segments.get(s).map_or(0, |segment| segment.out.len()),
         )?));
     }
+    if grouped {
+        arguments.extend(
+            (0..MAX_DENSE_SEGMENTS).map(|s| {
+                Argument::Address(slot(s).and_then(|operand| operand.biases).unwrap_or(0))
+            }),
+        );
+    }
     for segment in segments {
         match segment.weight {
             SegmentWeight::Bf16(weight) => recording.retain(weight),
             SegmentWeight::Coded(weight) => {
                 recording.retain(weight.codes);
                 recording.retain(weight.factors);
+                if let Some(biases) = weight.biases {
+                    recording.retain(biases);
+                }
             }
             SegmentWeight::Fp8Block { .. } | SegmentWeight::Fp8Channel { .. } => {}
         }

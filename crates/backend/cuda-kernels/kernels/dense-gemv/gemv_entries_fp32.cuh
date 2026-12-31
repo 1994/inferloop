@@ -2,12 +2,12 @@
 #pragma once
 
 // Every entry takes the input row and its normalization (`normalize` 0 leaves it raw, 1 applies
-// the RMS norm with `norm_weight + norm_offset`), its columns, the segment count and the code zero point, then per
+// the RMS norm with `norm_weight + norm_offset`), its columns and the segment count, then per
 // segment slot its storage code, weight (BF16 values or codes), factors (coded segments), output
 // and rows; unused slots pass zero rows and null pointers.
 #define DENSE_GEMV_PARAMETERS                                                                    \
     const float *__restrict__ x, int normalize, float epsilon,                                   \
-        const float *__restrict__ norm_weight, float norm_offset, int columns, int segments, int zero, int k0, int k1, int k2,    \
+        const float *__restrict__ norm_weight, float norm_offset, int columns, int segments, int k0, int k1, int k2,    \
         int k3, int k4, int k5, int k6, int k7, const void *w0, const void *w1, const void *w2,  \
         const void *w3, const void *w4, const void *w5, const void *w6, const void *w7,          \
         const float *f0, const float *f1, const float *f2, const float *f3, const float *f4,     \
@@ -23,7 +23,7 @@
     float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                          \
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};                             \
     project<SPLIT, WARP_COUNT, MODE>(x, normalize, epsilon, norm_weight, norm_offset, columns,   \
-                                     segments, zero, storage, weights, factors, outs, rows);
+                                     segments, storage, weights, factors, outs, rows);
 
 #define DENSE_GEMV_ROWS_PARAMETERS                                                               \
     const float *__restrict__ x, int batch_rows, int columns, int segments,                      \
@@ -87,19 +87,6 @@ extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s4(DENSE_GEMV_P
 
 extern "C" __global__ void __launch_bounds__(THREADS_S8) dense_gemv_s8(DENSE_GEMV_PARAMETERS) {
     DENSE_GEMV_BODY(8, WARPS_S8, StorageMode::Bf16)
-}
-
-// Launches with at least one coded segment.
-extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s1(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(1, WARPS, StorageMode::Coded)
-}
-
-extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s2(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(2, WARPS, StorageMode::Coded)
-}
-
-extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_coded_s4(DENSE_GEMV_PARAMETERS) {
-    DENSE_GEMV_BODY(4, WARPS, StorageMode::Coded)
 }
 
 // Launches supporting FP8 block/channel segments alongside optional BF16 segments.

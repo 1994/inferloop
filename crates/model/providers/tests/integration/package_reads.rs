@@ -93,30 +93,24 @@ fn column_views_gather_each_row_slice() -> Result<()> {
 }
 
 #[test]
-fn default_kv_cache_resolves_declaration_then_checkpoint_dtype() -> Result<()> {
+fn default_kv_cache_is_the_declared_one_else_bf16() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-moe-tiny");
     let mut package = QuantizedPackage::open_with(default_registry()?, root, ModelId::ONE)?;
     let cases = [
         (
             Some(TensorDtype::F8E4m3),
-            Some(TensorDtype::F16),
             Some(KvCacheEncoding::Fp8E4m3),
             KvCacheEncoding::Fp8E4m3,
         ),
         (
             Some(TensorDtype::F16),
-            None,
             Some(KvCacheEncoding::F16),
             KvCacheEncoding::F16,
         ),
-        (None, Some(TensorDtype::F16), None, KvCacheEncoding::F16),
-        (None, Some(TensorDtype::BF16), None, KvCacheEncoding::Bf16),
-        (None, Some(TensorDtype::F32), None, KvCacheEncoding::Bf16),
-        (None, None, None, KvCacheEncoding::Bf16),
+        (None, None, KvCacheEncoding::Bf16),
     ];
-    for (declared, model_dtype, expected_declared, expected_default) in cases {
+    for (declared, expected_declared, expected_default) in cases {
         package.kv_cache_dtype = declared;
-        package.checkpoint_dtype = model_dtype;
         assert_eq!(package.declared_kv_cache()?, expected_declared);
         assert_eq!(package.default_kv_cache()?, expected_default);
     }

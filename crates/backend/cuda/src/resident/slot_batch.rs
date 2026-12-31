@@ -71,20 +71,16 @@ use std::iter::successors;
 use std::sync::Arc;
 use verify::{SlotVerifyGraph, SlotVerifyLane};
 
-/// Widest plain-decode rung; above it the full-width graph's batched state kernels win.
-const MAX_NARROW_DECODE_SLOTS: usize = 4;
+/// Widest plain-decode rung that records one recurrent launch per lane; wider rungs batch the
+/// lanes' states, as the full-width graph does.
+const MAX_LANE_STATE_SLOTS: usize = 4;
 
 /// Slot counts of the narrow graphs a pool of `width` slots captures: powers of two below
-/// the width. A plain decode pool replays one lane per busy slot, so its rungs keep a step
-/// with few live sequences from paying for every lane the configured concurrency allows. A
-/// verify pool needs fused recurrent state before narrower verification is valid.
+/// the width. A graph computes every lane it has, busy or not, so its rungs keep a step from
+/// paying for more than twice the live sequences. A verify pool needs fused recurrent state
+/// before narrower verification is valid.
 pub fn narrow_widths(graph: &DataflowGraph, width: usize, verify: usize) -> Vec<usize> {
-    if verify < 2 {
-        return successors(Some(1usize), |slots| slots.checked_mul(2))
-            .take_while(|&slots| slots <= MAX_NARROW_DECODE_SLOTS && slots < width)
-            .collect();
-    }
-    if !verify::fused_recurrent(graph, verify) {
+    if verify >= 2 && !verify::fused_recurrent(graph, verify) {
         return Vec::new();
     }
     successors(Some(1usize), |slots| slots.checked_mul(2))
@@ -142,15 +138,31 @@ pub fn pool_widths(
     widths
 }
 
-/// Decode graphs over the pool's first 1, 2, ... slots, narrowest first.
-fn build_narrow_decode(
-    builder: &mut batch::BatchBuilder<'_>,
+/// State roots of each decode rung in `widths`: the first lanes of the pool's roots where the rung
+/// batches its states, none where it launches them lane by lane.
+fn narrow_decode_roots(states: &SlotStates, widths: &[usize]) -> Result<Vec<States>> {
+    widths
+        .iter()
+        .map(|&slots| {
+            if slots > MAX_LANE_STATE_SLOTS {
+                states.prefix(slots)
+            } else {
+                Ok(States::new())
+            }
+        })
+        .collect()
+}
+
+/// Decode graphs over the pool's first 1, 2, ... slots, narrowest first, each with its `roots`.
+fn build_narrow_decode<'a>(
+    builder: &mut batch::BatchBuilder<'a>,
     states: &mut SlotStates,
     fp8: &mut [NarrowCaches],
-    widths: &[usize],
+    (widths, roots): (&[usize], &'a mut [States]),
 ) -> Result<Vec<SlotDecodeGraph>> {
     let mut graphs = Vec::with_capacity(widths.len());
-    for &slots in widths {
+    for (&slots, roots) in widths.iter().zip(roots) {
+        builder.states = roots;
         graphs.push(builder.build_slots(&mut states[..slots], &mut fp8[..slots])?);
     }
     Ok(graphs)
@@ -220,11 +232,10 @@ fn build_pool_decode<'a>(
     builder: &mut batch::BatchBuilder<'a>,
     states: &'a mut SlotStates,
     fp8: &mut [NarrowCaches],
-    narrow: &[usize],
+    narrow: (&[usize], &'a mut [States]),
     table_root: RowMajor<'a, i32>,
 ) -> Result<(SlotDecodeGraph, Vec<SlotDecodeGraph>)> {
-    // Narrow rungs keep one recurrent launch per lane, whose state views are prefixes the batch
-    // kernel cannot address. Paged KV is addressed through the same table rows at every width.
+    // Paged KV is addressed through the same table rows at every width.
     builder.table_root = lanes_enabled().then_some(table_root);
     let decode_narrow = build_narrow_decode(builder, states, fp8, narrow)?;
     // The full-width graph records one batched state kernel per node instead of one per lane;
@@ -1057,7 +1068,12 @@ impl SlotPool {
         self_draft_weights: Option<&Arc<SelfDraftWeights>>,
     ) -> Result<(PoolGraphs, SelfDraftGraphs)> {
         let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
-        let base = {
+        let mut decode_roots = if verify >= 2 {
+            Vec::new()
+        } else {
+            narrow_decode_roots(states, narrow_slots)?
+        };
+        let mut base = {
             let mut builder = batch::BatchBuilder {
                 device,
                 graph,
@@ -1084,8 +1100,11 @@ impl SlotPool {
                 &mut builder,
                 (states, fp8, lanes_attention),
                 (verify, narrow_slots, tables.root()?),
+                &mut decode_roots,
             )?
         };
+        // The captured rungs read these views for as long as the pool replays them.
+        base.4.append(&mut decode_roots);
         let self_draft = Self::build_self_draft_graphs(
             device,
             graph,
@@ -1226,6 +1245,7 @@ impl SlotPool {
             &'a mut attention_lanes::Workspace,
         ),
         (verify, narrow_slots, table_root): (usize, &[usize], RowMajor<'a, i32>),
+        narrow_roots: &'a mut [States],
     ) -> Result<PoolGraphs> {
         if verify >= 2 {
             let lanes = lanes_enabled().then_some((lanes_attention, table_root));
@@ -1234,8 +1254,13 @@ impl SlotPool {
             Ok((None, Some(full), Vec::new(), graphs, roots))
         } else {
             builder.lanes_attention = Some(lanes_attention);
-            let (decode, decode_narrow) =
-                build_pool_decode(builder, states, fp8, narrow_slots, table_root)?;
+            let (decode, decode_narrow) = build_pool_decode(
+                builder,
+                states,
+                fp8,
+                (narrow_slots, narrow_roots),
+                table_root,
+            )?;
             Ok((Some(decode), None, decode_narrow, Vec::new(), Vec::new()))
         }
     }

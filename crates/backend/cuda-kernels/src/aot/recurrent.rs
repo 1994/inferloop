@@ -51,6 +51,10 @@ const MMA_CHUNK_DIM: usize = 128;
 const MMA_SCAN_V_TILE: usize = 16;
 /// Threads per CTA (`4` warps) in `rec_chunk_scan_mma`.
 const MMA_SCAN_THREADS: u32 = 128;
+/// Head width and CTA of the one-row delta update that splits the key rows over eight warps
+/// (`rec_delta_step_team`); other widths walk them in one warp.
+const DELTA_TEAM_DIM: usize = 128;
+const DELTA_TEAM_THREADS: u32 = 256;
 const META_STRIDE: usize = 4;
 const RAGGED_HEADER_WORDS: usize = 4;
 const RAGGED_BATCH_INFO_STRIDE: usize = 4;
@@ -86,9 +90,11 @@ const CONV_ENTRIES: [&str; 25] = [
     "rec_conv_tree_commit_bf16",
 ];
 
-const DELTA_ENTRIES: [&str; 24] = [
+const DELTA_ENTRIES: [&str; 26] = [
     "rec_delta_step",
     "rec_delta_step_bf16",
+    "rec_delta_step_team",
+    "rec_delta_step_team_bf16",
     "rec_normalize",
     "rec_normalize_bf16",
     "rec_gates",
@@ -333,13 +339,18 @@ impl FatbinRecurrent {
         }
         recording.retain(buffers.metadata);
 
-        let func = recurrent_function(self.ordinal, "rec_delta_step")?;
+        let (entry, threads) = if dim == DELTA_TEAM_DIM {
+            ("rec_delta_step_team", DELTA_TEAM_THREADS)
+        } else {
+            ("rec_delta_step", WARP_THREADS)
+        };
+        let func = recurrent_function(self.ordinal, entry)?;
         let col_tiles = u32_of(dim.div_ceil(WARP_THREADS as usize))?;
         record_3d(
             recording,
             &func,
             (u32_of(blocks)?, col_tiles, 1),
-            WARP_THREADS,
+            threads,
             false,
             vec![
                 Argument::buffer(buffers.output),
@@ -1576,13 +1587,18 @@ impl FatbinRecurrent {
         recording.retain(bias);
         recording.retain(metadata);
 
+        let (symbol, threads) = if dim == DELTA_TEAM_DIM {
+            ("rec_delta_step_team_bf16", DELTA_TEAM_THREADS)
+        } else {
+            (symbol, WARP_THREADS)
+        };
         let func = recurrent_function(self.ordinal, symbol)?;
         let col_tiles = u32_of(dim.div_ceil(WARP_THREADS as usize))?;
         record_3d(
             recording,
             &func,
             (u32_of(blocks)?, col_tiles, 1),
-            WARP_THREADS,
+            threads,
             false,
             vec![
                 Argument::buffer(output),

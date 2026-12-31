@@ -19,6 +19,9 @@ inline constexpr int CHUNK_SCAN_THREADS = CHUNK_SCAN_WARPS * WARP_SIZE;
 inline constexpr int CHUNK_SCAN_TILE_FLOATS = 2048;
 inline constexpr int CHUNK_SCAN_MAX_TILE_ROWS = 16;
 inline constexpr int RAGGED_ROLE_VERIFY = 2;
+inline constexpr int DELTA_TEAM_DIM = 128;
+inline constexpr int DELTA_TEAM_WARPS = 8;
+inline constexpr int DELTA_TEAM_THREADS = DELTA_TEAM_WARPS * WARP_SIZE;
 
 __device__ __forceinline__ float state_load(const void* base, int64_t idx, int is_bf16) {
     if (is_bf16 != 0) {

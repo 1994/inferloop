@@ -6,8 +6,8 @@ use crate::kernel_source::runtime::{Allocation, DType, f16};
 
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, RouteCompaction,
-    StreamShape,
+    ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, RawExpertForm,
+    RouteCompaction, StreamShape,
 };
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
@@ -24,6 +24,8 @@ const TOKENS: [usize; 5] = [3, 32, 80, 1025, 2049];
 const TOLERANCE: f64 = 1e-4;
 /// Routed rows from which the launcher takes the expert-major form, whose inputs round to BF16.
 const MAJOR_PAIRS: usize = 64;
+/// Elements of the route table scratch of the grouped-int batches.
+const ROUTE_SCRATCH: usize = 1024;
 /// Bits F32 drops to reach BF16, and half the last kept bit (round to nearest, ties to even).
 const BF16_SHIFT: u32 = 16;
 const BF16_HALF: u32 = 0x7fff;
@@ -376,6 +378,15 @@ fn decode_gguf_matrix(
     Ok(values)
 }
 
+/// `value` as a BF16 tile holds it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Decoded weights are F32 values held in F64"
+)]
+fn rounded(value: f64) -> f64 {
+    f64::from(bf16(value as f32))
+}
+
 fn check_close(label: &str, actual: &[f32], expected: &[f64]) -> Result<()> {
     let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
     for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
@@ -393,8 +404,12 @@ fn check_close(label: &str, actual: &[f32], expected: &[f64]) -> Result<()> {
 fn fused_grouped_int_expert_decode_matches_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    for input in [512usize, 768usize] {
-        check_grouped_int_experts(&device, input)?;
+    // One token without a route table, a few pairs per expert, a tile and a remainder per expert,
+    // and wide prompt tiles.
+    for batch in [(4, 1), (4, 2), (40, 23), (4, 23)] {
+        for input in [512usize, 768usize] {
+            check_grouped_int_experts(&device, input, batch)?;
+        }
     }
     Ok(())
 }
@@ -442,8 +457,47 @@ fn grouped_int_reference(
     (exp_plain, exp_swiglu, exp_combine)
 }
 
-fn check_grouped_int_experts(device: &CudaDevice, input: usize) -> Result<()> {
-    let (experts, active, rows, tokens) = (4, 3, 16, 2);
+/// The outputs of the unfused, gated and down kernels over operands rounded as the form each
+/// batch takes rounds them.
+fn expected_grouped_int(
+    format: GroupedIntFormat,
+    shape: (usize, usize, usize, usize, usize),
+    (gate, up): (&[f64], &[f64]),
+    host: (&[f32], &[f32], &[f32]),
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let (experts, active, rows, tokens, input) = shape;
+    let (mut unfused, mut swiglu, mut combine) = grouped_int_reference(shape, (gate, up), host);
+    let rows_as_staged = |values: &[f32]| values.iter().copied().map(bf16).collect::<Vec<_>>();
+    let (dense_x, routed_x) = (rows_as_staged(host.0), rows_as_staged(host.1));
+    let staged = (dense_x.as_slice(), routed_x.as_slice(), host.2);
+    // Every form that shares a weight among pairs rounds activations and decoded weights to BF16.
+    let weights = |values: &[f64]| values.iter().copied().map(rounded).collect::<Vec<_>>();
+    let shared = || grouped_int_reference(shape, (&weights(gate), &weights(up)), staged);
+    if tokens * active >= MAJOR_PAIRS {
+        (unfused, _, _) = shared();
+    }
+    let plan = ExpertPlan {
+        experts,
+        active,
+        rows,
+        input,
+        routed_input: false,
+    };
+    if matches!(
+        plan.raw_form(format, tokens, ROUTE_SCRATCH),
+        Some(RawExpertForm::Tiles { .. })
+    ) {
+        (_, swiglu, combine) = shared();
+    }
+    (unfused, swiglu, combine)
+}
+
+fn check_grouped_int_experts(
+    device: &CudaDevice,
+    input: usize,
+    (experts, tokens): (usize, usize),
+) -> Result<()> {
+    let (active, rows) = (3, 48);
     let dense_x: Vec<f32> = (0..tokens * input)
         .map(|i| f32::from(u8::try_from(i % 29).unwrap_or(0)) / 14.0 - 1.0)
         .collect();
@@ -496,6 +550,8 @@ fn check_grouped_int_format(
     let out_plain = upload(device, vec![f32::NAN; tokens * active * rows])?;
     let out_swiglu = upload(device, vec![f32::NAN; tokens * active * rows])?;
     let out_combine = upload(device, vec![f32::NAN; tokens * rows])?;
+    let out_pairs = upload(device, vec![f32::NAN; tokens * active * rows])?;
+    let scratch = upload(device, vec![0.0f32; ROUTE_SCRATCH])?;
     let graph = device.tile().capture(|scope| {
         let gate_w = ExpertWeight::GroupedInt {
             blocks: buffer(&gate_dev)?,
@@ -530,7 +586,7 @@ fn check_grouped_int_format(
                 &plan_in,
                 (buffer(&out_swiglu)?, buffer(xs)?, buffer(rs)?),
                 (gate_w, up_w),
-                None,
+                Some(buffer(&scratch)?),
             )
             .map_err(error)?
             == ExpertSwigluRecorded::Unsupported
@@ -551,7 +607,10 @@ fn check_grouped_int_format(
                 &plan_down,
                 (buffer(&out_combine)?, buffer(rxs)?, buffer(rs)?),
                 gate_w,
-                ExpertStaging::default(),
+                ExpertStaging {
+                    scratch: Some(buffer(&scratch)?),
+                    pairs: Some(buffer(&out_pairs)?),
+                },
                 RouteCompaction::Compact,
             )
             .map_err(error)?
@@ -562,8 +621,8 @@ fn check_grouped_int_format(
     })?;
     device.runtime().sync(graph.launch())?;
     let (exp_plain, exp_swiglu, exp_combine) =
-        grouped_int_reference(shape, (&gate_ref, &up_ref), host);
-    let tag = format!("{}_k{input}", format.label());
+        expected_grouped_int(format, shape, (&gate_ref, &up_ref), host);
+    let tag = format!("{}_k{input}_t{tokens}", format.label());
     check_close(
         &format!("plain_{tag}"),
         &device.runtime().read(&out_plain)?,

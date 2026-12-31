@@ -11,7 +11,7 @@ use crate::resident::lowered::{
 };
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
-    ExpertPlan, RoutePlan, hc_up_gate_columns_supported, moe_raw_fused_format,
+    ExpertPlan, RawExpertForm, RoutePlan, hc_up_gate_columns_supported,
     scatter_norm_width_supported,
 };
 use infer_ir::{GroupedIntFormat, RouteScoring, TensorOp, ValueHeadOrder};
@@ -116,7 +116,15 @@ fn stream_residual_and_moe_contract_shape_helpers_enforce_bounds() {
     assert!(!expert.sorts_routes(1));
     assert!(expert.prompt_nvfp4_eligible(32, 65_536));
     assert!(!expert.prompt_nvfp4_eligible(32, 16));
-    assert!(moe_raw_fused_format(GroupedIntFormat::Q8_0));
+    // One token needs no route table; several do, and no table has more tiles than pairs.
+    let form = |format, tokens, scratch| expert.raw_form(format, tokens, scratch);
+    assert_eq!(form(GroupedIntFormat::Q4K, 1, 0), Some(RawExpertForm::Rows));
+    assert_eq!(form(GroupedIntFormat::Q4K, 9, 0), None);
+    assert!(matches!(
+        form(GroupedIntFormat::Q4K, 9, 4096),
+        Some(RawExpertForm::Tiles { max_tiles: 10, .. })
+    ));
+    assert_eq!(form(GroupedIntFormat::Q4_0, 9, 4096), None);
 }
 
 #[test]

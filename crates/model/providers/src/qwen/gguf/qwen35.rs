@@ -1,10 +1,12 @@
-//! The `qwen35` GGUF architecture: Qwen3.5's hybrid gated-delta backbone and its `nextn` MTP head.
+//! The `qwen35` and `qwen35moe` GGUF architectures: Qwen3.5's hybrid gated-delta backbone, with a
+//! dense or a mixture-of-experts feed-forward, and its `nextn` MTP head.
 //!
 //! llama.cpp's converter changes four things this adapter undoes: every norm except the gated
 //! delta one is stored as `1 + w`, `A_log` as `-exp(A_log)`, the depthwise convolution without its
 //! singleton axis, and the MTP layer as a trailing `nextn` block. A fifth it declares instead:
 //! with more value heads than key heads, every value-side tensor is stored in tiled head order,
 //! down to the columns of the quantized output projection, so no load-time permutation can undo it.
+use super::expert_field;
 use infer_core::{Error, Result};
 use infer_format::Metadata;
 use infer_ir::ValueHeadOrder;
@@ -15,17 +17,48 @@ use infer_models::gguf::{
 };
 use serde::Serialize;
 
-const ARCH: &str = "qwen35";
 /// HF prefix of the text backbone, as the released multimodal checkpoints nest it.
 const BACKBONE: &str = "model.language_model.";
 /// HF prefix of the MTP head.
 const MTP: &str = "mtp.";
 
-/// The `qwen35` architecture.
-pub struct Qwen35Gguf;
+/// One of the two architectures: the same backbone and metadata keys under its own name.
+pub struct Qwen35Gguf {
+    arch: &'static str,
+    model_type: &'static str,
+    text_type: &'static str,
+    architecture: &'static str,
+    /// Whether the feed-forward layers route to experts.
+    moe: bool,
+}
 
 /// The `qwen35` adapter.
-pub const QWEN35: Qwen35Gguf = Qwen35Gguf;
+pub const QWEN35: Qwen35Gguf = Qwen35Gguf {
+    arch: "qwen35",
+    model_type: "qwen3_5",
+    text_type: "qwen3_5_text",
+    architecture: "Qwen3_5ForConditionalGeneration",
+    moe: false,
+};
+
+/// The `qwen35moe` adapter.
+pub const QWEN35_MOE: Qwen35Gguf = Qwen35Gguf {
+    arch: "qwen35moe",
+    model_type: "qwen3_5_moe",
+    text_type: "qwen3_5_moe_text",
+    architecture: "Qwen3_5MoeForConditionalGeneration",
+    moe: true,
+};
+
+/// The expert geometry `qwen35moe` declares.
+#[derive(Serialize)]
+struct MoeGeometry {
+    num_experts: usize,
+    num_experts_per_tok: usize,
+    moe_intermediate_size: usize,
+    shared_expert_intermediate_size: usize,
+    norm_topk_prob: bool,
+}
 
 #[derive(Serialize)]
 struct RopeParameters {
@@ -40,7 +73,10 @@ struct RopeParameters {
 struct TextConfig {
     model_type: &'static str,
     hidden_size: usize,
-    intermediate_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intermediate_size: Option<usize>,
+    #[serde(flatten)]
+    experts: Option<MoeGeometry>,
     num_hidden_layers: usize,
     num_attention_heads: usize,
     num_key_value_heads: usize,
@@ -93,18 +129,19 @@ impl Linear {
         }
     }
 
-    fn of(metadata: &Metadata) -> Result<Self> {
-        let value_heads = count(metadata, "qwen35.ssm.time_step_rank")?;
-        let inner = count(metadata, "qwen35.ssm.inner_size")?;
+    fn of(metadata: &Metadata, arch: &str) -> Result<Self> {
+        let count = |field: &str| count(metadata, &format!("{arch}.ssm.{field}"));
+        let value_heads = count("time_step_rank")?;
+        let inner = count("inner_size")?;
         if value_heads == 0 || !inner.is_multiple_of(value_heads) {
-            return Err(Error::invalid(
-                "qwen35 inner size must divide by value heads",
-            ));
+            return Err(Error::invalid(format!(
+                "{arch} inner size must divide by value heads"
+            )));
         }
         Ok(Self {
-            key_heads: count(metadata, "qwen35.ssm.group_count")?,
+            key_heads: count("group_count")?,
             value_heads,
-            key_dim: count(metadata, "qwen35.ssm.state_size")?,
+            key_dim: count("state_size")?,
             value_dim: inner / value_heads,
         })
     }
@@ -112,7 +149,7 @@ impl Linear {
 
 impl GgufArchitecture for Qwen35Gguf {
     fn name(&self) -> &'static str {
-        ARCH
+        self.arch
     }
 
     #[expect(
@@ -125,36 +162,53 @@ impl GgufArchitecture for Qwen35Gguf {
         tensors: &[TensorSpec],
         _vision: Option<&Metadata>,
     ) -> Result<Vec<u8>> {
-        let layers = LayerPlan::of(text, ARCH)?;
-        let interval = count(text, "qwen35.full_attention_interval")?;
+        let arch = self.arch;
+        let key = |field: &str| format!("{arch}.{field}");
+        let count = |field: &str| count(text, &key(field));
+        let layers = LayerPlan::of(text, arch)?;
+        let interval = count("full_attention_interval")?;
         if interval == 0 {
-            return Err(Error::invalid(
-                "qwen35 full attention interval must be positive",
-            ));
+            return Err(Error::invalid(format!(
+                "{arch} full attention interval must be positive"
+            )));
         }
-        let head_dim = count(text, "qwen35.attention.key_length")?;
-        let rotary = count(text, "qwen35.rope.dimension_count")?;
-        let linear = Linear::of(text)?;
+        let head_dim = count("attention.key_length")?;
+        let rotary = count("rope.dimension_count")?;
+        let linear = Linear::of(text, self.arch)?;
         // A tied checkpoint stores no separate output projection.
         let tied = !tensors.iter().any(|tensor| tensor.name == "output.weight");
+        let experts = if self.moe {
+            Some(MoeGeometry {
+                num_experts: count("expert_count")?,
+                num_experts_per_tok: count("expert_used_count")?,
+                moe_intermediate_size: count("expert_feed_forward_length")?,
+                shared_expert_intermediate_size: count("expert_shared_feed_forward_length")?,
+                norm_topk_prob: true,
+            })
+        } else {
+            None
+        };
         let config = Synthesized {
-            architectures: ["Qwen3_5ForConditionalGeneration"],
-            model_type: "qwen3_5",
+            architectures: [self.architecture],
+            model_type: self.model_type,
             image_token_id: token_id(text, "<|image_pad|>")?,
             video_token_id: token_id(text, "<|video_pad|>")?,
             tie_word_embeddings: tied,
             language_model_only: true,
             text_config: TextConfig {
-                model_type: "qwen3_5_text",
-                hidden_size: count(text, "qwen35.embedding_length")?,
-                intermediate_size: count(text, "qwen35.feed_forward_length")?,
+                model_type: self.text_type,
+                hidden_size: count("embedding_length")?,
+                intermediate_size: (!self.moe)
+                    .then(|| count("feed_forward_length"))
+                    .transpose()?,
+                experts,
                 num_hidden_layers: layers.backbone,
-                num_attention_heads: count(text, "qwen35.attention.head_count")?,
-                num_key_value_heads: count(text, "qwen35.attention.head_count_kv")?,
+                num_attention_heads: count("attention.head_count")?,
+                num_key_value_heads: count("attention.head_count_kv")?,
                 head_dim,
-                rms_norm_eps: text.require_f64("qwen35.attention.layer_norm_rms_epsilon")?,
+                rms_norm_eps: text.require_f64(&key("attention.layer_norm_rms_epsilon"))?,
                 vocab_size: text.require_strings("tokenizer.ggml.tokens")?.len(),
-                max_position_embeddings: count(text, "qwen35.context_length")?,
+                max_position_embeddings: count("context_length")?,
                 hidden_act: "silu",
                 attn_output_gate: true,
                 full_attention_interval: interval,
@@ -167,7 +221,7 @@ impl GgufArchitecture for Qwen35Gguf {
                         }
                     })
                     .collect(),
-                linear_conv_kernel_dim: count(text, "qwen35.ssm.conv_kernel")?,
+                linear_conv_kernel_dim: count("ssm.conv_kernel")?,
                 linear_key_head_dim: linear.key_dim,
                 linear_num_key_heads: linear.key_heads,
                 linear_num_value_heads: linear.value_heads,
@@ -177,11 +231,11 @@ impl GgufArchitecture for Qwen35Gguf {
                 tie_word_embeddings: tied,
                 rope_parameters: RopeParameters {
                     rope_type: "default",
-                    rope_theta: text.require_f64("qwen35.rope.freq_base")?,
+                    rope_theta: text.require_f64(&key("rope.freq_base"))?,
                     partial_rotary_factor: rotary as f64 / head_dim as f64,
                     mrope_section: trim_trailing_zeros(u64_array(
                         text,
-                        "qwen35.rope.dimension_sections",
+                        &key("rope.dimension_sections"),
                     )?),
                     // The family interleaves its multimodal sections; the file does not say so.
                     mrope_interleaved: true,
@@ -229,6 +283,11 @@ impl GgufArchitecture for Qwen35Gguf {
                 mapped
             });
         }
+        if self.moe
+            && let Some(mapped) = expert_field(&format!("{layer}mlp."), field, &tensor.shape)
+        {
+            return Some(mapped);
+        }
         let linear = format!("{layer}linear_attn.");
         Some(match field {
             "attn_qkv.weight" => MappedTensor::named(format!("{linear}in_proj_qkv.weight")),
@@ -253,20 +312,25 @@ impl GgufArchitecture for Qwen35Gguf {
     }
 
     fn validate(&self, text: &Metadata, tensors: &[TensorSpec]) -> Result<()> {
-        let linear = Linear::of(text)?;
+        let linear = Linear::of(text, self.arch)?;
         if linear.key_heads == 0 || !linear.value_heads.is_multiple_of(linear.key_heads) {
-            return Err(Error::invalid(
-                "qwen35 value heads must be a multiple of key heads",
-            ));
+            return Err(Error::invalid(format!(
+                "{} value heads must be a multiple of key heads",
+                self.arch
+            )));
         }
-        let layers = LayerPlan::of(text, ARCH)?;
+        let layers = LayerPlan::of(text, self.arch)?;
         if layers.draft > 1 {
-            return Err(Error::unsupported(
-                "qwen35 GGUF declares more than one nextn layer",
-            ));
+            return Err(Error::unsupported(format!(
+                "{} GGUF declares more than one nextn layer",
+                self.arch
+            )));
         }
         if tensors.is_empty() {
-            return Err(Error::invalid("qwen35 GGUF stores no tensors"));
+            return Err(Error::invalid(format!(
+                "{} GGUF stores no tensors",
+                self.arch
+            )));
         }
         Ok(())
     }

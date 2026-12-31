@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include "common/activation.cuh"
 #include "common/convert.cuh"
+#include "common/grouped_int.cuh"
+#include "common/mma.cuh"
 #include "common/reduce.cuh"
 #include "proj_common.cuh"
 
@@ -30,3 +32,4 @@ using namespace proj_ops;
 #include "dense_mma.cuh"
 #include "dense_skinny.cuh"
 #include "grouped_int.cuh"
+#include "grouped_int_mma.cuh"

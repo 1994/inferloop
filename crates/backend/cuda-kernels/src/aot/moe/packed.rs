@@ -2,7 +2,7 @@
 //! BF16 banks, through the hand-written `expert-ops` kernels of the CUDA backend, embedded as
 //! nvcc PTX. Each launch checks its operands against the bank's extents and records without
 //! waiting.
-use super::prompt;
+use super::{prompt, raw};
 use crate::aot::driver::Function;
 use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, cached_device, embedded};
 use crate::aot::runtime::{Argument, LaunchSpec};
@@ -11,6 +11,7 @@ use crate::contract::kernels::{
     ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, RouteCompaction,
 };
 use crate::contract::plan::{ExpertPlan, GROUPED_META_ELEMENTS, RoutePlan, moe_sorts_routes};
+use crate::contract::raw_experts::raw_expert_block;
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use infer_ir::GroupedIntFormat;
@@ -34,25 +35,12 @@ const FP8_MAJOR_PIECE: usize = 16;
 const BLOCK: usize = 32;
 /// Bytes of one `Q8_0` block: an F16 scale and 32 int8 values.
 const Q8_BYTES: usize = 34;
-/// Elements in one k-quant super-block (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`).
-const K_BLOCK: usize = 256;
-/// Stored bytes of one `Q4_K` super-block.
-const Q4_K_BYTES: usize = 144;
-/// Stored bytes of one `Q5_K` super-block.
-const Q5_K_BYTES: usize = 176;
-/// Stored bytes of one `Q6_K` super-block.
-const Q6_K_BYTES: usize = 210;
-/// Stored bytes of one `IQ4_NL` block.
-const IQ4_NL_BYTES: usize = 18;
-/// Stored bytes of one `IQ4_XS` super-block.
-const IQ4_XS_BYTES: usize = 136;
-/// Every entry of the module.
 /// The entry reporting whether the loaded code has the W4A4 FP4 tensor-core body.
 const FP4_MMA_PROBE: &str = "expert_fp4_mma_probe";
 /// Bytes of the probe's one `u32` answer.
 const PROBE_BYTES: usize = 4;
 
-const ENTRIES: [&str; 55] = [
+const ENTRIES: [&str; 79] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_fp8_channel",
@@ -76,19 +64,7 @@ const ENTRIES: [&str; 55] = [
     "expert_major_iq4_nl",
     "expert_major_iq4_xs",
     "expert_swiglu_nvfp4",
-    "expert_swiglu_q8_0",
-    "expert_swiglu_q4_k",
-    "expert_swiglu_q5_k",
-    "expert_swiglu_q6_k",
-    "expert_swiglu_iq4_nl",
-    "expert_swiglu_iq4_xs",
     "expert_down_combine_nvfp4",
-    "expert_down_combine_q8_0",
-    "expert_down_combine_q4_k",
-    "expert_down_combine_q5_k",
-    "expert_down_combine_q6_k",
-    "expert_down_combine_iq4_nl",
-    "expert_down_combine_iq4_xs",
     "expert_compact_routes",
     "expert_grouped_swiglu_nvfp4",
     "expert_grouped_swiglu_nvfp4_256",
@@ -108,6 +84,42 @@ const ENTRIES: [&str; 55] = [
     "expert_prompt_nvfp4_narrow",
     "expert_route_topk",
     "expert_route_and_compact",
+    "expert_swiglu_q8_0",
+    "expert_down_combine_q8_0",
+    "expert_swiglu_q4_k",
+    "expert_down_combine_q4_k",
+    "expert_swiglu_q5_k",
+    "expert_down_combine_q5_k",
+    "expert_swiglu_q6_k",
+    "expert_down_combine_q6_k",
+    "expert_swiglu_iq4_nl",
+    "expert_down_combine_iq4_nl",
+    "expert_swiglu_iq4_xs",
+    "expert_down_combine_iq4_xs",
+    "expert_tile_q8_0_p16",
+    "expert_tile_swiglu_q8_0_p16",
+    "expert_tile_q8_0_p32",
+    "expert_tile_swiglu_q8_0_p32",
+    "expert_tile_q4_k_p16",
+    "expert_tile_swiglu_q4_k_p16",
+    "expert_tile_q4_k_p32",
+    "expert_tile_swiglu_q4_k_p32",
+    "expert_tile_q5_k_p16",
+    "expert_tile_swiglu_q5_k_p16",
+    "expert_tile_q5_k_p32",
+    "expert_tile_swiglu_q5_k_p32",
+    "expert_tile_q6_k_p16",
+    "expert_tile_swiglu_q6_k_p16",
+    "expert_tile_q6_k_p32",
+    "expert_tile_swiglu_q6_k_p32",
+    "expert_tile_iq4_nl_p16",
+    "expert_tile_swiglu_iq4_nl_p16",
+    "expert_tile_iq4_nl_p32",
+    "expert_tile_swiglu_iq4_nl_p32",
+    "expert_tile_iq4_xs_p16",
+    "expert_tile_swiglu_iq4_xs_p16",
+    "expert_tile_iq4_xs_p32",
+    "expert_tile_swiglu_iq4_xs_p32",
 ];
 /// Routed rows from which the expert-major form beats one warp per output: each weight is then
 /// read once per pass, not once per routed row. Below it, most experts see no row at all.
@@ -436,21 +448,11 @@ pub(super) fn experts(
     Ok(())
 }
 
-/// Format suffix and block extents for raw GGML expert banks.
-const fn raw_bank_spec(
-    weight: ExpertWeight<'_>,
-) -> Option<(&'static str, Buffer<'_, u8>, usize, usize)> {
+/// The format and blocks of a raw GGML expert bank.
+const fn raw_bank(weight: ExpertWeight<'_>) -> Option<(GroupedIntFormat, Buffer<'_, u8>)> {
     match weight {
-        ExpertWeight::Q8_0 { blocks } => Some(("q8_0", blocks, BLOCK, Q8_BYTES)),
-        ExpertWeight::GroupedInt { blocks, format } => match format {
-            GroupedIntFormat::Q8_0 => Some(("q8_0", blocks, BLOCK, Q8_BYTES)),
-            GroupedIntFormat::Q4K => Some(("q4_k", blocks, K_BLOCK, Q4_K_BYTES)),
-            GroupedIntFormat::Q5K => Some(("q5_k", blocks, K_BLOCK, Q5_K_BYTES)),
-            GroupedIntFormat::Q6K => Some(("q6_k", blocks, K_BLOCK, Q6_K_BYTES)),
-            GroupedIntFormat::Iq4Nl => Some(("iq4_nl", blocks, BLOCK, IQ4_NL_BYTES)),
-            GroupedIntFormat::Iq4Xs => Some(("iq4_xs", blocks, K_BLOCK, IQ4_XS_BYTES)),
-            _ => None,
-        },
+        ExpertWeight::Q8_0 { blocks } => Some((GroupedIntFormat::Q8_0, blocks)),
+        ExpertWeight::GroupedInt { blocks, format } => Some((format, blocks)),
         _ => None,
     }
 }
@@ -548,76 +550,26 @@ pub(super) fn experts_swiglu(
             (scratch, compaction),
         );
     }
-    let (Some((gate_tag, gate_blocks, block_elems, block_bytes)), Some((up_tag, up_blocks, _, _))) =
-        (raw_bank_spec(gate), raw_bank_spec(up))
-    else {
+    let (Some((format, gate)), Some((up_format, up))) = (raw_bank(gate), raw_bank(up)) else {
         return Ok(ExpertSwigluRecorded::Unsupported);
     };
-    if gate_tag != up_tag {
-        return Ok(ExpertSwigluRecorded::Unsupported);
-    }
-    let ExpertPlan {
-        experts,
-        active,
-        rows,
-        input,
-        routed_input,
-    } = *plan;
-    let per_token = active
-        .checked_mul(rows)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| Error::invalid("fused expert plan"))?;
-    if !out.len().is_multiple_of(per_token) || experts == 0 {
-        return Err(Error::invalid("fused expert output"));
-    }
-    let tokens = out.len() / per_token;
-    if tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
-        return Ok(ExpertSwigluRecorded::Unsupported);
-    }
-    let expected = experts * rows * (input / block_elems) * block_bytes;
-    if x.len() != tokens * if routed_input { active } else { 1 } * input
-        || routes.len() != tokens * active * 2
-        || !input.is_multiple_of(block_elems)
-        || gate_blocks.len() != expected
-        || up_blocks.len() != expected
-    {
-        return Err(Error::invalid("fused expert swiglu operands"));
-    }
-    let Some(entries) = entries(ordinal)? else {
+    let tokens = plan
+        .active
+        .checked_mul(plan.rows)
+        .filter(|&per_token| per_token > 0 && out.len().is_multiple_of(per_token))
+        .map(|per_token| out.len() / per_token)
+        .ok_or_else(|| Error::invalid("fused expert output"))?;
+    let Some(entries) = entries(ordinal)?.filter(|_| format == up_format) else {
         return Ok(ExpertSwigluRecorded::Unsupported);
     };
-    let function = entries
-        .functions
-        .get(format!("expert_swiglu_{gate_tag}").as_str())
-        .ok_or_else(|| Error::invariant("fused expert swiglu entry missing"))?;
-    let grid = u32::try_from((out.len() * WARP).div_ceil(THREADS as usize))
-        .map_err(|_| Error::invalid("fused expert swiglu grid"))?;
-    recording.retain(out);
-    recording.retain(x);
-    recording.retain(routes);
-    recording.retain(gate_blocks);
-    recording.retain(up_blocks);
-    LaunchSpec::grid_1d(
-        Arc::clone(function),
-        grid,
-        THREADS,
-        vec![
-            Argument::buffer(out),
-            Argument::buffer(x),
-            Argument::buffer(routes),
-            Argument::buffer(gate_blocks),
-            Argument::buffer(up_blocks),
-            Argument::I32(index(tokens)?),
-            Argument::I32(index(active)?),
-            Argument::I32(index(rows)?),
-            Argument::I32(index(input)?),
-            Argument::I32(i32::from(routed_input)),
-            Argument::I32(index(experts)?),
-        ],
+    raw::swiglu(
+        recording,
+        &entries,
+        (plan, tokens, format),
+        (out, x, routes),
+        [gate, up],
+        scratch,
     )
-    .with_dependent(entries.pdl)
-    .record(recording, Vec::new())?;
-    Ok(ExpertSwigluRecorded::Standard)
 }
 
 /// Record fused down-projection + weighted combine over a packed expert bank in decode.
@@ -661,62 +613,23 @@ pub(super) fn experts_down_combine(
             compaction,
         );
     }
-    let Some((tag, blocks, block_elems, block_bytes)) = raw_bank_spec(weight) else {
+    let (Some((format, bank)), Some(pairs)) = (raw_bank(weight), staging.pairs) else {
         return Ok(false);
     };
-    let ExpertPlan {
-        experts,
-        active,
-        rows,
-        input,
-        routed_input,
-    } = *plan;
-    if !routed_input || experts == 0 || active == 0 || rows == 0 || !out.len().is_multiple_of(rows)
-    {
+    if !plan.routed_input || plan.rows == 0 || !out.len().is_multiple_of(plan.rows) {
         return Ok(false);
-    }
-    let tokens = out.len() / rows;
-    if tokens == 0 || tokens * active >= experts.max(EXPERT_MAJOR_ROWS) {
-        return Ok(false);
-    }
-    let cells = experts * rows;
-    let expected = cells * (input / block_elems) * block_bytes;
-    if x.len() != tokens * active * input
-        || routes.len() != tokens * active * 2
-        || !input.is_multiple_of(block_elems)
-        || blocks.len() != expected
-    {
-        return Err(Error::invalid("fused expert down combine operands"));
     }
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
-    let entry_name = format!("expert_down_combine_{tag}");
-    let function = entries
-        .functions
-        .get(entry_name.as_str())
-        .ok_or_else(|| Error::invariant("fused expert down combine entry missing"))?;
-    let grid = u32::try_from((tokens * rows * WARP).div_ceil(DOWN_COMBINE_THREADS as usize))
-        .map_err(|_| Error::invalid("fused expert down combine grid"))?;
-    recording.retain(out);
-    recording.retain(x);
-    recording.retain(routes);
-    recording.retain(blocks);
-    let arguments = vec![
-        Argument::buffer(out),
-        Argument::buffer(x),
-        Argument::buffer(routes),
-        Argument::buffer(blocks),
-        Argument::I32(index(tokens)?),
-        Argument::I32(index(active)?),
-        Argument::I32(index(rows)?),
-        Argument::I32(index(input)?),
-        Argument::I32(index(experts)?),
-    ];
-    LaunchSpec::grid_1d(Arc::clone(function), grid, DOWN_COMBINE_THREADS, arguments)
-        .with_dependent(entries.pdl)
-        .record(recording, Vec::new())?;
-    Ok(true)
+    raw::down_combine(
+        recording,
+        &entries,
+        (plan, out.len() / plan.rows, format),
+        (out, x, routes),
+        bank,
+        (pairs, staging.scratch, compaction),
+    )
 }
 
 fn experts_swiglu_nvfp4(
@@ -1214,22 +1127,23 @@ fn bank_arguments(
             ("expert_q8_0", arguments)
         }
         ExpertWeight::GroupedInt { blocks, format } => {
-            let (entry, block_elems, block_bytes) = match format {
-                GroupedIntFormat::Q8_0 => ("expert_q8_0", BLOCK, Q8_BYTES),
-                GroupedIntFormat::Q4K => ("expert_q4_k", K_BLOCK, Q4_K_BYTES),
-                GroupedIntFormat::Q5K => ("expert_q5_k", K_BLOCK, Q5_K_BYTES),
-                GroupedIntFormat::Q6K => ("expert_q6_k", K_BLOCK, Q6_K_BYTES),
-                GroupedIntFormat::Iq4Nl => ("expert_iq4_nl", BLOCK, IQ4_NL_BYTES),
-                GroupedIntFormat::Iq4Xs => ("expert_iq4_xs", K_BLOCK, IQ4_XS_BYTES),
-                other => {
-                    return Err(Error::unsupported(format!(
-                        "CUDA packed expert bank format {}",
-                        other.label()
-                    )));
-                }
+            let entry = match format {
+                GroupedIntFormat::Q8_0 => Some("expert_q8_0"),
+                GroupedIntFormat::Q4K => Some("expert_q4_k"),
+                GroupedIntFormat::Q5K => Some("expert_q5_k"),
+                GroupedIntFormat::Q6K => Some("expert_q6_k"),
+                GroupedIntFormat::Iq4Nl => Some("expert_iq4_nl"),
+                GroupedIntFormat::Iq4Xs => Some("expert_iq4_xs"),
+                _ => None,
             };
-            if !input.is_multiple_of(block_elems)
-                || blocks.len() != cells * (input / block_elems) * block_bytes
+            let (Some(entry), Some(block)) = (entry, raw_expert_block(format)) else {
+                return Err(Error::unsupported(format!(
+                    "CUDA packed expert bank format {}",
+                    format.label()
+                )));
+            };
+            if !input.is_multiple_of(block.values)
+                || blocks.len() != cells * (input / block.values) * block.bytes
             {
                 return Err(Error::invalid("grouped-int expert bank extents"));
             }

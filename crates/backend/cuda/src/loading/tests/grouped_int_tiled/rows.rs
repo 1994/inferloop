@@ -1,5 +1,5 @@
 //! Grouped-int projections over one to nine activation rows, every format, against an independent
-//! scalar dequantization of the stored GGML blocks; two to eight rows take the int8 dot-product
+//! scalar dequantization of the stored GGML blocks; two to four rows take the int8 dot-product
 //! kernel, checked against the same int8 rounding of the activations.
 use super::super::super::grouped_int_tiled::GroupedIntTiled;
 use crate::device::{CudaDevice, asynchronous::block_on};
@@ -18,7 +18,7 @@ const ROWS: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 /// Largest error allowed relative to the sum of absolute products of one output.
 const TOLERANCE: f64 = 2e-6;
 /// Most rows the int8 dot-product kernel takes; from two rows it replaces the F32 GEMV.
-const DOT_ROWS: usize = 8;
+const DOT_ROWS: usize = 4;
 /// Activations one int8 scale covers.
 const DOT_GROUP: usize = 32;
 /// Largest int8 magnitude.

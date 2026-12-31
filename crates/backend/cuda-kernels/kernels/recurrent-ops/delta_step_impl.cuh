@@ -192,6 +192,130 @@ __device__ __forceinline__ void rec_delta_step_impl(
     }
 }
 
+// The one-row update of 32 value columns for the 128-wide heads every released gated-delta model
+// uses. Eight warps split the key rows, so each lane requests its whole share of the state, the
+// row's key and query and its value at once: the update waits for memory once, where walking the
+// rows in order waited for every few of them.
+template <typename ActT>
+__device__ __forceinline__ void rec_delta_team_impl(
+    ActT* __restrict__ out,
+    void* __restrict__ state,
+    void* __restrict__ snapshot,
+    const ActT* __restrict__ qkv,
+    const ActT* __restrict__ beta,
+    const ActT* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int blocks,
+    int state_is_bf16) {
+    constexpr int DIM = DELTA_TEAM_DIM;
+    constexpr int WARPS = DELTA_TEAM_WARPS;
+    constexpr int ROWS = DIM / WARPS;
+    constexpr int LANE_KEYS = DIM / WARP_SIZE;
+    const int blk = static_cast<int>(blockIdx.x);
+    const int warp = static_cast<int>(threadIdx.x) / WARP_SIZE;
+    const int lane = static_cast<int>(threadIdx.x) % WARP_SIZE;
+    const int v_col = static_cast<int>(blockIdx.y) * WARP_SIZE + lane;
+    if (blk >= blocks) {
+        return;
+    }
+    const int row = blk / vh;
+    const int head = blk % vh;
+    const int64_t out_at = static_cast<int64_t>(blk) * DIM + v_col;
+    if (metadata[static_cast<int64_t>(row) * 4 + 2] < 0) {
+        if (warp == 0) {
+            act_store(out, out_at, 0.0f);
+        }
+        return;
+    }
+    const int key = (head / key_run) % kh;
+    const int64_t row_base = static_cast<int64_t>(row) * (2 * kh + vh);
+    const ActT* q_ptr = qkv + (row_base + key) * DIM;
+    const ActT* k_ptr = qkv + (row_base + kh + key) * DIM;
+    const int64_t state_at = (static_cast<int64_t>(blk) * DIM + warp * ROWS) * DIM + v_col;
+
+    float s[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        s[r] = state_load(state, state_at + r * DIM, state_is_bf16);
+    }
+    float q[LANE_KEYS];
+    float k[LANE_KEYS];
+#pragma unroll
+    for (int i = 0; i < LANE_KEYS; ++i) {
+        q[i] = act_load(q_ptr, i * WARP_SIZE + lane);
+        k[i] = act_load(k_ptr, i * WARP_SIZE + lane);
+    }
+    const float value = act_load(qkv, (row_base + 2 * kh + head) * DIM + v_col);
+    const float beta_log = act_load(beta, blk);
+    const float alpha_log = act_load(alpha, blk);
+    const float head_bias = bias[head];
+    const float rate_log = decay[head];
+
+    float qs = 0.0f;
+    float ks = 0.0f;
+#pragma unroll
+    for (int i = 0; i < LANE_KEYS; ++i) {
+        qs += q[i] * q[i];
+        ks += k[i] * k[i];
+    }
+    const float q_scale = rsqrtf(warp_sum(qs) + 1.0e-6f) * rsqrtf(static_cast<float>(DIM));
+    const float k_scale = rsqrtf(warp_sum(ks) + 1.0e-6f);
+    __shared__ float sq[DIM];
+    __shared__ float sk[DIM];
+    __shared__ float parts[WARPS][WARP_SIZE];
+#pragma unroll
+    for (int i = 0; i < LANE_KEYS; ++i) {
+        const int d = i * WARP_SIZE + lane;
+        if (d / ROWS == warp) {
+            sq[d] = q[i] * q_scale;
+            sk[d] = k[i] * k_scale;
+        }
+    }
+    __syncwarp();
+    const float gate = 1.0f / (1.0f + expf(-beta_log));
+    const float keep = compute_decay(alpha_log, head_bias, rate_log);
+    float pred = 0.0f;
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        s[r] *= keep;
+        pred += s[r] * sk[warp * ROWS + r];
+    }
+    parts[warp][lane] = pred;
+    __syncthreads();
+    pred = 0.0f;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+        pred += parts[w][lane];
+    }
+    __syncthreads();
+    const float diff = (value - pred) * gate;
+    float sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        s[r] += diff * sk[warp * ROWS + r];
+        sum += s[r] * sq[warp * ROWS + r];
+        state_store(state, state_at + r * DIM, s[r], state_is_bf16);
+        if (snapshot != nullptr) {
+            state_store(snapshot, state_at + r * DIM, s[r], state_is_bf16);
+        }
+    }
+    parts[warp][lane] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            sum += parts[w][lane];
+        }
+        act_store(out, out_at, sum);
+    }
+}
+
 template <typename ActT>
 __device__ __forceinline__ void rec_normalize_impl(
     float* __restrict__ normalized,

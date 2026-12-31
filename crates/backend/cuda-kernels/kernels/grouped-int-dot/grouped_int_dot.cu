@@ -1,4 +1,4 @@
-// Grouped-int projection of two to eight activation rows through int8 dot products.
+// Grouped-int projection of two to four activation rows through int8 dot products.
 //
 // Weights stay in the 16-row tile-major layout of the cuTile kernels (`CodePacking` and
 // `GroupedIntLayout` in infer-cuda-kernels): per tile and 256-value span, nibble codes at byte
@@ -347,14 +347,6 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1)
     GROUPED_INT_DOT_BODY(NIBBLE, false, 4, 1, 8);
 }
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_nibble_zero_r8(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(NIBBLE, false, 8, 4, 2);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_nibble_zero_r8_n(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(NIBBLE, false, 8, 1, 8);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_nibble_bias_r2(GROUPED_INT_DOT_PARAMS) {
     GROUPED_INT_DOT_BODY(NIBBLE, true, 2, 4, 2);
 }
@@ -369,14 +361,6 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1)
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_nibble_bias_r4_n(GROUPED_INT_DOT_PARAMS) {
     GROUPED_INT_DOT_BODY(NIBBLE, true, 4, 1, 8);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_nibble_bias_r8(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(NIBBLE, true, 8, 4, 2);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_nibble_bias_r8_n(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(NIBBLE, true, 8, 1, 8);
 }
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_high1_zero_r2(GROUPED_INT_DOT_PARAMS) {
@@ -395,14 +379,6 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1)
     GROUPED_INT_DOT_BODY(HIGH1, false, 4, 1, 8);
 }
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_high1_zero_r8(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(HIGH1, false, 8, 4, 2);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_high1_zero_r8_n(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(HIGH1, false, 8, 1, 8);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_high1_bias_r2(GROUPED_INT_DOT_PARAMS) {
     GROUPED_INT_DOT_BODY(HIGH1, true, 2, 4, 2);
 }
@@ -417,14 +393,6 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1)
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_high1_bias_r4_n(GROUPED_INT_DOT_PARAMS) {
     GROUPED_INT_DOT_BODY(HIGH1, true, 4, 1, 8);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_high1_bias_r8(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(HIGH1, true, 8, 4, 2);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_high1_bias_r8_n(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(HIGH1, true, 8, 1, 8);
 }
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_high2_zero_r2(GROUPED_INT_DOT_PARAMS) {
@@ -443,14 +411,6 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1)
     GROUPED_INT_DOT_BODY(HIGH2, false, 4, 1, 8);
 }
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_high2_zero_r8(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(HIGH2, false, 8, 4, 2);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_high2_zero_r8_n(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(HIGH2, false, 8, 1, 8);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_byte_zero_r2(GROUPED_INT_DOT_PARAMS) {
     GROUPED_INT_DOT_BODY(BYTE, false, 2, 4, 2);
 }
@@ -465,12 +425,4 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1)
 extern "C" __global__ void __launch_bounds__(THREADS, 1)
     grouped_int_dot_byte_zero_r4_n(GROUPED_INT_DOT_PARAMS) {
     GROUPED_INT_DOT_BODY(BYTE, false, 4, 1, 8);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_byte_zero_r8(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(BYTE, false, 8, 4, 2);
-}
-extern "C" __global__ void __launch_bounds__(THREADS, 1)
-    grouped_int_dot_byte_zero_r8_n(GROUPED_INT_DOT_PARAMS) {
-    GROUPED_INT_DOT_BODY(BYTE, false, 8, 1, 8);
 }

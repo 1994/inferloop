@@ -53,6 +53,12 @@ const COVERAGE: &[Covered] = &[
     ),
     covered(
         GGUF,
+        "qwen35moe",
+        "tests/integration/gguf/qwen35.rs",
+        "the_expert_architecture_routes_the_same_backbone",
+    ),
+    covered(
+        GGUF,
         "qwen4exp",
         "tests/integration/gguf/qwen4.rs",
         "synthesized_config_imports_and_lowers_hyper_connection_graph",

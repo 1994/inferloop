@@ -152,14 +152,14 @@ pub(super) type Operands<'a> = (Buffer<'a, f32>, Buffer<'a, f32>, Buffer<'a, f32
 
 /// Launches of one prompt-width projection, built and checked before any is recorded so a
 /// rejected shape leaves the recording untouched.
-struct Launches<'r, 'a> {
+pub(super) struct Launches<'r, 'a> {
     recording: &'r Recording<'a>,
     entries: &'r Entries,
     specs: Vec<LaunchSpec>,
 }
 
 impl<'r, 'a> Launches<'r, 'a> {
-    const fn new(recording: &'r Recording<'a>, entries: &'r Entries) -> Self {
+    pub(super) const fn new(recording: &'r Recording<'a>, entries: &'r Entries) -> Self {
         Self {
             recording,
             entries,
@@ -167,11 +167,11 @@ impl<'r, 'a> Launches<'r, 'a> {
         }
     }
 
-    fn retain<T>(&self, buffer: Buffer<'_, T>) {
+    pub(super) fn retain<T>(&self, buffer: Buffer<'_, T>) {
         self.recording.retain(buffer);
     }
 
-    fn push(
+    pub(super) fn push(
         &mut self,
         (name, shared): (&'static str, u32),
         grid: (u32, u32),
@@ -190,7 +190,7 @@ impl<'r, 'a> Launches<'r, 'a> {
         Ok(())
     }
 
-    fn record(self) -> Result<()> {
+    pub(super) fn record(self) -> Result<()> {
         for spec in self.specs {
             spec.record(self.recording, Vec::new())?;
         }
@@ -199,9 +199,10 @@ impl<'r, 'a> Launches<'r, 'a> {
 }
 
 /// Add the counting sort of `routes` (`[tokens, active]` ids then weights) into `meta`.
-fn push_sort(
+pub(super) fn push_sort(
     launches: &mut Launches<'_, '_>,
-    (plan, table, tokens): (&ExpertPlan, &PromptRoutes, usize),
+    (plan, tokens): (&ExpertPlan, usize),
+    (max_tiles, tile_pairs): (usize, usize),
     (meta, routes): (Buffer<'_, f32>, Buffer<'_, f32>),
 ) -> Result<()> {
     let arguments = vec![
@@ -210,12 +211,42 @@ fn push_sort(
         Argument::I32(index(tokens)?),
         Argument::I32(index(plan.active)?),
         Argument::I32(index(plan.experts)?),
-        Argument::I32(index(table.max_tiles)?),
-        Argument::I32(index(table.tile.pairs())?),
+        Argument::I32(index(max_tiles)?),
+        Argument::I32(index(tile_pairs)?),
     ];
     launches.retain(meta);
     launches.retain(routes);
     launches.push(("expert_sort_routes", 0), (1, 1), SORT_THREADS, arguments)
+}
+
+/// Add the weighted combine of `pairs[pair, rows]` into `out[token, rows]`; `bf16` when the pairs
+/// are staged as BF16.
+pub(super) fn push_combine(
+    launches: &mut Launches<'_, '_>,
+    (plan, tokens): (&ExpertPlan, usize),
+    (out, pairs, routes): Operands<'_>,
+    bf16: bool,
+) -> Result<()> {
+    // The BF16 combine reads two columns per thread.
+    let (entry, columns) = if bf16 {
+        (FP4_COMBINE, FP4_COMBINE_COLUMNS)
+    } else {
+        ("expert_combine_routes", 1)
+    };
+    let grid = u32::try_from(out.len().div_ceil(columns * THREADS as usize))
+        .map_err(|_| Error::invalid("expert combine grid"))?;
+    let arguments = vec![
+        Argument::buffer(out),
+        Argument::buffer(pairs),
+        Argument::buffer(routes),
+        Argument::I32(index(tokens)?),
+        Argument::I32(index(plan.active)?),
+        Argument::I32(index(plan.rows)?),
+    ];
+    launches.retain(out);
+    launches.retain(pairs);
+    launches.retain(routes);
+    launches.push((entry, 0), (grid, 1), THREADS, arguments)
 }
 
 fn push_bank(
@@ -437,7 +468,12 @@ pub(super) fn swiglu(
     let grid = table.grid(plan.rows)?;
     let mut launches = Launches::new(recording, entries);
     if compaction == RouteCompaction::Compact {
-        push_sort(&mut launches, (plan, &table, tokens), (meta, routes))?;
+        push_sort(
+            &mut launches,
+            (plan, tokens),
+            (table.max_tiles, table.tile.pairs()),
+            (meta, routes),
+        )?;
     }
     launches.retain(out);
     launches.retain(meta);
@@ -499,17 +535,14 @@ pub(super) fn down_combine(
         return Err(Error::invalid("prompt expert down operands"));
     }
     let grid = table.grid(plan.rows)?;
-    // The W4A4 kernel stages BF16 pairs, which the combine reads two columns per thread.
-    let (combine_entry, columns) = if fp4.is_some() {
-        (FP4_COMBINE, FP4_COMBINE_COLUMNS)
-    } else {
-        ("expert_combine_routes", 1)
-    };
-    let combine_grid = u32::try_from(out_len.div_ceil(columns * THREADS as usize))
-        .map_err(|_| Error::invalid("prompt expert combine grid"))?;
     let mut launches = Launches::new(recording, entries);
     if compaction == RouteCompaction::Compact {
-        push_sort(&mut launches, (plan, &table, tokens), (meta, routes))?;
+        push_sort(
+            &mut launches,
+            (plan, tokens),
+            (table.max_tiles, table.tile.pairs()),
+            (meta, routes),
+        )?;
     }
     launches.retain(pairs);
     launches.retain(meta);
@@ -531,17 +564,13 @@ pub(super) fn down_combine(
         launches.retain(x);
         launches.push(table.kernel(false, plan.input), grid, THREADS, arguments)?;
     }
-    let combine = vec![
-        Argument::buffer(out),
-        Argument::buffer(pairs),
-        Argument::buffer(routes),
-        Argument::I32(index(tokens)?),
-        Argument::I32(index(plan.active)?),
-        Argument::I32(index(plan.rows)?),
-    ];
-    launches.retain(out);
-    launches.retain(routes);
-    launches.push((combine_entry, 0), (combine_grid, 1), THREADS, combine)?;
+    // The W4A4 kernel stages BF16 pairs.
+    push_combine(
+        &mut launches,
+        (plan, tokens),
+        (out, pairs, routes),
+        fp4.is_some(),
+    )?;
     launches.record()?;
     Ok(true)
 }

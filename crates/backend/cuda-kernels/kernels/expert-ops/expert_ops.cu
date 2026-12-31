@@ -36,5 +36,6 @@ using infer_cuda::silu_f32;
 #include "grouped_nvfp4.cuh"
 #include "grouped_prompt.cuh"
 #include "grouped_prompt_rows.cuh"
+#include "raw_tile.cuh"
 #include "grouped_prompt_fp4.cuh"
 #include "routing.cuh"

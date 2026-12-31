@@ -41,6 +41,46 @@ __global__ void rec_delta_step_bf16(
     rec_delta_step_impl(out, state, snapshot, qkv, beta, alpha, decay, bias, metadata, kh, vh, key_run, dim, blocks, state_is_bf16);
 }
 
+__global__ void __launch_bounds__(DELTA_TEAM_THREADS, 2) rec_delta_step_team(
+    float* __restrict__ out,
+    void* __restrict__ state,
+    void* __restrict__ snapshot,
+    const float* __restrict__ qkv,
+    const float* __restrict__ beta,
+    const float* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int blocks,
+    int state_is_bf16) {
+    (void)dim;
+    rec_delta_team_impl(out, state, snapshot, qkv, beta, alpha, decay, bias, metadata, kh, vh, key_run, blocks, state_is_bf16);
+}
+
+__global__ void __launch_bounds__(DELTA_TEAM_THREADS, 2) rec_delta_step_team_bf16(
+    uint16_t* __restrict__ out,
+    void* __restrict__ state,
+    void* __restrict__ snapshot,
+    const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int blocks,
+    int state_is_bf16) {
+    (void)dim;
+    rec_delta_team_impl(out, state, snapshot, qkv, beta, alpha, decay, bias, metadata, kh, vh, key_run, blocks, state_is_bf16);
+}
+
 __global__ void rec_normalize(
     float* __restrict__ normalized,
     const float* __restrict__ qkv,
