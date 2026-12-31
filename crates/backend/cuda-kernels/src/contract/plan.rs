@@ -840,6 +840,10 @@ pub struct RaggedConvPlan {
 }
 
 /// Ragged gated delta recurrence over heterogeneous prefill, decode, and verify segments.
+///
+/// The batch descriptors must hold segments inside `rows` and `slots`, and the rows of a segment
+/// that runs as chunks (see [`Self::chunks`]) are active and at consecutive positions; only the
+/// kernel that walks rows skips a segment or a row that is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RaggedDeltaPlan {
     /// Number of key/query heads per row.

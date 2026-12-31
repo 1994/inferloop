@@ -638,6 +638,14 @@ fn moe_fused_run_covers_full_route_swiglu_down_combine_and_respects_scratch_size
     for idx in 3..8 {
         assert_eq!(fused.node(idx), Some(NodePlan::Covered { by: 2 }));
     }
+    // A mixed batch as wide fuses the same nodes.
+    let ragged = LoweredGraph::lower(
+        &graph,
+        &model,
+        &prepared,
+        &LoweringMode::Ragged { bucket: PAIR_ROWS },
+    )?;
+    assert_eq!(&ragged.nodes()[1..8], &fused.nodes()[1..8]);
 
     prepared.expert_scratch_elements = 0;
     let unfused = LoweredGraph::lower(&graph, &model, &prepared, &prompt_mode)?;

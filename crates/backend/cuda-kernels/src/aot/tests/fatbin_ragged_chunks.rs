@@ -4,7 +4,8 @@ use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16};
 use crate::contract::buffer::FloatBuffer;
 use crate::contract::kernels::{
-    ChunkBf16Buffers, GateBf16Buffers, RaggedChunkScratch, RaggedDeltaBf16Buffers, Recurrent,
+    ChunkBf16Buffers, ChunkBuffers, GateBf16Buffers, GateBuffers, RaggedChunkScratch,
+    RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent,
 };
 use crate::contract::plan::{RaggedDeltaPlan, RecurrentShape};
 use crate::contract::recording::Recording;
@@ -13,24 +14,35 @@ use std::ops::Range;
 
 const KEY_HEADS: usize = 2;
 const VALUE_HEADS: usize = 4;
+/// Neighbouring value heads share a key head.
+const KEY_RUN: usize = 2;
 const DIM: usize = 128;
 const CHUNK: usize = 64;
-const SLOTS: usize = 6;
+const SLOTS: usize = 14;
 const ROWS: usize = 512;
-const MAX_SEGMENTS: usize = 6;
+const MAX_SEGMENTS: usize = 14;
 const META: usize = 4;
 const PREFILL: i32 = 0;
 const DECODE: i32 = 1;
 const VERIFY: i32 = 2;
 /// `(slot, rows, role, whether it runs as chunks)`, one after another: prompts of several chunk
-/// remainders between rows that must stay on the serial kernel.
+/// remainders between rows that must stay on the serial kernel, and one prompt more than a batch
+/// may chunk.
 const SEGMENTS: [(usize, usize, i32, bool); MAX_SEGMENTS] = [
     (4, 1, DECODE, false),
     (0, 100, PREFILL, true),
     (5, 3, VERIFY, false),
     (2, 64, PREFILL, true),
+    (6, 20, VERIFY, false),
     (1, 16, PREFILL, false),
     (3, 17, PREFILL, true),
+    (13, 18, PREFILL, true),
+    (12, 19, PREFILL, true),
+    (11, 20, PREFILL, true),
+    (10, 21, PREFILL, true),
+    (9, 65, PREFILL, true),
+    (8, 22, PREFILL, false),
+    (7, 1, DECODE, false),
 ];
 
 fn noise(elements: usize, salt: u32, scale: f32) -> Vec<bf16> {
@@ -46,6 +58,39 @@ fn noise(elements: usize, salt: u32, scale: f32) -> Vec<bf16> {
         .collect()
 }
 
+/// One array in the storage under test.
+enum Values {
+    F32(Allocation<f32>),
+    Bf16(Allocation<bf16>),
+}
+
+impl Values {
+    fn upload(device: &Device, values: &[bf16], wide: bool) -> Result<Self> {
+        Ok(if wide {
+            Self::F32(device.upload(values.iter().map(|value| value.to_f32()).collect())?)
+        } else {
+            Self::Bf16(device.upload(values.to_vec())?)
+        })
+    }
+
+    fn state(&self) -> FloatBuffer<'_> {
+        match self {
+            Self::F32(values) => FloatBuffer::F32(values.buffer()),
+            Self::Bf16(values) => FloatBuffer::Bf16(values.bf16_buffer()),
+        }
+    }
+
+    fn read(&self, device: &Device) -> Result<Vec<f32>> {
+        Ok(match self {
+            Self::F32(values) => device.read(values)?,
+            Self::Bf16(values) => {
+                let values = device.read(values)?;
+                values.into_iter().map(bf16::to_f32).collect()
+            }
+        })
+    }
+}
+
 struct Batch {
     qkv: Vec<bf16>,
     beta: Vec<bf16>,
@@ -56,10 +101,12 @@ struct Batch {
     row_meta: Allocation<i32>,
     segments: Allocation<i32>,
     state: Vec<bf16>,
+    /// F32 activations and state rather than BF16.
+    wide: bool,
 }
 
 impl Batch {
-    fn new(device: &Device) -> Result<Self> {
+    fn new(device: &Device, wide: bool) -> Result<Self> {
         let int = |value: usize| i32::try_from(value).expect("small");
         let mut row_meta = [0, -1, -1, -1].repeat(ROWS);
         let mut batch_info = Vec::new();
@@ -82,6 +129,7 @@ impl Batch {
             row_meta: device.upload(row_meta)?,
             segments: device.upload(batch_info)?,
             state: noise(SLOTS * VALUE_HEADS * DIM * DIM, 4, 0.2),
+            wide,
         })
     }
 
@@ -90,11 +138,11 @@ impl Batch {
         &self,
         (device, recurrent): (&Device, &dyn Recurrent),
         chunked: bool,
-    ) -> Result<(Vec<bf16>, Vec<bf16>)> {
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let plan = RaggedDeltaPlan {
             key_heads: KEY_HEADS,
             value_heads: VALUE_HEADS,
-            key_run: 1,
+            key_run: KEY_RUN,
             dim: DIM,
             rows: ROWS,
             slots: SLOTS,
@@ -104,17 +152,35 @@ impl Batch {
         // Stale scratch must not reach the result.
         let halves = device.upload(vec![bf16::NAN; halves])?;
         let floats = device.upload(vec![f32::NAN; floats])?;
-        let out = device.upload(vec![bf16::NAN; ROWS * VALUE_HEADS * DIM])?;
-        let state = device.upload(self.state.clone())?;
-        let inputs = [&self.qkv, &self.beta, &self.alpha].map(Clone::clone);
-        let [qkv, beta, alpha] = inputs.map(|values| device.upload(values).expect("input"));
-        run_graph(device, |recording| {
-            recurrent.delta_ragged_bf16(
-                recording,
-                &plan,
-                &RaggedDeltaBf16Buffers {
+        let load = |values: &[bf16]| Values::upload(device, values, self.wide);
+        let out = load(&vec![bf16::NAN; ROWS * VALUE_HEADS * DIM])?;
+        let state = load(&self.state)?;
+        let (qkv, beta, alpha) = (load(&self.qkv)?, load(&self.beta)?, load(&self.alpha)?);
+        let chunks = chunked.then(|| RaggedChunkScratch {
+            halves: halves.bf16_buffer(),
+            floats: floats.buffer(),
+        });
+        run_graph(device, |recording| match (&out, &qkv, &beta, &alpha) {
+            (Values::F32(out), Values::F32(qkv), Values::F32(beta), Values::F32(alpha)) => {
+                let buffers = RaggedDeltaBuffers {
+                    out: out.buffer(),
+                    state: state.state(),
+                    qkv: qkv.buffer(),
+                    beta: beta.buffer(),
+                    alpha: alpha.buffer(),
+                    decay: self.decay.buffer(),
+                    bias: self.bias.buffer(),
+                    header: self.header.buffer(),
+                    row_meta: self.row_meta.buffer(),
+                    batch_info: self.segments.buffer(),
+                    chunks,
+                };
+                recurrent.delta_ragged(recording, &plan, &buffers)
+            }
+            (Values::Bf16(out), Values::Bf16(qkv), Values::Bf16(beta), Values::Bf16(alpha)) => {
+                let buffers = RaggedDeltaBf16Buffers {
                     out: out.bf16_buffer(),
-                    state: FloatBuffer::Bf16(state.bf16_buffer()),
+                    state: state.state(),
                     qkv: qkv.bf16_buffer(),
                     beta: beta.bf16_buffer(),
                     alpha: alpha.bf16_buffer(),
@@ -123,14 +189,13 @@ impl Batch {
                     header: self.header.buffer(),
                     row_meta: self.row_meta.buffer(),
                     batch_info: self.segments.buffer(),
-                    chunks: chunked.then(|| RaggedChunkScratch {
-                        halves: halves.bf16_buffer(),
-                        floats: floats.buffer(),
-                    }),
-                },
-            )
+                    chunks,
+                };
+                recurrent.delta_ragged_bf16(recording, &plan, &buffers)
+            }
+            _ => unreachable!("one storage per batch"),
         })?;
-        Ok((device.read(&out)?, device.read(&state)?))
+        Ok((out.read(device)?, state.read(device)?))
     }
 
     /// The output and state of the `count` rows from `first` on `slot`, as a prompt graph.
@@ -138,19 +203,19 @@ impl Batch {
         &self,
         (device, recurrent): (&Device, &dyn Recurrent),
         (slot, first, count): (usize, usize, usize),
-    ) -> Result<(Vec<bf16>, Vec<bf16>)> {
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let lanes = count.next_multiple_of(CHUNK);
         let rows = |values: &[bf16], width: usize| {
             let mut rows = values[first * width..(first + count) * width].to_vec();
             rows.resize(lanes * width, bf16::ZERO);
-            device.upload(rows)
+            Values::upload(device, &rows, self.wide)
         };
         let qkv = rows(&self.qkv, (2 * KEY_HEADS + VALUE_HEADS) * DIM)?;
         let [beta, alpha] = [
             rows(&self.beta, VALUE_HEADS)?,
             rows(&self.alpha, VALUE_HEADS)?,
         ];
-        let state = device.upload(self.state[slot_state(slot)].to_vec())?;
+        let state = Values::upload(device, &self.state[slot_state(slot)], self.wide)?;
         let halves = |elements: usize| device.upload(vec![bf16::ZERO; elements]);
         let floats = |elements: usize| device.upload(vec![0.0_f32; elements]);
         let [queries, keys] = [KEY_HEADS; 2].map(|heads| halves(heads * lanes * DIM));
@@ -160,33 +225,59 @@ impl Batch {
         let (betas, decays) = (floats(lanes * VALUE_HEADS)?, floats(lanes * VALUE_HEADS)?);
         let cumulative = floats(lanes * VALUE_HEADS)?;
         let output = floats(VALUE_HEADS * lanes * DIM)?;
-        let out = halves(VALUE_HEADS * lanes * DIM)?;
+        let out = Values::upload(
+            device,
+            &vec![bf16::ZERO; VALUE_HEADS * lanes * DIM],
+            self.wide,
+        )?;
         let metadata = device.upload(vec![0, i32::try_from(count).expect("small"), 0, 0])?;
         let shape = RecurrentShape {
             key_heads: KEY_HEADS,
             value_heads: VALUE_HEADS,
-            key_run: 1,
+            key_run: KEY_RUN,
             dim: DIM,
             lanes,
         };
-        run_graph(device, |recording| {
-            recurrent.gates_bf16(
-                recording,
-                shape,
-                GateBf16Buffers {
+        run_graph(device, |recording| match (&out, &qkv, &beta, &alpha) {
+            (Values::F32(out), Values::F32(qkv), Values::F32(beta), Values::F32(alpha)) => {
+                let gates = GateBuffers {
+                    betas: betas.buffer(),
+                    decays: decays.buffer(),
+                    beta: beta.buffer(),
+                    alpha: alpha.buffer(),
+                    decay: self.decay.buffer(),
+                    bias: self.bias.buffer(),
+                };
+                recurrent.gates(recording, shape, gates)?;
+                let chunk = ChunkBuffers {
+                    queries: queries.bf16_buffer(),
+                    keys: keys.bf16_buffer(),
+                    u: u.bf16_buffer(),
+                    w: w.bf16_buffer(),
+                    p: p.bf16_buffer(),
+                    cumulative: cumulative.buffer(),
+                    qkv: qkv.buffer(),
+                    betas: betas.buffer(),
+                    decays: decays.buffer(),
+                    state: state.state(),
+                    boundary: None,
+                    output: output.buffer(),
+                    metadata: metadata.buffer(),
+                };
+                recurrent.chunk(recording, shape, CHUNK, chunk)?;
+                recurrent.transpose(recording, shape, out.buffer(), output.buffer())
+            }
+            (Values::Bf16(out), Values::Bf16(qkv), Values::Bf16(beta), Values::Bf16(alpha)) => {
+                let gates = GateBf16Buffers {
                     betas: betas.buffer(),
                     decays: decays.buffer(),
                     beta: beta.bf16_buffer(),
                     alpha: alpha.bf16_buffer(),
                     decay: self.decay.buffer(),
                     bias: self.bias.buffer(),
-                },
-            )?;
-            recurrent.chunk_bf16(
-                recording,
-                shape,
-                CHUNK,
-                ChunkBf16Buffers {
+                };
+                recurrent.gates_bf16(recording, shape, gates)?;
+                let chunk = ChunkBf16Buffers {
                     queries: queries.bf16_buffer(),
                     keys: keys.bf16_buffer(),
                     u: u.bf16_buffer(),
@@ -196,17 +287,19 @@ impl Batch {
                     qkv: qkv.bf16_buffer(),
                     betas: betas.buffer(),
                     decays: decays.buffer(),
-                    state: FloatBuffer::Bf16(state.bf16_buffer()),
+                    state: state.state(),
                     boundary: None,
                     output: output.buffer(),
                     metadata: metadata.buffer(),
-                },
-            )?;
-            recurrent.transpose_bf16(recording, shape, out.bf16_buffer(), output.buffer())
+                };
+                recurrent.chunk_bf16(recording, shape, CHUNK, chunk)?;
+                recurrent.transpose_bf16(recording, shape, out.bf16_buffer(), output.buffer())
+            }
+            _ => unreachable!("one storage per batch"),
         })?;
-        let mut out = device.read(&out)?;
+        let mut out = out.read(device)?;
         out.truncate(count * VALUE_HEADS * DIM);
-        Ok((out, device.read(&state)?))
+        Ok((out, state.read(device)?))
     }
 }
 
@@ -221,17 +314,15 @@ fn slot_state(slot: usize) -> Range<usize> {
     slot * elements..(slot + 1) * elements
 }
 
-fn bits(values: &[bf16]) -> Vec<u16> {
+fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|value| value.to_bits()).collect()
 }
 
-#[test]
-#[ignore = "cuda-device: requires a CUDA device"]
-fn segments_match_their_own_graphs_bit_for_bit() -> Result<()> {
+fn check_segments(wide: bool) -> Result<()> {
     let (device, _) = Device::open(0)?;
     let kernels = kernels(0);
     let on = (&device, &*kernels.recurrent);
-    let batch = Batch::new(&device)?;
+    let batch = Batch::new(&device, wide)?;
     let (out, state) = batch.run(on, true)?;
     let (serial_out, serial_state) = batch.run(on, false)?;
     let width = VALUE_HEADS * DIM;
@@ -255,10 +346,18 @@ fn segments_match_their_own_graphs_bit_for_bit() -> Result<()> {
         );
         first += count;
     }
-    assert!(
-        out[first * width..]
-            .iter()
-            .all(|value| *value == bf16::ZERO)
-    );
+    assert!(out[first * width..].iter().all(|value| *value == 0.0));
     Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn bf16_segments_match_their_own_graphs_bit_for_bit() -> Result<()> {
+    check_segments(false)
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn f32_segments_match_their_own_graphs_bit_for_bit() -> Result<()> {
+    check_segments(true)
 }
