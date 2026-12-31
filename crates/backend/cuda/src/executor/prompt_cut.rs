@@ -14,6 +14,8 @@ pub(super) struct PassedBoundary {
 
 /// What the sequence's draft held at a passed boundary.
 pub(super) enum PassedDraft {
+    /// The sequence has no draft.
+    None,
     /// A block draft's context ring, copied out there.
     Ring(DraftRingSnapshot),
     /// The target hidden row a draft head continues from. Its KV rows before the boundary stay.

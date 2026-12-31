@@ -299,14 +299,12 @@ impl CudaExecutor {
 
     /// Whether the engine may hand over a prompt chunk that runs through its prefix boundary.
     ///
-    /// Positional state keeps the rows before the boundary. With a block draft the prompt graph
-    /// stores the recurrent state there while it passes; with another draft the executor
-    /// replays the chunk in two parts within the step. Without one, the short rest of a recurrent
-    /// model's prompt shares the next mixed step with the decodes, which costs less than its
-    /// own replay, so the engine ends the chunk at the boundary.
+    /// Positional state keeps the rows before the boundary, and a prompt graph stores the
+    /// recurrent state there while it passes. Where neither holds, and in a mixed step, the
+    /// executor replays the chunk in two parts within the step.
     #[must_use]
-    pub fn snapshots_inside_chunk(&self) -> bool {
-        !self.loaded.is_encoder() && (self.drafts() || positional_states(self.loaded.graph()))
+    pub const fn snapshots_inside_chunk(&self) -> bool {
+        !self.loaded.is_encoder()
     }
 
     /// Whether a snapshot can keep the rows before a boundary inside one graph replay: every

@@ -19,6 +19,11 @@ use std::env::var;
 use std::path::Path;
 
 fn fixture() -> Result<CudaExecutor> {
+    drafting_fixture(2)
+}
+
+/// The fixture with `mtp_depth` draft steps; none loads the model without its draft head.
+fn drafting_fixture(mtp_depth: usize) -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
     let loaded = LoadedModel::open(
         default_registry()?,
@@ -27,7 +32,7 @@ fn fixture() -> Result<CudaExecutor> {
         ModelId::ONE,
         LoadOptions {
             prefill_width: 0,
-            mtp_depth: 2,
+            mtp_depth,
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
             media: MediaLimits::NONE,
