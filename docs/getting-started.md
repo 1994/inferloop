@@ -51,7 +51,7 @@ infer [--backend auto|metal|cuda] <command> [options]
 |---|---:|---|
 | `--backend` | `auto` | 按 CUDA → Metal 选择，无可用 GPU 时报错 |
 | `--device` | `0` | 所选后端可见设备的序号；CUDA 的可见集合受 `CUDA_VISIBLE_DEVICES` 约束 |
-| `--gpu-memory-utilization` | 0.9 | 引擎可使用的显存比例（含权重） |
+| `--gpu-memory-utilization` | 自动 | 引擎可使用的显存比例（含权重）；CUDA 默认用整张卡、只留设备预留，Metal 默认为系统推荐值的 0.9 |
 | `--host-memory-mib` | 自动 | 主机预算覆盖；未指定时按设备推导 |
 | `--num-gpu-blocks-override` | 自动 | 物理 KV block 数 |
 | `--block-size` | 自动 | 每个 KV block / 逻辑页的 token 数 |

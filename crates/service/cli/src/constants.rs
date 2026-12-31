@@ -8,8 +8,14 @@ pub const MIB: usize = 1024 * 1024;
 pub const MIB_U64: u64 = MIB as u64;
 /// One gibibyte in bytes, for device and model size budgets.
 pub const GIB_U64: u64 = 1024 * MIB_U64;
-/// Fraction of device memory the engine may use when `--gpu-memory-utilization` is defaulted.
-pub const DEFAULT_GPU_MEMORY_UTILIZATION: f64 = 0.9;
+/// Fraction of a discrete GPU the engine may use when `--gpu-memory-utilization` is omitted. The
+/// loader keeps its device reserve free whatever the fraction.
+#[cfg(cuda_backend)]
+pub const DEFAULT_GPU_MEMORY_UTILIZATION: f64 = 1.0;
+/// Fraction of the memory recommended for the GPU that the engine may use on a machine whose
+/// other programs share it, when `--gpu-memory-utilization` is omitted.
+#[cfg(metal_backend)]
+pub const DEFAULT_UNIFIED_MEMORY_UTILIZATION: f64 = 0.9;
 /// Host-memory budget used when `--host-memory-mib` is omitted on the CPU test backend.
 /// Native device backends derive their own budget from the device instead.
 /// Default temporary weight-staging budget in MiB for upload and package inspection.

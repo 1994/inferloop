@@ -9,12 +9,13 @@ pub struct HostShelf {
 }
 
 impl HostShelf {
-    /// The budget is the default build's; plain vectors need no preparation.
-    #[must_use]
-    pub fn new(device: &Device, _budget: u64) -> Self {
-        Self {
+    /// The budgets are the default build's; plain vectors need no preparation.
+    /// # Errors
+    /// Never fails in this build.
+    pub fn new(device: &Device, _ahead: u64, _budget: u64) -> Result<Self> {
+        Ok(Self {
             device: device.clone(),
-        }
+        })
     }
 
     /// Start parking allocations that will be dropped together.

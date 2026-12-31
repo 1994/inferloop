@@ -34,8 +34,8 @@ const HOST_PREFIX_DIVISOR: u64 = 4;
 /// Multiple of the device state budget parked prefixes may take, within
 /// [`MAX_PINNED_AHEAD_BYTES`], when the host does not say how much memory it can spare.
 const HOST_PREFIX_STATE_FACTOR: u64 = 2;
-/// Most host memory page-locked while loading, which bounds startup time; parked prefixes beyond
-/// it lock memory as they arrive.
+/// Most host memory page-locked while loading, which bounds startup time; more is locked in the
+/// background as parked prefixes use it up.
 const MAX_PINNED_AHEAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Host-RAM cold prefix budget: a share of the `spare` host memory, disabled when hot caching is
@@ -347,9 +347,11 @@ impl PrefixStore {
             (cold_budget, usize::MAX),
             SnapshotScan,
         )?;
+        // A tier that locks nothing while loading, such as an encoder's, does not grow either.
+        let growth = if pinned_ahead == 0 { 0 } else { cold_budget };
         Ok(Self {
             cache,
-            shelf: HostShelf::new(device.tile(), pinned_ahead),
+            shelf: HostShelf::new(device.tile(), pinned_ahead, growth)?,
             cold_budget,
         })
     }

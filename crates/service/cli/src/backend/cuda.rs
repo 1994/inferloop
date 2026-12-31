@@ -1,5 +1,5 @@
 use super::{SelectedBackend, Selection};
-use crate::constants::{GIB_U64, MIB_U64};
+use crate::constants::{DEFAULT_GPU_MEMORY_UTILIZATION, GIB_U64, MIB_U64};
 use crate::support::memory::utilization_bytes;
 use infer_backend_cuda::Arch;
 use infer_backend_cuda::device::{ColdPath, CudaDevice, DeviceProfile};
@@ -108,7 +108,7 @@ fn load_once(
     // bounds real driver-visible (nvidia-smi) usage.
     let pre_load_driver_used = total.saturating_sub(free);
     // vLLM semantics: the utilization fraction bounds the whole engine, context and weights included.
-    let share = utilization_bytes(total, selection.gpu_memory_utilization)?;
+    let share = utilization_bytes(total, memory_utilization(selection))?;
     let requested = share.min(if memory_bytes == 0 {
         total
     } else {
@@ -372,6 +372,13 @@ struct LoadBudget {
     total: u64,
 }
 
+/// Fraction of the device this load may use.
+fn memory_utilization(selection: &Selection) -> f64 {
+    selection
+        .gpu_memory_utilization
+        .unwrap_or(DEFAULT_GPU_MEMORY_UTILIZATION)
+}
+
 /// Attach the load budget to a failure more device memory could fix, so its report shows what
 /// the plan had to work with; other failures pass through unchanged.
 fn load_failure(error: &Error, budget: LoadBudget, selection: &Selection) -> Error {
@@ -381,7 +388,7 @@ fn load_failure(error: &Error, budget: LoadBudget, selection: &Selection) -> Err
     error.clone().with_context(format!(
         "load within {} (--gpu-memory-utilization {}) of {} total, {} free before the load",
         human_bytes(budget.limit),
-        selection.gpu_memory_utilization,
+        memory_utilization(selection),
         human_bytes(budget.total),
         human_bytes(budget.free)
     ))
@@ -430,7 +437,7 @@ fn report_environment(
     );
     tracing::info!(
         target: "infer::load",
-        gpu_memory_utilization = selection.gpu_memory_utilization,
+        gpu_memory_utilization = memory_utilization(selection),
         "device budget {} of {} total after {} reservation",
         human_bytes(budget.limit),
         human_bytes(budget.total),

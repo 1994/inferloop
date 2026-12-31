@@ -22,7 +22,7 @@ fn selection(device: usize) -> Selection {
         draft_model: None,
         kv_cache_dtype: None,
         quantize_projections: super::super::QuantizeProjections::Off,
-        gpu_memory_utilization: 0.0,
+        gpu_memory_utilization: Some(0.0),
         autotune: false,
         device_timing: infer_ir::DeviceTimingMode::Off,
         device_timing_sample_every: None,
