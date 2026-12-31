@@ -17,7 +17,7 @@ use crate::resident::launch_eligibility::node_eligible;
 use crate::resident::planning::state_recipe::{kv_block_bytes, tensor_state_recipe};
 use crate::resident::slot_batch::PoolStorage;
 use crate::resident::slot_batch::SlotPool;
-use crate::resident::slot_batch::pool_widths;
+use crate::resident::slot_batch::{Rung, pool_widths};
 use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::activation::{ActivationDtype, BlockFp8Bf16};
 use crate::resident::{batch_projection, lane_inputs, nvfp4_gemm, prompt_scratch};
@@ -245,7 +245,16 @@ fn a_pool_charges_quantization_rows_once() -> Result<()> {
             graph.nodes[1].inputs = vec![input, weight];
             weights.input_scales.insert(weight, 1.0);
         }
-        nvfp4_gemm::required_bytes(&graph, &weights, &pool_widths((4, 1), &[1, 2], None), 4)
+        nvfp4_gemm::required_bytes(
+            &graph,
+            &weights,
+            &pool_widths(
+                4,
+                &[Rung { slots: 1, lanes: 1 }, Rung { slots: 2, lanes: 1 }],
+                None,
+            ),
+            4,
+        )
     };
     assert_eq!(quote(false)?, 0);
     // One, two and four rows of 128 codes at half a byte and a scale per 16.

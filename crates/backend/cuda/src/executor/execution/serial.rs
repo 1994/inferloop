@@ -1,7 +1,7 @@
 //! Serial single-sequence execution and wide prompt-worker handoff.
 use super::super::drafter::DraftModelEngine;
 use super::super::profiling::{self, ChunkProfileRecord, ExecutionPhase, SnapshotSyncMode};
-use super::super::prompt_cut::PassedBoundary;
+use super::super::prompt_cut::{PassedBoundary, PassedDraft};
 use super::super::{CudaExecutor, ModelOutput, Sequence, Worker, prefix};
 use super::slot::pages_exhausted;
 use super::snapshot::{
@@ -100,10 +100,11 @@ const fn swap_worker(state: &mut Sequence, worker: &mut Worker) {
 
 impl CudaExecutor {
     /// Whether `task`'s chunk can run through its snapshot boundary in one replay: the prompt
-    /// worker's graph stores the recurrent state there, and the draft follows the prompt from
-    /// the graph's rows. A block draft's ring can then be copied between the two parts, and a
-    /// draft head keeps its rows before the boundary.
-    pub(super) fn passes_boundary(&self, task: &ExecutionTask) -> bool {
+    /// worker's graph stores the recurrent state there, and the draft, if any, follows the prompt
+    /// from the graph's rows. A block draft's ring can then be copied between the two parts, and a
+    /// draft head keeps its rows before the boundary. A sequence without a draft reaches the
+    /// worker only `alone` in its step; a mixed graph stores no boundary.
+    pub(super) fn passes_boundary(&self, task: &ExecutionTask, alone: bool) -> bool {
         let (Some(boundary), Some(state), Some(worker)) = (
             task.publish_prefix,
             self.states.get(&task.state),
@@ -115,9 +116,11 @@ impl CudaExecutor {
         let follows = match (&state.speculation, &state.draft) {
             (Some(_), None) => state.record.readout != OutputReadout::Full,
             (None, Some(draft)) => !draft.stale,
+            (None, None) => alone && state.record.readout != OutputReadout::Full,
             _ => false,
         };
         task.media.is_none()
+            && !state.shifted_positions()
             && state.home.is_some()
             && follows
             && task.tokens.delta(position).is_ok_and(|tokens| {
@@ -308,8 +311,10 @@ impl Sequence {
         // Text after media also steps one token at a time: only that path takes its positions.
         let ingest = self.should_ingest_draft(engine.is_some(), task) && !self.shifted_positions();
         // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
-        let primes = speculate && self.home.is_some() && self.record.readout != OutputReadout::Full;
-        let publish = task.publish_prefix.filter(|_| ingest || primes);
+        let follows = self.draft.is_none()
+            && self.home.is_some()
+            && self.record.readout != OutputReadout::Full;
+        let publish = task.publish_prefix.filter(|_| ingest || follows);
         let chunk_total_end = self.record.tokens.len() + tokens.len();
         let prompt_end = task.tokens.prompt_end(chunk_total_end);
         let granularity = self.intermediate_granularity(cache_intermediate);
@@ -541,6 +546,16 @@ impl Sequence {
             }
         } else if let Some(draft) = self.draft.as_mut() {
             draft.stale = true;
+        } else if boundary > 0 && !ctx.speculate {
+            self.passed = self
+                .program
+                .boundary_states(chunk.len())
+                .cloned()
+                .map(|states| PassedBoundary {
+                    covered: position + boundary,
+                    states,
+                    draft: PassedDraft::None,
+                });
         }
         let collect_started = track.then(Instant::now);
         self.collect_chunk_rows(

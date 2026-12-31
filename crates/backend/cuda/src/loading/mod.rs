@@ -1782,11 +1782,11 @@ fn resolve_prompt_geometry(
     Ok(())
 }
 
-/// Where a prompt replay stores the state a prefix snapshot inside its chunk needs. A block
-/// draft copies its ring at a boundary the prompt graph passed, and a draft head whose states
-/// all hold a row per token keeps the rows before it.
+/// Where a prompt replay stores the state a prefix snapshot inside its chunk needs. Without a
+/// draft that is the target's state alone. A block draft copies its ring at a boundary the prompt
+/// graph passed, and a draft head whose states all hold a row per token keeps the rows before it.
 fn prompt_boundary(block_draft: bool, draft: Option<&Draft>) -> PromptBoundary {
-    if block_draft || draft.is_some_and(|draft| positional_states(&draft.graph)) {
+    if block_draft || draft.is_none_or(|draft| positional_states(&draft.graph)) {
         PromptBoundary::InsideGraph
     } else {
         PromptBoundary::SplitsReplay

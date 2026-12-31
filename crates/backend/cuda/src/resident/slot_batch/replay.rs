@@ -256,7 +256,8 @@ pub(in crate::resident) fn ring_bytes(
 }
 
 impl ReplayRings {
-    /// Allocate rings for every covered delta node, or view the low slots of `shared`.
+    /// Allocate rings for every covered delta node, or view the low slots of `shared` for rounds
+    /// no longer than its own.
     /// # Errors
     /// Rejects a narrower `shared` pool and failed device allocation.
     pub(in crate::resident) fn allocate(
@@ -265,9 +266,9 @@ impl ReplayRings {
         (slots, verify): (usize, usize),
         shared: Option<&Self>,
     ) -> Result<Self> {
-        let window = ReplayWindow::for_verify(verify)?;
         if let Some(full) = shared {
-            if full.window != window || full.slots < slots {
+            let window = full.window;
+            if full.slots < slots || verify > window.capacity - window.committed {
                 return Err(Error::invariant("shared replay rings"));
             }
             let view =
@@ -293,6 +294,7 @@ impl ReplayRings {
                 slots,
             });
         }
+        let window = ReplayWindow::for_verify(verify)?;
         let mut rings = BTreeMap::new();
         for (index, node) in nodes.iter().enumerate().filter(|(_, node)| covers(node)) {
             let Some(RingElements { u, k, g }) = ring_elements(&node.op, window) else {

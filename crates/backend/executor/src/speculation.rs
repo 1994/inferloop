@@ -132,6 +132,25 @@ impl SpeculationSession {
         Ok((sampler, self.last_hidden.as_slice()))
     }
 
+    /// Candidates the sequence has room for in a round of `lanes` lanes whose depth the pool chose.
+    pub fn planned_candidates(
+        &mut self,
+        task: &ExecutionTask,
+        position: usize,
+        capacity: usize,
+        lanes: usize,
+    ) -> usize {
+        self.timeline.anchor(position);
+        ProposalGate {
+            depth: self.depth,
+            lanes,
+            position,
+            capacity,
+            aligned: true,
+        }
+        .candidates(task.sampling.as_ref())
+    }
+
     /// Decide how many draft candidates to propose for a fixed-lane verification pool.
     ///
     /// Anchors the sampling timeline at `position` and consults adaptive cooldown before applying

@@ -219,6 +219,7 @@ pub(in crate::executor) fn slot_prefix_observed(
     };
     let (recurrent, passed_ring, passed_hidden) = match passed {
         Some(PassedBoundary { states, draft, .. }) => match draft {
+            PassedDraft::None => (Some(states), None, None),
             PassedDraft::Ring(ring) => (Some(states), Some(ring), None),
             PassedDraft::Head(hidden) => (Some(states), None, Some(hidden)),
         },

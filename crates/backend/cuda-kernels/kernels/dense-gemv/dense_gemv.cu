@@ -51,6 +51,7 @@ using infer_cuda::store_act;
 #include "gemv_entries_fp32.cuh"
 #include "gemv_grouped.cuh"
 #include "gemv_grouped_rows.cuh"
+#include "grouped_warps.cuh"
 #include "gemv_block.cuh"
 #include "gemv_entries_bf16.cuh"
 #include "lmhead_int8.cuh"

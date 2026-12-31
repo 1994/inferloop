@@ -1,4 +1,4 @@
-// Projections of two to four rows by one grouped-integer weight.
+// Projections of two to four rows by grouped-integer weights.
 //
 // The one-row walk of `gemv_grouped.cuh` over half a tile: a CTA covers eight outputs, so that the
 // sums of every row stay within the registers of two CTAs per multiprocessor. A weight is decoded
@@ -7,6 +7,8 @@
 //
 // Numeric contract: as `gemv_grouped.cuh`, for every row.
 #pragma once
+
+#include "grouped_segments.cuh"
 
 namespace {
 
@@ -49,15 +51,16 @@ __device__ __forceinline__ uint32_t half_tile_codes(
 
 template <int PACK, int TERMS, int GROUP, int R>
 __device__ __forceinline__ void grouped_rows_tile(
-    const GroupedMatrix& p, const float* x, int rows, int outputs, float* out, RowsStage<R>& stage
+    const GroupedSegment& segment, const float* x, int rows, RowsStage<R>& stage
 ) {
+    const GroupedMatrix& p = segment.weight;
     using Span = RowsSpan<PACK, TERMS, R>;
     // Term loads of a warp: two words of four outputs for each group.
     constexpr int QUADS = 2 * SPAN / GROUP;
     const int warp = threadIdx.x / WARP;
     const int lane = threadIdx.x % WARP;
-    const int tile = blockIdx.x / 2;
-    const int half = blockIdx.x % 2;
+    const int tile = segment.tile / 2;
+    const int half = segment.tile % 2;
     const int spans = p.cols / SPAN;
     float sum[R][HALF_ROWS];
 #pragma unroll
@@ -151,45 +154,23 @@ __device__ __forceinline__ void grouped_rows_tile(
 #pragma unroll
         for (int i = 0; i < WARPS_S8; ++i) all += stage.partial[i][index];
         const int row = index / HALF_ROWS;
-        out[static_cast<size_t>(row) * outputs + blockIdx.x * HALF_ROWS + index % HALF_ROWS] = all;
-    }
-}
-
-template <int R>
-__device__ __forceinline__ void grouped_rows_kind(
-    int kind, const GroupedMatrix& p, const float* x, int rows, int outputs, float* out, RowsStage<R>& stage
-) {
-    switch (kind) {
-        case 0: grouped_rows_tile<GROUPED_NIBBLE, TERMS_FACTOR, 32>(p, x, rows, outputs, out, stage); break;
-        case 1: grouped_rows_tile<GROUPED_NIBBLE, TERMS_BIASED, 32>(p, x, rows, outputs, out, stage); break;
-        case 2: grouped_rows_tile<GROUPED_HIGH1, TERMS_FACTOR, 32>(p, x, rows, outputs, out, stage); break;
-        case 3: grouped_rows_tile<GROUPED_HIGH1, TERMS_BIASED, 32>(p, x, rows, outputs, out, stage); break;
-        case 4: grouped_rows_tile<GROUPED_HIGH2, TERMS_FACTOR, 16>(p, x, rows, outputs, out, stage); break;
-        case 5: grouped_rows_tile<GROUPED_BYTE, TERMS_FACTOR, 32>(p, x, rows, outputs, out, stage); break;
-        case 6: grouped_rows_tile<GROUPED_NIBBLE, TERMS_SCALED_BIASED, 32>(p, x, rows, outputs, out, stage); break;
-        case 7: grouped_rows_tile<GROUPED_HIGH1, TERMS_SCALED_BIASED, 32>(p, x, rows, outputs, out, stage); break;
-        case 8: grouped_rows_tile<GROUPED_HIGH2, TERMS_SCALED, 16>(p, x, rows, outputs, out, stage); break;
-        default: break;
+        const int output = segment.tile * HALF_ROWS + index % HALF_ROWS;
+        segment.out[static_cast<size_t>(row) * segment.outputs + output] = all;
     }
 }
 
 }  // namespace
 
-// Rows `[rows, columns]` of `x` to `[rows, outputs]`; `storage` as in `gemv_grouped.cuh`.
-#define DENSE_GEMV_GROUPED_ROWS_ENTRY(R)                                                         \
+#define DENSE_GROUPED_ROWS_ENTRY(R)                                                              \
     extern "C" __global__ void __launch_bounds__(THREADS_S8, GROUPED_OCCUPANCY)                  \
-    dense_gemv_grouped_rows##R##_s8(                                                             \
-        float* out, const float* x, int rows, int columns, int outputs, int storage,             \
-        const void* weight, const float* factors, const float* biases) {                         \
+    dense_grouped_rows##R(GROUPED_SEGMENT_PARAMETERS) {                                          \
         await_predecessor();                                                                     \
         __shared__ RowsStage<R> stage;                                                           \
-        const uint8_t* codes = static_cast<const uint8_t*>(weight);                              \
-        const GroupedMatrix p{                                                                   \
-            codes,                                                                               \
-            reinterpret_cast<const uint32_t*>(codes + static_cast<size_t>(outputs) * columns / 2), \
-            factors, biases, columns, storage >> 16};                                            \
-        grouped_rows_kind((storage >> 8) & 0xff, p, x, rows, outputs, out, stage);               \
+        GROUPED_SEGMENT_FIND(HALF_ROWS);                                                         \
+        GROUPED_SEGMENT_KINDS(DENSE_GROUPED_ROWS_RUN)                                            \
     }
+#define DENSE_GROUPED_ROWS_RUN(PACK, TERMS, GROUP) \
+    grouped_rows_tile<PACK, TERMS, GROUP>(segment, x, rows, stage)
 
-DENSE_GEMV_GROUPED_ROWS_ENTRY(2)
-DENSE_GEMV_GROUPED_ROWS_ENTRY(4)
+DENSE_GROUPED_ROWS_ENTRY(2)
+DENSE_GROUPED_ROWS_ENTRY(4)

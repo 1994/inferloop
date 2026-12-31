@@ -512,6 +512,11 @@ impl Drafter {
         }
     }
 
+    /// Whether the draft proposes token by token, so that a shorter round costs less.
+    pub(super) const fn proposes_serially(&self) -> bool {
+        matches!(self, Self::Head(_))
+    }
+
     /// Propose one chain per participant, or `None` when this step drafts per sequence.
     pub(super) async fn propose(
         &mut self,

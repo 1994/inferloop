@@ -1,4 +1,4 @@
-//! Routed experts over raw GGML blocks: one warp per output for a token or a few (`quant_ggml_entries.cuh`),
+//! Routed experts over raw GGML blocks: one warp per output for a decode batch (`quant_ggml_entries.cuh`),
 //! tensor-core tiles of the pairs that share an expert for every wider batch (`raw_tile.cuh`),
 //! so a batch decodes each weight once per tile rather than once per pair.
 use super::packed::{Entries, index};
@@ -12,11 +12,11 @@ use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use infer_ir::GroupedIntFormat;
 
-/// Threads of one block (`RAW_THREADS`).
+/// Threads of one tile block (`RAW_THREADS`).
 const THREADS: u32 = 256;
-/// Threads of one down block that computes one output per warp; its narrower blocks spread one
-/// token's outputs over more of the device.
-const ROW_DOWN_THREADS: u32 = 128;
+/// Threads of one block that computes one output per warp; narrow blocks spread a token's outputs
+/// over more of the device and leave less of it idle beside their registers.
+const ROW_THREADS: u32 = 128;
 /// Threads that compute one output (`WARP`).
 const WARP: u32 = 32;
 /// Alignment of the vector loads of inputs and of a bank's first block.
@@ -160,8 +160,7 @@ impl<'p, 's> Batch<'p, 's> {
         banks: &[Buffer<'_, u8>],
     ) -> Result<()> {
         let fused = banks.len() > 1;
-        let threads = if fused { THREADS } else { ROW_DOWN_THREADS };
-        let grid = blocks(out.len())?.div_ceil(threads / WARP);
+        let grid = blocks(out.len())?.div_ceil(ROW_THREADS / WARP);
         launches.retain(out);
         launches.retain(x);
         launches.retain(routes);
@@ -185,7 +184,7 @@ impl<'p, 's> Batch<'p, 's> {
             arguments.push(Argument::I32(i32::from(self.plan.routed_input)));
         }
         arguments.push(Argument::I32(index(self.plan.experts)?));
-        launches.push((name, 0), (grid, 1), threads, arguments)
+        launches.push((name, 0), (grid, 1), ROW_THREADS, arguments)
     }
 
     fn push_sort(

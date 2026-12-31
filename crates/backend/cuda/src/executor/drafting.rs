@@ -6,7 +6,7 @@ use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_executor::{device_sample_token, draft_sample_rows};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_speculation::{ProposalGate, SharedProposal, settle_shared};
+use infer_speculation::ProposalGate;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -218,7 +218,7 @@ fn bind(
     width: usize,
 ) -> Result<Bound> {
     let mut chains = Vec::with_capacity(participants.len());
-    let mut proposals = Vec::with_capacity(participants.len());
+    let mut counts = Vec::with_capacity(participants.len());
     for &(index, slot) in participants {
         let task = &tasks[index];
         let state = states
@@ -240,29 +240,8 @@ fn bind(
             device,
         )?;
         chains.push(vec![token]);
-        let paused = !spec.session.should_propose();
-        let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
-        proposals.push(SharedProposal {
-            candidates: base,
-            paused,
-        });
+        counts.push(gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref())));
     }
-    // One sampled row would take the greedy token readout away from the whole pass.
-    let sampled = |row: usize| !tasks[participants[row].0].plain_greedy;
-    let greedy_pass = proposals
-        .iter()
-        .enumerate()
-        .all(|(row, proposal)| proposal.paused || proposal.candidates == 0 || !sampled(row));
-    for (row, proposal) in proposals.iter_mut().enumerate() {
-        if greedy_pass && proposal.paused && sampled(row) {
-            proposal.candidates = 0;
-        }
-    }
-    settle_shared(&mut proposals);
-    let counts = proposals
-        .iter()
-        .map(|proposal| proposal.candidates)
-        .collect();
     Ok(Bound { chains, counts })
 }
 

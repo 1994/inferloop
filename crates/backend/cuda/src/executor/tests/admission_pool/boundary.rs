@@ -1,5 +1,5 @@
 //! A drafting sequence's prompt replays whole through its snapshot boundary.
-use super::{chunk, draft_rows, fixture};
+use super::{chunk, draft_rows, drafting_fixture};
 use crate::constants::{KV_BLOCK_TOKENS, MTP_KV_OFFSET};
 use crate::executor::CudaExecutor;
 use infer_core::{Result, StateId};
@@ -34,7 +34,18 @@ fn draft_hidden(backend: &CudaExecutor, state: StateId) -> Vec<f32> {
 #[test]
 #[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
 fn passed_boundary_snapshot_matches_a_prompt_ending_there() -> Result<()> {
-    let mut backend = fixture()?;
+    passed_boundary_matches(2)
+}
+
+/// The same without a draft head: the prompt graph alone stores what the snapshot needs.
+#[test]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+fn passed_boundary_snapshot_matches_without_a_draft() -> Result<()> {
+    passed_boundary_matches(0)
+}
+
+fn passed_boundary_matches(mtp_depth: usize) -> Result<()> {
+    let mut backend = drafting_fixture(mtp_depth)?;
     backend.capture_funded_pool();
     assert!(backend.snapshots_inside_chunk());
     let prompt = TokenBuffer::from(
@@ -80,7 +91,9 @@ fn passed_boundary_snapshot_matches_a_prompt_ending_there() -> Result<()> {
     );
     let hidden = worst(&draft_hidden(&backend, restored), &reference_hidden);
     let slots = [whole, restored].map(|state| backend.states[&state].home);
-    if let [Some(whole), Some(restored)] = slots {
+    if mtp_depth > 0
+        && let [Some(whole), Some(restored)] = slots
+    {
         let rows = boundary - MTP_KV_OFFSET;
         assert_eq!(
             draft_rows(&backend, whole, rows)?,

@@ -1,5 +1,5 @@
 //! Admission quote of a slot pool: its slots' state, and the storage of every graph width.
-use super::{SlotPool, SlotStates, narrow_widths, pool_widths};
+use super::{Rung, SlotPool, SlotStates, pool_rungs, pool_widths};
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
 use crate::device::DeviceProfile;
 use crate::launch::ragged_batch::RAGGED_BUCKETS;
@@ -84,9 +84,9 @@ impl SlotPool {
         profile: &DeviceProfile,
     ) -> Result<PoolStorage> {
         let lanes = elements(&[width, verify])?;
-        let narrow = narrow_widths(graph, width, verify);
+        let narrow = pool_rungs(graph, width, verify);
         let table = elements(&[width, capacity.div_ceil(KV_BLOCK_TOKENS)])?;
-        let widths = pool_widths((lanes, verify), &narrow, tree.map(|rows| (width, rows)));
+        let widths = pool_widths(lanes, &narrow, tree.map(|rows| (width, rows)));
         let widest = lanes.max(elements(&[width, tree.unwrap_or(0)])?);
         let other = total([
             nvfp4_gemm::required_bytes(graph, weights, &widths, lanes),
@@ -96,7 +96,18 @@ impl SlotPool {
             ),
             Self::lane_input_bytes(weights, hidden, widest),
             bytes_of::<i32>([table]),
-            Self::graph_bytes(graph, weights, (width, verify), profile),
+            Self::graph_bytes(
+                graph,
+                weights,
+                (
+                    Rung {
+                        slots: width,
+                        lanes: verify,
+                    },
+                    verify,
+                ),
+                profile,
+            ),
         ])?;
         let ragged_bytes = match ragged {
             Some((vocabulary, prompt_width)) => Self::ragged_bytes(
@@ -118,11 +129,11 @@ impl SlotPool {
             rollback: Self::rollback_bytes(graph, weights, width, verify)?,
             attention: Self::attention_bytes(graph, weights, (width, verify, capacity), profile)?,
             // Narrow graphs alias pool state and share its quantization buffers.
-            narrow: total(narrow.into_iter().map(|slots| {
+            narrow: total(narrow.into_iter().map(|rung| {
                 total([
-                    Self::arena_bytes(graph, weights, elements(&[slots, verify])?),
-                    Self::narrow_rollback_bytes(graph, weights, slots, verify),
-                    Self::graph_bytes(graph, weights, (slots, verify), profile),
+                    Self::arena_bytes(graph, weights, elements(&[rung.slots, rung.lanes])?),
+                    Self::narrow_rollback_bytes(graph, weights, rung, verify),
+                    Self::graph_bytes(graph, weights, (rung, verify), profile),
                 ])
             }))?,
             ragged: ragged_bytes,
@@ -211,18 +222,18 @@ impl SlotPool {
         ])
     }
 
-    /// What each captured width owns beside its arena and rollback: parameters, library GEMM
+    /// What each captured rung of a `verify`-wide pool owns beside its arena and rollback: parameters, library GEMM
     /// storage, draft fusion rows, readouts, and scalar and per-lane control words.
     fn graph_bytes(
         graph: &DataflowGraph,
         weights: &ProgramWeights,
-        (slots, verify): (usize, usize),
+        (rung, verify): (Rung, usize),
         profile: &DeviceProfile,
     ) -> Result<u64> {
-        let lanes = elements(&[slots, verify])?;
+        let lanes = elements(&[rung.slots, rung.lanes])?;
         total([
             Self::parameter_bytes(graph, verify),
-            Ok(Self::vendor_bytes(graph, weights, slots, verify)),
+            Ok(Self::vendor_bytes(graph, weights, rung.slots, rung.lanes)),
             Ok(fusion_batch::required_bytes(weights, lanes, profile)),
             TokenReadout::required_bytes(graph, weights, lanes),
             SampleReadout::required_bytes(lanes),

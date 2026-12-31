@@ -5,8 +5,9 @@ mod dense_gemv;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod grouped_int_tile;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod grouped_rows;
 
 pub use aot_manifest::AotProjection;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]

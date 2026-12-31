@@ -23,6 +23,7 @@ pub(super) use snapshot::{
     export_draft_ring, reusable_prefix, should_skip_intermediate_snapshot_for, slot_prefix,
     slot_prefix_observed,
 };
+pub(super) use speculation::Pace;
 #[cfg(test)]
 pub(super) use speculation::{chunk_needs_draft_features, prompt_chunk_hidden_readout};
 
@@ -36,7 +37,7 @@ impl CudaExecutor {
         let result = if self.keeps_rows_inside_replay() {
             self.run_grouped(tasks, &mut snapshots).await
         } else {
-            let cut = CutTasks::new(tasks, |task| self.passes_boundary(task));
+            let cut = CutTasks::new(tasks, |task| self.passes_boundary(task, tasks.len() == 1));
             self.run_grouped(&cut.tasks, &mut snapshots)
                 .await
                 .map(|outputs| cut.outputs(outputs))
@@ -141,13 +142,15 @@ impl CudaExecutor {
             self.slots_dirty = false;
         }
         let mut outputs: Vec<Option<TaskOutput>> = tasks.iter().map(|_| None).collect();
-        let (dispatch_tasks, mut slot_eligible) = self.classify_dispatch_tasks(tasks);
+        let (mut dispatch_tasks, mut slot_eligible) = self.classify_dispatch_tasks(tasks);
         // Pool capture belongs to admission; submission only replays prepared graphs.
         while let Some(dispatch) = self.next_dispatch(&dispatch_tasks, &slot_eligible, &outputs) {
             match dispatch {
                 BatchDispatch::Ragged(items) => {
                     self.execute_ragged(tasks, &items, &mut outputs, snapshots)
                         .await?;
+                    // The part of a cut chunk past its boundary starts where this wave ended.
+                    (dispatch_tasks, slot_eligible) = self.classify_dispatch_tasks(tasks);
                 }
                 BatchDispatch::Slot(segment) => {
                     let batched = self

@@ -340,7 +340,8 @@ __device__ __forceinline__ void expert_down_combine_fast(
     if (input <= 512) {
         const int half = lane >> 4;
         const int h_lane = lane & 15;
-#pragma unroll 4
+        // Unrolling the ranks takes registers from the warps that keep the loads in flight.
+#pragma unroll 1
         for (int rank = half; rank < active; rank += 2) {
             int expert = static_cast<int>(tok_routes[rank]);
             expert = expert < 0 ? 0 : (expert >= experts ? experts - 1 : expert);

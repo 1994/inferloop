@@ -3,7 +3,7 @@ use super::super::drafter::Drafter;
 use super::super::profiling::{self, ExecutionPhase};
 use super::super::{CudaExecutor, ModelOutput, Sequence, SlotLease};
 use super::dispatch::slot_pool_dispatch;
-use super::speculation::{slot_speculate, slot_speculate_tree};
+use super::speculation::{Pace, slot_speculate, slot_speculate_tree};
 use crate::device::CudaDevice;
 use crate::loading::LoadedModel;
 use crate::resident::slot_batch::SlotPool;
@@ -11,7 +11,6 @@ use crate::resident::{HiddenReadout, LaneReadout};
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_executor::{decode_sample_rows, device_sample_token, task_token_reach};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, TaskOutput};
-use infer_speculation::StepTimingCalibrator;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Instant;
@@ -163,7 +162,7 @@ fn bind_new_slots(
 /// Bind newly assigned sequences into their slots, replay one decode step for every
 /// participant and commit each lane's token, logits and cursor in task order.
 async fn slot_replay(
-    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
+    (pool, drafter, pace): (&mut SlotPool, &mut Drafter, &mut Pace),
     states: &mut BTreeMap<StateId, Sequence>,
     loaded: &LoadedModel,
     tasks: &[ExecutionTask],
@@ -177,7 +176,7 @@ async fn slot_replay(
     })?;
     if let Some(width) = pool.verify() {
         return slot_speculate(
-            (pool, drafter, timings),
+            (pool, drafter, pace),
             states,
             loaded,
             tasks,
@@ -252,7 +251,7 @@ async fn slot_replay(
     })?;
     if participants.len() == 1 {
         let elapsed_us = u64::try_from(step_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        timings.record_plain(elapsed_us);
+        pace.record_plain(elapsed_us);
     }
     Ok(())
 }
@@ -340,7 +339,7 @@ impl CudaExecutor {
             }
         }
         if let Err(error) = slot_replay(
-            (pool, &mut self.drafter, &mut self.step_timings),
+            (pool, &mut self.drafter, &mut self.pace),
             &mut self.states,
             &self.loaded,
             tasks,

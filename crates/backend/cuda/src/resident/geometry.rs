@@ -1,10 +1,8 @@
 //! One description of the graph rows retained by capture, workspace preparation and admission.
 use super::ProgramWeights;
 use crate::constants::{BASE_WIDEST_PREFILL_LANES, PREFILL_LANES};
-use std::iter::once;
+use std::iter::{once, successors};
 
-/// Prompt graphs between the narrow and the wide graph, each half the next wider one.
-const PROMPT_LADDER_RUNGS: usize = 2;
 /// Steps between the widest graph and half its rows (at or below [`BASE_WIDEST_PREFILL_LANES`]),
 /// so a long prompt pads at most this fraction (`1/16`) of the widest graph.
 const WIDE_STEPS: usize = 16;
@@ -139,8 +137,7 @@ impl ProgramGeometry {
     /// activation scratch, so a rung costs graphs, not another arena.
     pub(crate) fn prompt_widths(self) -> Vec<usize> {
         let [wide, narrow] = self.prompts;
-        let mut widths =
-            Vec::with_capacity(PROMPT_LADDER_RUNGS + WIDE_STEPS / 2 + COARSE_WIDE_STEPS / 2 + 2);
+        let mut widths = Vec::with_capacity(WIDE_STEPS / 2 + COARSE_WIDE_STEPS / 2 + 2);
         if wide > 0 {
             widths.push(wide);
         }
@@ -181,14 +178,11 @@ fn push_ladder_below(widths: &mut Vec<usize>, top: usize, narrow: usize) {
                 .take_while(|&width| width > narrow),
         );
     }
-    let mut rung = top;
-    for _ in 0..PROMPT_LADDER_RUNGS {
-        rung /= 2;
-        if rung <= narrow || rung < PREFILL_LANES || !rung.is_multiple_of(PREFILL_LANES) {
-            break;
-        }
-        widths.push(rung);
-    }
+    // Halving all the way down keeps a chunk of any size on a graph less than twice its rows.
+    widths.extend(
+        successors(Some(top / 2), |rung| Some(rung / 2))
+            .take_while(|&rung| rung > narrow && rung.is_multiple_of(PREFILL_LANES)),
+    );
 }
 
 /// Fraction denominator (`1/8 = 12.5%`) of saved padded rows required before splitting a

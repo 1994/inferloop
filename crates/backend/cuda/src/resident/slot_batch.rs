@@ -49,6 +49,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::resident::capture::FusionWorkspace;
 use crate::resident::planning::state_recipe::kv_block_bytes;
 use crate::resident::pool_vendor::pool_vendor_bytes;
+use crate::resident::recurrent_parameters::covers;
 use crate::resident::states::SharedPagedKv;
 use crate::resident::states::States;
 use crate::resident::states::allocate_sparse_pools;
@@ -70,10 +71,6 @@ use std::collections::BTreeMap;
 use std::iter::successors;
 use std::sync::Arc;
 use verify::{SlotVerifyGraph, SlotVerifyLane};
-
-/// Widest plain-decode rung that records one recurrent launch per lane; wider rungs batch the
-/// lanes' states, as the full-width graph does.
-const MAX_LANE_STATE_SLOTS: usize = 4;
 
 /// Slot counts of the narrow graphs a pool of `width` slots captures: powers of two below
 /// the width. A graph computes every lane it has, busy or not, so its rungs keep a step from
@@ -98,16 +95,54 @@ const fn valid_pool_geometry(
     width >= 1 && width <= MAX_POOL_SLOTS && capacity > 0 && hidden > 0 && vocabulary > 0
 }
 
+/// One narrower graph of a pool: its first `slots` slots, each `lanes` rows wide.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Rung {
+    pub slots: usize,
+    /// Rows per slot, or the pool's own `verify` below two for a pool without verification.
+    pub lanes: usize,
+}
+
+impl Rung {
+    /// Rows the graph runs.
+    pub const fn rows(self) -> usize {
+        self.slots * if self.lanes == 0 { 1 } else { self.lanes }
+    }
+}
+
+/// The narrower graphs a pool of `width` slots captures, the cheapest that covers a step first.
+///
+/// A graph computes every lane it has, so a verify pool whose draft proposes token by token also
+/// captures each shorter round, down to the submitted token alone: a round then costs what it
+/// proposes. The shorter rounds share the pool's replay rings and commit in one batch. A block
+/// draft proposes its whole block in one pass, and its context graphs follow one round width.
+pub fn pool_rungs(graph: &DataflowGraph, width: usize, verify: usize) -> Vec<Rung> {
+    let slots = narrow_widths(graph, width, verify);
+    let shorter = verify >= 2
+        && graph.features.is_none()
+        && verify::fused_recurrent(graph, verify)
+        && (replay::replays(&graph.nodes, verify) || !graph.nodes.iter().any(covers));
+    let shortest = if shorter { 1 } else { verify };
+    let mut rungs: Vec<_> = slots
+        .into_iter()
+        .chain([width])
+        .flat_map(|slots| (shortest..=verify).map(move |lanes| Rung { slots, lanes }))
+        .collect();
+    // The pool's own graph is the widest.
+    rungs.pop();
+    rungs
+}
+
 /// NVFP4 workspace for every lane count the pool's graphs replay (including optional self-draft).
 fn pool_workspace(
     device: &CudaDevice,
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     (lanes, verify): (usize, usize),
-    narrow: &[usize],
+    narrow: &[Rung],
     self_draft: Option<(usize, usize)>,
 ) -> Result<nvfp4_gemm::Workspace> {
-    let widths = pool_widths((lanes, verify), narrow, self_draft);
+    let widths = pool_widths(lanes, narrow, self_draft);
     let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths, lanes)?;
     let priced = verify >= 2 && graph.features.is_some();
     for &rows in &widths[1..] {
@@ -118,13 +153,12 @@ fn pool_workspace(
 
 /// Rows of every graph a pool captures, ascending from the one a lone request replays.
 pub fn pool_widths(
-    (lanes, verify): (usize, usize),
-    narrow: &[usize],
+    lanes: usize,
+    narrow: &[Rung],
     self_draft: Option<(usize, usize)>,
 ) -> Vec<usize> {
     let mut widths = vec![1, lanes];
-    // A pool without verification has `verify == 0` and one lane per slot.
-    widths.extend(narrow.iter().map(|&slots| slots * verify.max(1)));
+    widths.extend(narrow.iter().map(|rung| rung.rows()));
     if let Some((pool_slots, budget)) = self_draft {
         widths.extend(
             successors(Some(1_usize), |s| s.checked_mul(2))
@@ -138,13 +172,13 @@ pub fn pool_widths(
     widths
 }
 
-/// State roots of each decode rung in `widths`: the first lanes of the pool's roots where the rung
-/// batches its states, none where it launches them lane by lane.
-fn narrow_decode_roots(states: &SlotStates, widths: &[usize]) -> Result<Vec<States>> {
-    widths
+/// State roots of each decode rung in `rungs`: the first lanes of the pool's roots, which one launch
+/// advances together; one slot launches its own lane.
+fn narrow_decode_roots(states: &SlotStates, rungs: &[Rung]) -> Result<Vec<States>> {
+    rungs
         .iter()
-        .map(|&slots| {
-            if slots > MAX_LANE_STATE_SLOTS {
+        .map(|&Rung { slots, .. }| {
+            if slots > 1 {
                 states.prefix(slots)
             } else {
                 Ok(States::new())
@@ -158,10 +192,10 @@ fn build_narrow_decode<'a>(
     builder: &mut batch::BatchBuilder<'a>,
     states: &mut SlotStates,
     fp8: &mut [NarrowCaches],
-    (widths, roots): (&[usize], &'a mut [States]),
+    (rungs, roots): (&[Rung], &'a mut [States]),
 ) -> Result<Vec<SlotDecodeGraph>> {
-    let mut graphs = Vec::with_capacity(widths.len());
-    for (&slots, roots) in widths.iter().zip(roots) {
+    let mut graphs = Vec::with_capacity(rungs.len());
+    for (&Rung { slots, .. }, roots) in rungs.iter().zip(roots) {
         builder.states = roots;
         graphs.push(builder.build_slots(&mut states[..slots], &mut fp8[..slots])?);
     }
@@ -232,7 +266,7 @@ fn build_pool_decode<'a>(
     builder: &mut batch::BatchBuilder<'a>,
     states: &'a mut SlotStates,
     fp8: &mut [NarrowCaches],
-    narrow: (&[usize], &'a mut [States]),
+    narrow: (&[Rung], &'a mut [States]),
     table_root: RowMajor<'a, i32>,
 ) -> Result<(SlotDecodeGraph, Vec<SlotDecodeGraph>)> {
     // Paged KV is addressed through the same table rows at every width.
@@ -256,12 +290,12 @@ const fn lanes_enabled() -> bool {
     true
 }
 
-/// The pool-wide verify graph and one narrower graph per `narrow` slot count, with the root
+/// The pool-wide verify graph and one graph per `narrow` rung, with the root
 /// views each narrow graph reads. `lanes` lets every verify graph batch attention lanes.
 fn build_verify_graphs<'a>(
     builder: &mut batch::BatchBuilder<'a>,
     (states, fp8): (&mut SlotStates, &mut [NarrowCaches]),
-    (verify, narrow): (usize, &[usize]),
+    (verify, narrow): (usize, &[Rung]),
     lanes: Option<(&'a mut attention_lanes::Workspace, RowMajor<'a, i32>)>,
 ) -> Result<(SlotVerifyGraph, Vec<SlotVerifyGraph>, Vec<States>)> {
     if let Some((workspace, table_root)) = lanes {
@@ -273,12 +307,12 @@ fn build_verify_graphs<'a>(
     let full = builder.build_slot_verify(states, fp8, verify)?;
     let mut graphs = Vec::with_capacity(narrow.len());
     let mut roots = Vec::with_capacity(narrow.len());
-    for &slots in narrow {
+    for &Rung { slots, lanes } in narrow {
         let mut prefix = states.prefix(slots)?;
         graphs.push(builder.build_slot_verify_parts(
             (&mut states.parts().0[..slots], &mut prefix),
             &mut fp8[..slots],
-            verify,
+            lanes,
             Some(&full),
         )?);
         roots.push(prefix);
@@ -724,7 +758,7 @@ pub struct SlotPool {
     /// Decode graphs over the pool's first 2, 4, ... slots, narrowest first: a step whose busy
     /// slots are all low replays only their lanes. `decode` stays the timeline of record.
     narrow_decode: Vec<SlotDecodeGraph>,
-    /// Verify graphs over the pool's first 1, 2, 4, ... slots, narrowest first: a step whose
+    /// Verify graphs over the pool's first 1, 2, 4, ... slots ([`pool_rungs`]): a step whose
     /// busy slots are all low replays only their lanes. `verify` stays the timeline of record.
     narrow: Vec<SlotVerifyGraph>,
     /// The narrow decode graph the last decode step replayed, `None` for the full graph.
@@ -813,14 +847,14 @@ impl SlotPool {
     pub(crate) fn narrow_rollback_bytes(
         graph: &DataflowGraph,
         weights: &ProgramWeights,
-        slots: usize,
+        rung: Rung,
         verify: usize,
     ) -> Result<u64> {
         let fused = verify::fused_recurrent(graph, verify);
         if fused {
-            Self::checkpoint_rollback_bytes(graph, weights, slots, verify, true)
+            Self::checkpoint_rollback_bytes(graph, weights, rung.slots, rung.lanes, true)
         } else {
-            Self::rollback_bytes(graph, weights, slots, verify)
+            Self::rollback_bytes(graph, weights, rung.slots, rung.lanes)
         }
     }
 
@@ -1064,14 +1098,14 @@ impl SlotPool {
             &mut attention_lanes::Workspace,
             &mut Support,
         ),
-        narrow_slots: &[usize],
+        narrow_rungs: &[Rung],
         self_draft_weights: Option<&Arc<SelfDraftWeights>>,
     ) -> Result<(PoolGraphs, SelfDraftGraphs)> {
         let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
         let mut decode_roots = if verify >= 2 {
             Vec::new()
         } else {
-            narrow_decode_roots(states, narrow_slots)?
+            narrow_decode_roots(states, narrow_rungs)?
         };
         let mut base = {
             let mut builder = batch::BatchBuilder {
@@ -1099,7 +1133,7 @@ impl SlotPool {
             Self::build_pool_graphs(
                 &mut builder,
                 (states, fp8, lanes_attention),
-                (verify, narrow_slots, tables.root()?),
+                (verify, narrow_rungs, tables.root()?),
                 &mut decode_roots,
             )?
         };
@@ -1170,13 +1204,13 @@ impl SlotPool {
             (width, verify, capacity),
             paging.is_some(),
         )?;
-        let narrow_slots = narrow_widths(graph, width, verify);
+        let narrow_rungs = pool_rungs(graph, width, verify);
         let mut nvfp4 = pool_workspace(
             device,
             graph,
             weights,
             (base_lanes, verify),
-            &narrow_slots,
+            &narrow_rungs,
             sd_geom,
         )?;
         let mut lanes_attention = lanes_workspace(device, graph, weights, width, verify)?;
@@ -1199,7 +1233,7 @@ impl SlotPool {
                 &mut lanes_attention,
                 &mut vendor,
             ),
-            &narrow_slots,
+            &narrow_rungs,
             self_draft_weights,
         )?;
         Ok(Self {
@@ -1244,13 +1278,13 @@ impl SlotPool {
             &mut [NarrowCaches],
             &'a mut attention_lanes::Workspace,
         ),
-        (verify, narrow_slots, table_root): (usize, &[usize], RowMajor<'a, i32>),
+        (verify, narrow_rungs, table_root): (usize, &[Rung], RowMajor<'a, i32>),
         narrow_roots: &'a mut [States],
     ) -> Result<PoolGraphs> {
         if verify >= 2 {
             let lanes = lanes_enabled().then_some((lanes_attention, table_root));
             let (full, graphs, roots) =
-                build_verify_graphs(builder, (states, fp8), (verify, narrow_slots), lanes)?;
+                build_verify_graphs(builder, (states, fp8), (verify, narrow_rungs), lanes)?;
             Ok((None, Some(full), Vec::new(), graphs, roots))
         } else {
             builder.lanes_attention = Some(lanes_attention);
@@ -1258,7 +1292,7 @@ impl SlotPool {
                 builder,
                 states,
                 fp8,
-                (narrow_slots, narrow_roots),
+                (narrow_rungs, narrow_roots),
                 table_root,
             )?;
             Ok((Some(decode), None, decode_narrow, Vec::new(), Vec::new()))
@@ -1741,7 +1775,7 @@ impl SlotPool {
             self.narrow
                 .iter()
                 .map(|graph| graph.slots)
-                .find(|&slots| slots >= live)
+                .find(|&slots| slots >= live && slots < self.slots)
         } else {
             self.narrow_decode
                 .iter()
@@ -2855,9 +2889,7 @@ impl SlotPool {
         }
         self.wait_pending_commits(device)?;
         let limits = (self.capacity, self.vocabulary);
-        self.on_verify_graph(busy_slots(lanes), |graph| {
-            graph.begin(device, lanes, limits)
-        })
+        self.on_verify_graph(lanes, |graph| graph.begin(device, lanes, limits))
     }
 
     /// Finish a round [`Self::begin_verify`] started whose embedding rows never arrived. Folding
@@ -2870,21 +2902,55 @@ impl SlotPool {
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
     ) -> Result<()> {
-        self.on_verify_graph(busy_slots(lanes), |graph| graph.abandon(device))
+        self.on_verify_graph(lanes, |graph| graph.abandon(device))
     }
 
-    /// Run `step` on the narrowest graph covering `busy` slots, keeping the full graph's cursors
-    /// the timeline of record.
+    /// The narrow graph a round of `lanes` replays, `None` for the full graph: the first that
+    /// covers its highest slot and its longest chain.
+    fn verify_rung(&self, lanes: &[SlotVerifyLane]) -> Option<usize> {
+        let busy = busy_slots(lanes);
+        let chain = lanes.iter().map(|&(_, offset, ..)| offset + 1).max();
+        self.covering_rung(busy, chain.unwrap_or(1))
+    }
+
+    fn covering_rung(&self, busy: usize, chain: usize) -> Option<usize> {
+        self.narrow
+            .iter()
+            .position(|graph| graph.slots >= busy && graph.verify >= chain)
+    }
+
+    /// Slots and lanes per slot of the graph a round over `slots` replays when its longest chain
+    /// has `chain` tokens. The round's rows are `slot * lanes + offset`.
+    pub(crate) fn round_shape(&self, slots: impl Iterator<Item = usize>, chain: usize) -> Rung {
+        let busy = slots.map(|slot| slot + 1).max().unwrap_or(0);
+        self.covering_rung(busy, chain)
+            .and_then(|index| self.narrow.get(index))
+            .or(self.verify.as_ref())
+            .map_or(
+                Rung {
+                    slots: self.slots,
+                    lanes: 1,
+                },
+                |graph| Rung {
+                    slots: graph.slots,
+                    lanes: graph.verify,
+                },
+            )
+    }
+
+    /// Run `step` on the graph a round of `lanes` replays, keeping the full graph's cursors the
+    /// timeline of record.
     fn on_verify_graph(
         &mut self,
-        busy: usize,
+        lanes: &[SlotVerifyLane],
         step: impl FnOnce(&mut SlotVerifyGraph) -> Result<()>,
     ) -> Result<()> {
+        let rung = self.verify_rung(lanes);
         let full = self
             .verify
             .as_mut()
             .ok_or_else(|| Error::invalid("slot pool has no verify graph"))?;
-        let Some(graph) = self.narrow.iter_mut().find(|graph| graph.slots >= busy) else {
+        let Some(graph) = rung.and_then(|index| self.narrow.get_mut(index)) else {
             return step(full);
         };
         graph.sync_from(full);
@@ -2902,12 +2968,11 @@ impl SlotPool {
     ) -> Result<batch::BatchReadout> {
         self.require_leased_pages(lanes.iter().map(|&(slot, ..)| slot))?;
         self.wait_pending_commits(device)?;
+        self.active_verify = self.verify_rung(lanes);
         let full = self
             .verify
             .as_mut()
             .ok_or_else(|| Error::invalid("slot pool has no verify graph"))?;
-        let busy = busy_slots(lanes);
-        self.active_verify = self.narrow.iter().position(|graph| graph.slots >= busy);
         let Some(graph) = self.active_verify.map(|index| &mut self.narrow[index]) else {
             return full
                 .run_verify_readout_async(

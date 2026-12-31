@@ -482,6 +482,7 @@ fn f32_members(
     model: &ModelFacts,
 ) -> Vec<(TensorId, SegmentKind)> {
     let single = layout.single_row();
+    let mut first = None;
     outputs
         .iter()
         .zip(weights)
@@ -499,10 +500,9 @@ fn f32_members(
             let kind = match fact.format {
                 Format::Dense => SegmentKind::Bf16,
                 Format::GroupedInt
-                    if rows == 1
-                        && fact
-                            .grouped_int_format
-                            .is_some_and(|fmt| SegmentWeight::takes(fmt, out_dim, columns)) =>
+                    if fact
+                        .grouped_int_format
+                        .is_some_and(|fmt| SegmentWeight::takes(fmt, out_dim, columns)) =>
                 {
                     SegmentKind::Coded
                 }
@@ -510,7 +510,8 @@ fn f32_members(
                 Format::Fp8 if rows == 1 => SegmentKind::Fp8Channel,
                 _ => return None,
             };
-            Some((output, kind))
+            // The launches of several rows take weights of one storage.
+            (rows == 1 || *first.get_or_insert(kind) == kind).then_some((output, kind))
         })
         .collect()
 }

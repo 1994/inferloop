@@ -20,15 +20,6 @@ using namespace infer_cuda;
 // CTAs of the grouped entries on one multiprocessor.
 constexpr int GROUPED_OCCUPANCY = 2;
 
-struct GroupedMatrix {
-    const uint8_t* codes;
-    const uint32_t* high;
-    const float* factors;
-    const float* biases;
-    int cols;
-    int zero;
-};
-
 // Terms of one span as `(256 factor, 256 factor + bias)` per warp, and the warps' partial sums.
 struct GroupedStage {
     float4 scales[WARPS_S8][2 * WARP];

@@ -54,7 +54,7 @@ GGML 的 Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K 走同一条路径，每个事�
 
 factor 与 bias 有两种存储形式（`TermForm`）。`Values` 每组直接存 F32。`Scaled` 保留 Q4_K / Q5_K / Q6_K 的两级缩放：每 256 值一个半精度基数，每组一个 8-bit 乘数，kernel 解码时相乘，得到的 F32 与 `Values` 逐位相同。Q4_K 因此从每权重 6 bit 降到 4.6 bit，Q6_K 从 8 bit 降到 6.6 bit。后端用 `ProjectionOps::term_form` 声明它的 kernel 读哪种形式，加载时只上传那一种。
 
-CUDA 按激活行数选 kernel：单行走带宽型 GEMV，同一输入的多个投影（格式可以不同，可与 BF16 混排）合成一次启动，投影前的归一化与收尾投影后的残差加也并入同一次启动；两到四行走同一种带宽型 GEMV，code 只解码一次、与每行的激活各做一次 F32 乘加；更多行走 BF16 张量核 tile，每个块把权重解码一次、供 16 / 32 / 64 行激活共用。没有编译对应组合的格式由通用行 kernel 执行。
+CUDA 按激活行数选 kernel：单行走带宽型 GEMV，同一输入的多个投影（格式可以不同，可与 BF16 混排）合成一次启动，投影前的归一化与收尾投影后的残差加也并入同一次启动；两到四行走同一种带宽型 GEMV，code 只解码一次、与每行的激活各做一次 F32 乘加；再多几行走 8 或 16 行的 BF16 张量核 tile，块内每个 warp 各算一段输入列；这两类 kernel 同样把同一输入的多个分组整数投影合成一次启动。更多行走 32 / 64 行的张量核 tile，每个块把权重解码一次、供各行激活共用；由 tile 数能否铺满设备决定何时换到它。没有编译对应组合的格式由通用行 kernel 执行。
 
 `GgufPackage` 只返回原始 block，由各后端自己打包，Metal 复用 `decode_span` 与 `GroupedIntFormat`。新增一个与现有 packing 兼容的格式只需：`GroupedIntFormat` 一个变体、`decode_span` 一个分支、后端声明一行。
 
@@ -62,7 +62,7 @@ CUDA 按激活行数选 kernel：单行走带宽型 GEMV，同一输入的多个
 
 IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 是向量量化或查表格式：几个值共用一个码本索引。展开成“每值一个 code”会让模型体积膨胀数倍，因此：
 
-- **专家权重保留原始 GGML block**，由 kernel 直接解码（重排成 tile 布局会让 Q4_K 专家从约 4.5 bpw 涨到约 6 bpw）。一两个 token 的批次每个 warp 算一个输出；更大的批次先按专家给路由排序，再用 BF16 张量核 tile 处理选中同一专家的 pair，每个 tile 只解码一次权重，gate、up 与 SiLU 在同一次启动里完成；选择规则在 `ExpertPlan::raw_form`；GGUF 的每专家输出 `*.scale` 绑定为专家视图的输出 scale，IR 与 CPU 参考按 `scale[e] * (W_e x)` 实现。
+- **专家权重保留原始 GGML block**，由 kernel 直接解码（重排成 tile 布局会让 Q4_K 专家从约 4.5 bpw 涨到约 6 bpw）。选中的 pair 不到专家数约三分之一的批次每个 warp 算一个输出；更大的批次先按专家给路由排序，再用 BF16 张量核 tile 处理选中同一专家的 pair，每个 tile 只解码一次权重，gate、up 与 SiLU 在同一次启动里完成；选择规则在 `ExpertPlan::raw_form`；GGUF 的每专家输出 `*.scale` 绑定为专家视图的输出 scale，IR 与 CPU 参考按 `scale[e] * (W_e x)` 实现。
 - **dense 投影**中出现的少量此类张量走“解码 → 8-bit code”路径。
 - `decode_span` 仍为每种格式写一个分支，它是 CPU 参考与 dense 路径的唯一来源；码本表只在 `infer-ggml-tables` 定义一次，由 kernel-api 生成给 shader，不手抄第二份。
 

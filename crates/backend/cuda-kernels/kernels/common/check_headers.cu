@@ -4,6 +4,7 @@
 #include "common/canonical_fp8.cuh"
 #include "common/convert.cuh"
 #include "common/grouped_int.cuh"
+#include "common/grouped_stage.cuh"
 #include "common/math.cuh"
 #include "common/mma.cuh"
 #include "common/pdl.cuh"

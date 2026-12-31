@@ -9,6 +9,7 @@ mod budget;
 mod decision;
 mod pooling;
 mod rejection;
+mod rounds;
 mod timeline;
 mod tree;
 
@@ -19,6 +20,7 @@ pub use decision::{
 };
 pub use pooling::DraftPooling;
 pub use rejection::{Verification, draw_distribution, verify_draft};
+pub use rounds::RoundPlanner;
 pub use timeline::{SequenceSampler, Timeline, draft_uniform, verification_uniforms};
 pub use tree::{
     DraftTree, LatticeShape, LatticeWeights, MAX_TREE_NODES, build_best_first_tree,

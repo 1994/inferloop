@@ -23,9 +23,11 @@ const MAX_SORTED: usize = (1 << 15) - 1;
 /// Mean pairs per expert from which most wide tiles are at least half full; below it, they would
 /// spend their products on padding.
 const WIDE_MEAN_PAIRS: usize = 8;
-/// Most tokens whose pairs run one warp per output. Their launch does not fill the device, so it
-/// is bound by the round trips of one warp, which that form keeps lowest.
-const ROW_TOKENS: usize = 2;
+/// Experts per routed pair from which the pairs run one warp per output: so few of them meet in an
+/// expert that a tile would decode each weight for one pair and spend its products on padding. On
+/// RTX 5090, 32 pairs over 256 experts took 40 us there and 58 us in tiles; 128 pairs of real routes,
+/// which repeat experts, took as long in either.
+const ROW_EXPERTS_PER_PAIR: usize = 3;
 
 /// The compiled tile of one batch: the pairs of one expert and the outputs a block computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +119,7 @@ impl ExpertPlan {
         {
             return None;
         }
-        if tokens <= ROW_TOKENS {
+        if pairs.checked_mul(ROW_EXPERTS_PER_PAIR)? <= self.experts {
             return Some(RawExpertForm::Rows);
         }
         let tile = if pairs >= self.experts.checked_mul(WIDE_MEAN_PAIRS)? {

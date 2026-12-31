@@ -49,7 +49,7 @@ fn prompt_ladder_above_2048_steps_coarsely_and_splits_every_tail_cleanly() {
     assert_eq!(
         ladder,
         [
-            4096, 3072, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024, 512, 64
+            4096, 3072, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024, 512, 256, 128, 64
         ]
     );
     assert!(ladder.array_windows().all(|&[a, b]| a > b));
