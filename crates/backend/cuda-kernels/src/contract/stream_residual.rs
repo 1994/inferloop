@@ -264,10 +264,10 @@ pub struct ScatterNormBuffers<'a> {
     pub block: FloatBuffer<'a>,
     /// A shared output `[rows, width]` and its gate logit `[rows]`, added to `block`.
     pub shared: Option<(FloatBuffer<'a>, FloatBuffer<'a>)>,
-    /// Injection logits `[rows, streams]`.
-    pub inject: FloatBuffer<'a>,
-    /// Norm weights `[streams, width]`.
-    pub weight: Buffer<'a, f32>,
+    /// Injection logits `[rows, streams]`; `None` adds the block with weight one.
+    pub inject: Option<FloatBuffer<'a>>,
+    /// Norm weights `[streams, width]` and the offset added to each.
+    pub weight: (Buffer<'a, f32>, f32),
 }
 
 /// Stream-residual operator family.

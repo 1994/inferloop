@@ -31,6 +31,21 @@ fn roofline_concurrency_bound_scales_monotonically_and_guards_bounds() -> Result
     Ok(())
 }
 
+/// A 2B model reaches its crossover while a step is still far below a millisecond; a 27B one
+/// spends long enough on its weights that the crossover stays the bound.
+#[test]
+fn short_steps_widen_the_bound_past_the_crossover() -> Result<()> {
+    const PEAK: u128 = 400_000_000_000_000;
+    const BANDWIDTH: u128 = 1_800_000_000_000;
+    let bound = |parameters: u128| {
+        roofline_concurrency_bound(parameters / 2, 2 * parameters, PEAK, BANDWIDTH, 3)
+    };
+    let crossover = 19;
+    assert!(bound(2_000_000_000)? > Some(10 * crossover));
+    assert_eq!(bound(27_000_000_000)?, Some(crossover));
+    Ok(())
+}
+
 #[test]
 fn derive_encoder_concurrency_clamps_by_memory_compute_and_protocol_cap() -> Result<()> {
     const GIB: u64 = 1024 * 1024 * 1024;

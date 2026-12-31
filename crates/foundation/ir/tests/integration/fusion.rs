@@ -3,9 +3,9 @@
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
     AttentionInputKind, DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine,
-    FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormConsumer, NormGroup, RouteScoring,
-    ScalePairSilu, ScaleSplitSilu, ScaledSilu, ScatterNorm, SigmoidGatedNorm, StateKind,
-    StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormConsumer, NormGroup, ResidualNorm,
+    RouteScoring, ScalePairSilu, ScaleSplitSilu, ScaledSilu, ScatterNorm, SigmoidGatedNorm,
+    StateKind, StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -1157,6 +1157,58 @@ fn a_scatter_fuses_with_the_norm_of_its_result() -> Result<()> {
             Some((if gated { 5 } else { 2 }, vec![updated, normalized]))
         );
         assert_eq!(FusedRun::gated_add_scatter_at(&graph, 0).is_some(), gated);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_residual_add_and_norm_absorb_a_gated_shared_output() -> Result<()> {
+    for (gated, sum_first) in [(false, false), (true, false), (true, true)] {
+        let mut graph = Graph::default();
+        let (block, shared, gate) = (graph.input(WIDTH)?, graph.input(WIDTH)?, graph.input(1)?);
+        let (residual, weight) = (graph.input(WIDTH)?, graph.input(WIDTH)?);
+        let sum = if gated {
+            let coefficient = graph.node(TensorOp::Sigmoid, &[gate], 1)?;
+            let scaled = graph.node(TensorOp::Scale, &[shared, coefficient], WIDTH)?;
+            graph.node(TensorOp::Add, &[block, scaled], WIDTH)?
+        } else {
+            block
+        };
+        let operands = if sum_first {
+            [sum, residual]
+        } else {
+            [residual, sum]
+        };
+        let updated = graph.node(TensorOp::Add, &operands, WIDTH)?;
+        let normalized = graph.node(
+            TensorOp::Norm {
+                epsilon: EPSILON,
+                offset: 0.0,
+                head_dim: WIDTH,
+            },
+            &[updated, weight],
+            WIDTH,
+        )?;
+        let result = graph.node(TensorOp::Add, &[updated, normalized], WIDTH)?;
+        let graph = graph.finish(result)?;
+        let expected = ResidualNorm {
+            block,
+            shared: gated.then_some((shared, gate)),
+            residual,
+            weight,
+            updated,
+            normalized,
+            head_dim: WIDTH,
+            epsilon: EPSILON,
+            offset: 0.0,
+        };
+        assert_eq!(FusedRun::residual_norm_at(&graph, 0), Some(expected));
+        let run = FusedRun::at(&graph, 0);
+        assert_eq!(run, Some(FusedRun::ResidualNorm(expected)));
+        assert_eq!(
+            run.map(|run| (run.nodes(), run.outputs())),
+            Some((if gated { 5 } else { 2 }, vec![updated, normalized]))
+        );
     }
     Ok(())
 }

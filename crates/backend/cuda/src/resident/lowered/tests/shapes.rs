@@ -1,13 +1,13 @@
 //! Edge-case tests for converted pure shape checks and [`LoweredGraph`] dispatch contracts.
 use super::{
     GraphFixture, HEAD_DIM, HIDDEN, KV_HEADS, NORM_EPSILON, Q_HEADS, default_model,
-    default_prepared,
+    default_prepared, dense_fact,
 };
 use crate::resident::attention_lowering::Lowering as AttentionLowering;
 use crate::resident::capture::FusedRunKind;
 use crate::resident::lowered::{
-    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, PerLaneAttentionKind,
-    PrefillAttentionKind,
+    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, ModelFacts, NodePlan,
+    PerLaneAttentionKind, PrefillAttentionKind,
 };
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
@@ -167,6 +167,84 @@ fn scatter_norm_falls_back_to_gated_add_scatter_when_width_unsupported() -> Resu
         lowered.nodes(),
         &[NodePlan::Batched, NodePlan::Batched, NodePlan::Batched]
     );
+    Ok(())
+}
+
+#[test]
+fn a_residual_update_runs_with_the_next_norm() -> Result<()> {
+    let mut fixture = GraphFixture::new();
+    let [residual, block] = fixture.seed_split([HIDDEN, HIDDEN])?;
+    let norm_w = fixture.constant(&[HIDDEN])?;
+    let updated = fixture.activation(HIDDEN)?;
+    let normalized = fixture.activation(HIDDEN)?;
+    fixture.node(TensorOp::Add, &[residual, block], &[updated], &[])?;
+    fixture.node(
+        TensorOp::Norm {
+            head_dim: HIDDEN,
+            epsilon: NORM_EPSILON,
+            offset: 1.0,
+        },
+        &[updated, norm_w],
+        &[normalized],
+        &[],
+    )?;
+    let graph = fixture.finish(Some(normalized), None);
+    let mut model = default_model();
+    model.constants.insert(norm_w);
+    let lowered = LoweredGraph::lower(
+        &graph,
+        &model,
+        &default_prepared(),
+        &LoweringMode::Flat { skip_logits: false },
+    )?;
+    assert_eq!(
+        &lowered.nodes()[1..],
+        &[
+            NodePlan::Fused(FusedLaunch::ResidualNorm { nodes: 2 }),
+            NodePlan::Covered { by: 1 },
+        ]
+    );
+    Ok(())
+}
+
+/// The gate product, the projection, the gated sum and the residual update of a block leave one
+/// launch, and only where one row is decoded.
+#[test]
+fn a_block_closes_in_one_launch_for_one_row() -> Result<()> {
+    // Wider than the residual, so that its slot is not reused for the output.
+    const INNER: usize = 4 * HIDDEN;
+    let mut fixture = GraphFixture::new();
+    let [residual, gate, value, block, scale] =
+        fixture.seed_split([HIDDEN, INNER, INNER, HIDDEN, 1])?;
+    let weight = fixture.constant(&[HIDDEN, INNER])?;
+    let [silu, product, projected, scaled, sum, updated] = [
+        fixture.activation(INNER)?,
+        fixture.activation(INNER)?,
+        fixture.activation(HIDDEN)?,
+        fixture.activation(HIDDEN)?,
+        fixture.activation(HIDDEN)?,
+        fixture.activation(HIDDEN)?,
+    ];
+    let coefficient = fixture.activation(1)?;
+    fixture.node(TensorOp::Silu, &[gate], &[silu], &[])?;
+    fixture.node(TensorOp::Multiply, &[silu, value], &[product], &[])?;
+    fixture.node(TensorOp::Linear, &[product, weight], &[projected], &[])?;
+    fixture.node(TensorOp::Sigmoid, &[scale], &[coefficient], &[])?;
+    fixture.node(TensorOp::Scale, &[projected, coefficient], &[scaled], &[])?;
+    fixture.node(TensorOp::Add, &[block, scaled], &[sum], &[])?;
+    fixture.node(TensorOp::Add, &[residual, sum], &[updated], &[])?;
+    let graph = fixture.finish(Some(updated), None);
+    let mut model = default_model();
+    model.constants.insert(weight);
+    let lower = |model: &ModelFacts, mode: &LoweringMode| {
+        LoweredGraph::lower(&graph, model, &default_prepared(), mode)
+    };
+    let flat = LoweringMode::Flat { skip_logits: false };
+    let whole = NodePlan::Fused(FusedLaunch::ResidualProjection { nodes: 7 });
+    model.projections.insert(weight, dense_fact(HIDDEN, INNER));
+    assert_eq!(lower(&model, &flat)?.nodes()[1], whole);
+    model.kernels.residual_projection = false;
+    assert_ne!(lower(&model, &flat)?.nodes()[1], whole);
     Ok(())
 }
 

@@ -44,11 +44,14 @@ using infer_cuda::load_quad;
 using infer_cuda::store_act;
 
 }  // namespace
+#include "gemv_io.cuh"
 #include "gemv_core.cuh"
 #include "gemv_mma.cuh"
 #include "gemv_hc_mma.cuh"
 #include "gemv_entries_fp32.cuh"
 #include "gemv_grouped.cuh"
+#include "gemv_grouped_rows.cuh"
+#include "gemv_block.cuh"
 #include "gemv_entries_bf16.cuh"
 #include "lmhead_int8.cuh"
 #include "draft_top.cuh"

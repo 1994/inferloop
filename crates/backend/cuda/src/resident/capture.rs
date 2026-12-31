@@ -109,6 +109,8 @@ pub(in crate::resident) enum FusedRunKind {
     NormedGroup,
     MoeFusedRun,
     StreamResidualFusedRun,
+    ResidualNorm,
+    ResidualProjection,
     NormRopeFlat,
     ProductRun,
     AttentionInputBatch,
@@ -136,7 +138,8 @@ const ROW_INDEPENDENT_RUN_MODES: &[FusedRunMode] = &[
     FusedRunMode::Verification,
 ];
 
-/// Modes that accept shared-input dense projection groups and stream-gate projections.
+/// Modes that accept shared-input dense projection groups, stream-gate projections, and a
+/// residual update with the next norm.
 const DENSE_GROUP_RUN_MODES: &[FusedRunMode] = &[
     FusedRunMode::Flat,
     FusedRunMode::Pooled,
@@ -146,11 +149,16 @@ const DENSE_GROUP_RUN_MODES: &[FusedRunMode] = &[
 /// Single ordered fused-run table shared by flat, pooled, verification, and prompt captures.
 ///
 /// Order is significant:
+/// - `ResidualProjection` precedes `DenseGroup` and `ProductRun`, which open it.
 /// - `StreamGateProjection` precedes `DenseGroup` so a stream-gate projection claims its
 ///   leading `Linear` before a standalone dense group does.
 /// - `NormedMix` precedes `NormedGroup` so a depth mix keeps its norm before projections
 ///   after it.
 pub(in crate::resident) const FUSED_RUN_ORDER: &[FusedRunEntry] = &[
+    FusedRunEntry {
+        kind: FusedRunKind::ResidualProjection,
+        modes: &[FusedRunMode::Flat],
+    },
     FusedRunEntry {
         kind: FusedRunKind::StreamGateProjection,
         modes: DENSE_GROUP_RUN_MODES,
@@ -174,6 +182,10 @@ pub(in crate::resident) const FUSED_RUN_ORDER: &[FusedRunEntry] = &[
     FusedRunEntry {
         kind: FusedRunKind::StreamResidualFusedRun,
         modes: ROW_INDEPENDENT_RUN_MODES,
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::ResidualNorm,
+        modes: DENSE_GROUP_RUN_MODES,
     },
     FusedRunEntry {
         kind: FusedRunKind::NormRopeFlat,
@@ -429,6 +441,8 @@ impl Capture<'_> {
             FusedRunKind::NormedGroup => self.record_normed_group(graph, index),
             FusedRunKind::MoeFusedRun => self.record_moe_fused_run(graph, index),
             FusedRunKind::StreamResidualFusedRun => self.record_hc_fused_run(graph, index),
+            FusedRunKind::ResidualNorm => self.record_residual_norm(graph, index),
+            FusedRunKind::ResidualProjection => self.record_residual_projection(graph, index),
             FusedRunKind::NormRopeFlat if self.arena.lanes() == 1 => norm_rope::record_flat(
                 self.scope,
                 (index, graph),

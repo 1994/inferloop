@@ -216,12 +216,12 @@ __device__ __forceinline__ void hc_gated_add_scatter_impl(
 // Fused stream scatter add + grouped RMS norm of the updated residual. One block owns one stream of
 // one row and keeps the updated values in registers, so the residual is read once. The norm uses
 // the values as the arena stores them, as the separate kernels do. `shared_out == nullptr` adds
-// `block_out` alone.
+// `block_out` alone, and `inject == nullptr` adds it with weight one (a plain residual).
 template <typename T>
 __device__ __forceinline__ void hc_scatter_norm_impl(
     T* out, T* normalized, const T* res, const T* block_out, const T* shared_out,
     const T* shared_gate, const T* inject, const float* weight, int streams, int hidden,
-    float eps) {
+    float eps, float offset) {
     await_predecessor();
     __shared__ float shared[MAX_WARPS];
     const int group = blockIdx.x;
@@ -229,7 +229,7 @@ __device__ __forceinline__ void hc_scatter_norm_impl(
     const int vecs = hidden >> 2;
     const int64_t at = static_cast<int64_t>(group) * vecs;
     const int64_t block_at = static_cast<int64_t>(row) * vecs;
-    const float w = 2.0f * sigmoid_f(load_act(inject[group]));
+    const float w = inject != nullptr ? 2.0f * sigmoid_f(load_act(inject[group])) : 1.0f;
     const float sg = shared_out != nullptr ? sigmoid_f(load_act(shared_gate[row])) : 0.0f;
     float4 kept[HC_NORM_QUADS];
     float sum_sq = 0.0f;
@@ -262,8 +262,10 @@ __device__ __forceinline__ void hc_scatter_norm_impl(
         const float4 u = kept[slot];
         const float4 g = gamma[v];
         store_quad(out, at + v, u);
-        store_quad(normalized, at + v, make_float4((u.x * inv_rms) * g.x, (u.y * inv_rms) * g.y,
-                                                   (u.z * inv_rms) * g.z, (u.w * inv_rms) * g.w));
+        store_quad(normalized, at + v, make_float4((u.x * inv_rms) * (g.x + offset),
+                                                   (u.y * inv_rms) * (g.y + offset),
+                                                   (u.z * inv_rms) * (g.z + offset),
+                                                   (u.w * inv_rms) * (g.w + offset)));
     }
 }
 
@@ -469,17 +471,17 @@ __global__ void hc_gated_add_scatter_bf16(
 __global__ void hc_scatter_norm(
     float* out, float* normalized, const float* res, const float* block_out,
     const float* shared_out, const float* shared_gate, const float* inject, const float* weight,
-    int streams, int hidden, float eps) {
+    int streams, int hidden, float eps, float offset) {
     hc_scatter_norm_impl(out, normalized, res, block_out, shared_out, shared_gate, inject, weight,
-                         streams, hidden, eps);
+                         streams, hidden, eps, offset);
 }
 
 __global__ void hc_scatter_norm_bf16(
     uint16_t* out, uint16_t* normalized, const uint16_t* res, const uint16_t* block_out,
     const uint16_t* shared_out, const uint16_t* shared_gate, const uint16_t* inject,
-    const float* weight, int streams, int hidden, float eps) {
+    const float* weight, int streams, int hidden, float eps, float offset) {
     hc_scatter_norm_impl(out, normalized, res, block_out, shared_out, shared_gate, inject, weight,
-                         streams, hidden, eps);
+                         streams, hidden, eps, offset);
 }
 
 __global__ void hc_scale_pair_silu(

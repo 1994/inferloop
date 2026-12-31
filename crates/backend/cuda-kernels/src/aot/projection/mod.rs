@@ -5,7 +5,6 @@ mod dense_gemv;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
-mod grouped_int_dot;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod grouped_int_tile;
 

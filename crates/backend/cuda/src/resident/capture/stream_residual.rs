@@ -246,8 +246,9 @@ impl Capture<'_> {
                     residual: self.input_float(run.residual)?,
                     block: self.input_float(run.block)?,
                     shared,
-                    inject: self.input_float(run.inject)?,
-                    weight: self.input_buffer(run.weight)?,
+                    inject: Some(self.input_float(run.inject)?),
+                    // The loader adds a grouped norm's offset to its weights (`grouped_norm_offsets`).
+                    weight: (self.input_buffer(run.weight)?, 0.0),
                 },
                 StreamShape {
                     rows,
@@ -257,6 +258,50 @@ impl Capture<'_> {
                 run.epsilon,
             )
             .map_err(error)
+    }
+
+    /// Record a residual update and the next norm as one launch: the one-stream form of the
+    /// scatter and norm, without injection weights.
+    pub(super) fn record_residual_norm(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Result<usize> {
+        let Some(run) = FusedRun::residual_norm_at(graph, index) else {
+            return Ok(0);
+        };
+        let shared = run
+            .shared
+            .map(|(out, gate)| Ok::<_, Error>((self.input_float(out)?, self.input_float(gate)?)))
+            .transpose()?;
+        let recorded = self
+            .weights
+            .kernels
+            .stream_residual
+            .scatter_norm(
+                self.scope,
+                ScatterNormBuffers {
+                    updated: self.arena.float(run.updated).map_err(error)?,
+                    normalized: self.arena.float(run.normalized).map_err(error)?,
+                    residual: self.input_float(run.residual)?,
+                    block: self.input_float(run.block)?,
+                    shared,
+                    inject: None,
+                    weight: (self.input_buffer(run.weight)?, run.offset),
+                },
+                StreamShape {
+                    rows: self.hc_rows(),
+                    streams: 1,
+                    width: run.head_dim,
+                },
+                run.epsilon,
+            )
+            .map_err(error)?;
+        Ok(if recorded {
+            FusedRun::ResidualNorm(run).nodes()
+        } else {
+            0
+        })
     }
 
     fn try_record_hc_gated_add_scatter(&self, fused: &FusedRun) -> Result<usize> {

@@ -9,7 +9,7 @@ use super::stream_residual::StreamResidualOps;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Fp4Pair, Fp8, Width};
 use crate::contract::grouped_int::{
-    GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntPlan, GroupedIntWeight,
+    GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntPlan, GroupedIntWeight, TermForm,
 };
 use crate::contract::plan::{
     BinaryOp, DeltaKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan,
@@ -117,6 +117,33 @@ pub trait Projection: Send + Sync {
         scratch: Option<Buffer<'_, f32>>,
     ) -> Result<bool> {
         let _ = (recording, rows, x, segments, scratch);
+        Ok(false)
+    }
+
+    /// The form this backend reads the terms of a `format` matrix in.
+    fn term_form(&self, format: GroupedIntFormat) -> TermForm {
+        let _ = format;
+        TermForm::Values
+    }
+
+    /// Whether this backend provides [`Self::residual_projection`].
+    fn supports_residual_projection(&self) -> bool {
+        false
+    }
+
+    /// Project one row and update the residual in one launch, with the steps around the
+    /// projection that `run` names.
+    ///
+    /// Returns `false` and records nothing when the device lacks the kernel, no kernel reads the
+    /// weight's storage, or an operand is not 16-byte aligned.
+    /// # Errors
+    /// Fails when extents or element types disagree, or the launch fails.
+    fn residual_projection(
+        &self,
+        recording: &Recording<'_>,
+        run: &ResidualProjectionBuffers<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, run);
         Ok(false)
     }
 
@@ -1498,6 +1525,22 @@ impl<'a> SegmentInput<'a> {
     }
 }
 
+/// Operands of one row's `out = residual + block + sigmoid(scale) * W * (silu(gate) * value)`,
+/// where a missing `gate` projects `value` and a missing `shared` adds `W * ..` alone.
+///
+/// Every block of the launch reads `value`, `gate` and `scale`, so `out` must not share storage
+/// with them; it may with `residual` and `block`.
+#[derive(Clone, Copy, Debug)]
+pub struct ResidualProjectionBuffers<'a> {
+    pub value: FloatBuffer<'a>,
+    pub gate: Option<FloatBuffer<'a>>,
+    pub weight: SegmentWeight<'a>,
+    /// `(block, scale)`.
+    pub shared: Option<(FloatBuffer<'a>, FloatBuffer<'a>)>,
+    pub residual: FloatBuffer<'a>,
+    pub out: FloatBuffer<'a>,
+}
+
 /// The RMS norm a shared-input projection applies to its input row:
 /// `x / sqrt(mean(x^2) + epsilon) * (weight + offset)`.
 #[derive(Clone, Copy, Debug)]
@@ -1532,7 +1575,7 @@ impl SegmentWeight<'_> {
     /// a compiled kind in whole tiles and spans.
     #[must_use]
     pub const fn takes(format: GroupedIntFormat, outputs: usize, columns: usize) -> bool {
-        GroupedIntKind::of(format).is_some()
+        GroupedIntKind::of(format, TermForm::Values).is_some()
             && outputs.is_multiple_of(GROUPED_INT_TILE_ROWS)
             && columns.is_multiple_of(GROUPED_INT_SPAN)
     }

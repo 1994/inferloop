@@ -791,7 +791,7 @@ impl StreamResidualOps for FatbinStreamResidual {
             block,
             shared,
             inject,
-            weight,
+            weight: (weight, offset),
         } = buffers;
         let groups = rows * streams;
         if [updated, normalized, residual]
@@ -799,12 +799,13 @@ impl StreamResidualOps for FatbinStreamResidual {
             .any(|buffer| buffer.len() != groups * hidden)
             || block.len() != rows * hidden
             || shared.is_some_and(|(out, gate)| out.len() != rows * hidden || gate.len() != rows)
-            || inject.len() != groups
+            || inject.is_some_and(|logits| logits.len() != groups)
             || weight.len() != streams * hidden
         {
             return Err(Error::invalid("scatter_norm buffer lengths disagree"));
         }
-        let mut floats = vec![updated, normalized, residual, block, inject];
+        let mut floats = vec![updated, normalized, residual, block];
+        floats.extend(inject);
         floats.extend(shared.iter().flat_map(|&pair| <[_; 2]>::from(pair)));
         let entry = entry(["hc_scatter_norm", "hc_scatter_norm_bf16"], &floats)?;
         for buffer in floats {
@@ -828,11 +829,12 @@ impl StreamResidualOps for FatbinStreamResidual {
                 address(block),
                 shared_out,
                 shared_gate,
-                address(inject),
+                inject.map_or(Argument::Address(0), address),
                 Argument::buffer(weight),
                 Argument::I32(idx(streams)?),
                 Argument::I32(idx(hidden)?),
                 Argument::F32(epsilon),
+                Argument::F32(offset),
             ],
         )?;
         Ok(true)

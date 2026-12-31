@@ -108,9 +108,13 @@ FUSED_RUN_RECORDERS = frozenset(
         "record_hc_fused_run",
         "record_flat",
         "record_product_run",
+        "record_residual_norm",
+        "record_residual_projection",
         "record_attention_input_batch",
     }
 )
+# A lookup of a declared pattern: `FusedRun::at`, or one pattern's own `FusedRun::<pattern>_at`.
+DECLARED_RUN = re.compile(r"\bFusedRun::(?:\w+_)?at\b")
 # A dispatcher call that tries a matcher.
 FUSION_CALL = re.compile(r"\b((?:try_)?record_\w+|match_\w+)\s*\(")
 # Hand-written graph matchers anywhere in the resident capture: a matcher-named function that reads
@@ -1141,7 +1145,7 @@ def check_fusion_matchers(root=ROOT, dispatchers=None, functions=None):
     for key, (_, body) in defined.items():
         by_name.setdefault(key.rsplit(":", 1)[1], []).append(body)
     declared = {
-        name for name, bodies in by_name.items() if all("FusedRun::at" in b for b in bodies)
+        name for name, bodies in by_name.items() if all(DECLARED_RUN.search(b) for b in bodies)
     }
     checks = []
     for dispatcher, allowed in dispatchers.items():
@@ -1163,7 +1167,7 @@ def check_fusion_matchers(root=ROOT, dispatchers=None, functions=None):
         if key not in FUSION_DRIVERS
         and FUSION_MATCHER_NAME.fullmatch(key.rsplit(":", 1)[1])
         and FUSION_MATCHER_INPUT.search(signature)
-        and "FusedRun::at" not in body
+        and not DECLARED_RUN.search(body)
     }
     checks.append(("hand-written graph matchers", handwritten, set(functions)))
     for kind, found, allowed in checks:

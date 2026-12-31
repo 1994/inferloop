@@ -198,6 +198,7 @@ fn default_model() -> ModelFacts {
             packed_moe: true,
             raw_expert_tiles: true,
             scatter_norm: true,
+            residual_projection: true,
             conv_verify_staged: true,
             delta_verify_staged: true,
             stacks_lanes: true,

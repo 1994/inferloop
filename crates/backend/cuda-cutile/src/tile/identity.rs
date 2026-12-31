@@ -6,8 +6,7 @@ use super::attention::resident_attention_prefill;
 use super::backend_error;
 use super::identities;
 use super::projection::{
-    BLOCK_BYTES, entries, fp8_gemm, linear_batch, nvfp4_gemm, pool_gemv, prefill_gemm, small_gemm,
-    swizzle, vendor_fp8,
+    fp8_gemm, linear_batch, nvfp4_gemm, pool_gemv, prefill_gemm, small_gemm, vendor_fp8,
 };
 use super::recurrent::recurrent_prefill;
 use super::sampling::greedy;
@@ -19,7 +18,7 @@ use cutile::half::bf16;
 use cutile::prelude::*;
 use infer_core::Result;
 pub use infer_cuda_kernels::contract::{AttentionShape, DenseSearch, Fp4Search, SwigluSearch};
-use infer_cuda_kernels::contract::{Fp4ScalePlan, GEMM_RANK, GreedyPlan, RECURRENT_RANK};
+use infer_cuda_kernels::contract::{GEMM_RANK, GreedyPlan, RECURRENT_RANK};
 use std::sync::Arc;
 
 /// Elements of a recurrent candidate's metadata.

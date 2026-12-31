@@ -474,21 +474,19 @@ impl ProjectionWeight {
             return Ok(Self::Dense(Matrix::upload(device, values, &shape)?));
         }
         let raw = package.read(data, STAGING)?;
-        let layout = GroupedIntTiled::from_blocks(*format, *rows, *columns, &raw)
+        let form = device.kernels().projection.term_form(*format);
+        let layout = GroupedIntTiled::from_blocks(*format, form, *rows, *columns, &raw)
             .map_err(|error| Error::invalid(format!("{}: {error}", data.name)))?;
         // The raw blocks drop before upload and the packed parts move into it, so the host peak
         // holds at most the stored and the packed copy of one weight.
         drop(raw);
         let code_shape = layout.code_shape();
-        let (codes, factors, biases) = layout.into_parts();
+        let (codes, terms) = layout.into_parts();
         Ok(Self::GroupedInt {
             codes: Matrix::upload(device, codes, &code_shape).map_err(|error| {
                 Error::invalid(format!("{} grouped-int codes: {error}", data.name))
             })?,
-            factors: device.runtime().upload(factors)?,
-            biases: biases
-                .map(|biases| device.runtime().upload(biases))
-                .transpose()?,
+            terms: terms.upload(device)?,
             format: *format,
         })
     }

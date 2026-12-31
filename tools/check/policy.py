@@ -198,7 +198,6 @@ def check_exceptions():
         TILE_KERNELS / "mlp/pdl_kernels.rs",
         TILE_KERNELS / "mlp/pdl_consumers_kernels.rs",
         TILE_KERNELS / "projection/contract.rs",
-        TILE_KERNELS / "projection/grouped_int_dot.rs",
         TILE_KERNELS / "projection/dense_gemv.rs",
         TILE_KERNELS / "vision/vision_position_kernels.rs",
         TILE_KERNELS / "block_residual.rs",
@@ -340,7 +339,6 @@ UNSAFE_BUDGET = {
     "crates/backend/cuda-cutile/src/tile/norm/contract.rs": 2,
     "crates/backend/cuda-cutile/src/tile/projection/contract.rs": 5,
     "crates/backend/cuda-cutile/src/tile/projection/dense_gemv.rs": 2,
-    "crates/backend/cuda-cutile/src/tile/projection/grouped_int_dot.rs": 1,
     "crates/backend/cuda-cutile/src/tile/runtime.rs": 17,
     # Includes the host-callback launch behind fence wakers.
     "crates/backend/cuda-cutile/src/tile/runtime/events.rs": 6,

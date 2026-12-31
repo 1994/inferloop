@@ -11,7 +11,8 @@ use crate::aot::ops::{
 };
 use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn, f16};
 use crate::contract::grouped_int::{
-    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan, GroupedIntWeight,
+    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan, GroupedIntTerms,
+    GroupedIntWeight,
 };
 use crate::contract::kernels::{
     DenseBf16Out, DenseBf16Segment, DenseSegment, InputNorm, LMHEAD_MAX_SURVIVORS,
@@ -3186,8 +3187,10 @@ fn fatbin_projection_grouped_int_parity() {
             let weight = GroupedIntWeight {
                 format,
                 codes: d_codes.buffer(),
-                factors: d_factors.buffer(),
-                biases: d_biases.as_ref().map(Allocation::buffer),
+                terms: GroupedIntTerms::Values {
+                    factors: d_factors.buffer(),
+                    biases: d_biases.as_ref().map(Allocation::buffer),
+                },
             };
             if gi_rows == 1 {
                 proj.grouped_int(

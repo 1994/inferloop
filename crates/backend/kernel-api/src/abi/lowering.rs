@@ -670,6 +670,16 @@ impl NodeArgs {
                     "scatter norm has no fused kernel lowering",
                 ));
             }
+            FusedRun::ResidualProjection(_) => {
+                return Err(Error::unsupported(
+                    "residual projection has no fused kernel lowering",
+                ));
+            }
+            FusedRun::ResidualNorm(_) => {
+                return Err(Error::unsupported(
+                    "residual norm has no fused kernel lowering",
+                ));
+            }
             FusedRun::ScaledSilu(_) | FusedRun::ScaleSplitSilu(_) | FusedRun::ScalePairSilu(_) => {
                 return Err(Error::unsupported(
                     "scaled silu has no fused kernel lowering",

@@ -73,7 +73,7 @@ host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，�
   - `math.cuh`：与既有算子族求值顺序一致的 `sigmoid_f`、`silu_f`、`silu_f32`、`safe_exp2`。
   - `canonical_fp8.cuh`：供 4 组 `STRICT` canonical FP8 SIMT attention 内核共用的 `canonical_exp`、`widen_pair`、`paired_half`、`add_pair`、`weighted_value`、`key_layout`、`dot_eight`。
   - `mma.cuh`：按最低 SM 能力精确门控的 `smem_u32`、`paged_kv_row`、`cp.async`、`ldmatrix`、`mma.sync`（SM80+ BF16/FP16、SM89+ FP8）及 SM90a（`__CUDA_ARCH_FEAT_SM90_ALL`）`wgmma` 与 128B swizzle 描述符辅助。
-  - `grouped_int.cuh`：分块整数权重（`CodePacking` / `GroupedIntLayout`）的编码展开，供 tensor-core、int8 点积与单行 GEMV 三类投影核共用。
+  - `grouped_int.cuh`：分块整数权重（`CodePacking` / `GroupedIntLayout`）的编码展开，供 tensor-core 与一到四行 GEMV 两类投影核共用。
   - `pdl.cuh`：SM90+ `griddepcontrol` 的 `wait_predecessor` / `release_dependents` / `await_predecessor`，旧架构为空操作。
 - CUDA 静态门禁（`tools/cuda/check_cuda_lint.py` + `tools/cuda/cuda-lint-baseline.json`）以只降不升的基线约束五项规则：禁止 kernel 文件定义与 `kernels/common/` 同名的 `__device__` 辅助函数、禁止跨文件重复定义 `__device__` 辅助函数、单文件上限 600 行（大算子族按职责与算法域拆成语义化 `.cuh` 子模块，并由薄 `.cu` 编译单元按域编入独立 fatbin）、禁止 `_\d+\.cuh$` 数字分片文件名、单函数（`__device__` / `__global__`）上限 150 行。消减或拆分后通过 `--shrink-baseline` 收紧基线，工具拒绝任何新增或增长。
 - 驱动 PTX JIT 版本有限的环境只接受 SASS cubin。

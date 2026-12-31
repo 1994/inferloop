@@ -33,10 +33,22 @@ fn checked_mul_u128(a: u128, b: u128) -> Result<u128> {
         .ok_or_else(|| Error::invalid("concurrency roofline overflow"))
 }
 
-/// Harmonic mixed-precision concurrency roofline: `ceil((memory_bytes * chip_peak) /
-/// (bandwidth * normalized_flops * tokens))`, clamped to at least one.
+/// Steps per second, at the device's peak rate, that a default pool must still be able to run.
 ///
-/// Equal-precision graphs reduce to `(peak / bandwidth) * (bytes / parameters) / (2 * tokens)`.
+/// Past the crossover of compute and weight reads another sequence no longer comes for free, but
+/// it still costs the others less than the queue costs it, until steps get long. Kernels run at a
+/// third to a half of the peak, so that a full pool still steps about fifty times per second. On
+/// RTX 5090 a 2B model crosses over at 7 (4-bit) to 20 (BF16) sequences; 62 serve 32 users
+/// with 20-100% more tokens per second and a third of the time to first token.
+const PEAK_STEPS_PER_SECOND: u128 = 125;
+
+/// Harmonic mixed-precision concurrency roofline, at least one.
+///
+/// The larger of the crossover `ceil((memory_bytes * chip_peak) / (bandwidth * normalized_flops *
+/// tokens))` and the sequences whose step still runs `PEAK_STEPS_PER_SECOND` times per second.
+/// `chip_peak` is in operations and `bandwidth` in bytes per second.
+/// The crossover of an equal-precision graph is `(peak / bandwidth) * (bytes / parameters) / (2 *
+/// tokens)`.
 /// Returns `Ok(None)` when `normalized_flops` is zero (no linear projections to bound).
 ///
 /// # Errors
@@ -62,8 +74,9 @@ pub fn roofline_concurrency_bound(
         checked_mul_u128(bandwidth, normalized_flops)?,
         extent_u128(tokens)?,
     )?;
+    let short_step = chip_peak / PEAK_STEPS_PER_SECOND / normalized_flops / extent_u128(tokens)?;
     Ok(Some(
-        usize::try_from(numerator.div_ceil(denominator))
+        usize::try_from(numerator.div_ceil(denominator).max(short_step))
             .unwrap_or(usize::MAX)
             .max(1),
     ))

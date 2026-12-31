@@ -15,8 +15,8 @@ use crate::strategy::LinearTiling;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::MatvecGeometry;
 use infer_cuda_kernels::contract::{
-    Buffer, CodePacking, DownPlan, DraftWeight, ExpertWeight, GroupedIntWeight, Kernels, Owner,
-    Recording, WeightRef,
+    Buffer, CodePacking, DownPlan, DraftWeight, ExpertWeight, GroupedIntTerms, GroupedIntWeight,
+    Kernels, Owner, Recording, WeightRef,
 };
 use infer_ir::GroupedIntFormat;
 use std::sync::Arc;
@@ -59,13 +59,49 @@ pub enum ProjectionWeight {
     Fp8Block(Matrix<f8e4m3fn>, Matrix<f32>, Option<Matrix<f32>>),
     /// Packed code pairs, one E4M3 scale per 16-column group, and the global scale.
     Fp4(Matrix<f4e2m1fnx2>, Matrix<f8e4m3fn>, f32),
-    /// Grouped-int codes with per-group factors, and biases when the format has them.
+    /// Grouped-int codes with their per-group terms.
     GroupedInt {
         codes: Matrix<u8>,
-        factors: Allocation<f32>,
-        biases: Option<Allocation<f32>>,
+        terms: GroupedIntTermsMemory,
         format: GroupedIntFormat,
     },
+}
+
+/// Device bytes of `memory`.
+fn bytes<T: DType>(memory: &Allocation<T>) -> usize {
+    memory.len() * size_of::<T>()
+}
+
+/// Device memory of the terms of a grouped-int matrix.
+#[derive(Clone)]
+pub enum GroupedIntTermsMemory {
+    Values {
+        factors: Allocation<f32>,
+        biases: Option<Allocation<f32>>,
+    },
+    Scaled(Allocation<u8>),
+}
+
+impl GroupedIntTermsMemory {
+    /// The terms as a kernel operand.
+    /// # Errors
+    /// Returns an inaccessible allocation.
+    pub fn operand(&self) -> Result<GroupedIntTerms<'_>> {
+        Ok(match self {
+            Self::Values { factors, biases } => GroupedIntTerms::Values {
+                factors: buffer(factors)?,
+                biases: biases.as_ref().map(buffer).transpose()?,
+            },
+            Self::Scaled(terms) => GroupedIntTerms::Scaled(buffer(terms)?),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Values { factors, biases } => bytes(factors) + biases.as_ref().map_or(0, bytes),
+            Self::Scaled(terms) => bytes(terms),
+        }
+    }
 }
 
 impl ProjectionWeight {
@@ -168,9 +204,6 @@ impl ProjectionWeight {
 
     /// Bytes of device memory the weight and its scales occupy.
     pub(crate) fn bytes(&self) -> usize {
-        fn bytes<T: DType>(memory: &Allocation<T>) -> usize {
-            memory.len() * size_of::<T>()
-        }
         match self {
             Self::Dense(w) => bytes(w.allocation()),
             Self::Fp8(w, s) => bytes(w.allocation()) + bytes(s),
@@ -180,12 +213,7 @@ impl ProjectionWeight {
                     + compact.as_ref().map_or(0, |c| bytes(c.allocation()))
             }
             Self::Fp4(w, s, _) => bytes(w.allocation()) + bytes(s.allocation()),
-            Self::GroupedInt {
-                codes,
-                factors,
-                biases,
-                ..
-            } => bytes(codes.allocation()) + bytes(factors) + biases.as_ref().map_or(0, bytes),
+            Self::GroupedInt { codes, terms, .. } => bytes(codes.allocation()) + terms.bytes(),
         }
     }
 
@@ -251,14 +279,12 @@ impl ProjectionWeight {
             }),
             Self::GroupedInt {
                 codes,
-                factors,
-                biases,
+                terms,
                 format,
             } => Ok(WeightRef::GroupedInt(GroupedIntWeight {
                 format: *format,
                 codes: buffer(codes)?,
-                factors: buffer(factors)?,
-                biases: biases.as_ref().map(buffer).transpose()?,
+                terms: terms.operand()?,
             })),
         }
     }

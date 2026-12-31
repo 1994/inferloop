@@ -15,7 +15,8 @@ pub mod grouped_int;
 pub mod stream_residual;
 pub use grouped_int::{
     CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntLayout,
-    GroupedIntPlan, GroupedIntWeight, NIBBLE_PAIR_STRIDE,
+    GroupedIntPlan, GroupedIntTerms, GroupedIntWeight, NIBBLE_PAIR_STRIDE, TermForm,
+    scaled_span_bytes,
 };
 pub mod kernels;
 pub mod plan;
@@ -73,10 +74,10 @@ pub use kernels::{
     NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers, Nvfp4Inputs, PoolDeltaBf16Buffers,
     PoolDeltaBuffers, PreparedDeltaBf16Buffers, PreparedDeltaBuffers, ProductBf16Buffers,
     ProductBuffers, Projection, REPLAY_CURSOR_FIELDS, RaggedConvBf16Buffers, RaggedConvBuffers,
-    RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent, RecurrentPool, ReplayBuffers, Rope,
-    RopeBf16Buffers, RopeBuffers, RouteCompaction, Sampling, SegmentBf16Input, SegmentInput,
-    SegmentWeight, State, TreeConvCommit, TreeConvPlan, TreeConvVerify, TreeDeltaCommit,
-    TreeDeltaPlan, TreeDeltaVerify, WeightRef,
+    RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent, RecurrentPool, ReplayBuffers,
+    ResidualProjectionBuffers, Rope, RopeBf16Buffers, RopeBuffers, RouteCompaction, Sampling,
+    SegmentBf16Input, SegmentInput, SegmentWeight, State, TreeConvCommit, TreeConvPlan,
+    TreeConvVerify, TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, WeightRef,
 };
 pub use plan::{
     BinaryOp, ConvKernel, DENSE_GEMV_VECTOR, DENSE_MMA_K_STEP, DeltaKernel, DeltaStepPlan,

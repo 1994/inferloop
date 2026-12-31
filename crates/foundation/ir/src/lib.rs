@@ -46,8 +46,8 @@ pub use execution::{
     TaskOutput,
 };
 pub use fusion::{
-    AttentionInputKind, AttentionInputs, DenseGroup, DepthMixNorm, ExpertDownCombine, ExpertSwiGLU,
-    FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormGroup, RouteExpertSwiGLU,
+    AttentionInputKind, AttentionInputs, DenseGroup, DepthMixNorm, ExpertDownCombine, FusedRun,
+    GateActivation, GatedAddScatter, GatedProduct, NormGroup, ResidualNorm, RouteExpertSwiGLU,
     ScalePairSilu, ScaleSplitSilu, ScaledSilu, ScatterNorm, SigmoidGatedNorm, StreamGateProjection,
 };
 pub use hardware::{

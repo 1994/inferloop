@@ -14,9 +14,9 @@ use crate::resident::weights::format::Format;
 use crate::strategy::projection::{narrow_dense_layout, vendor_dense};
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{
-    CONV_HISTORY, ExpertPlan, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, MAX_HEAD_CLIPS,
-    MAX_SHORT_CONVS, NORM_ROPE_MAX_HEAD_DIM, RawExpertForm, RoutePlan, SegmentWeight,
-    hc_up_gate_columns_supported, scatter_norm_width_supported,
+    CONV_HISTORY, DENSE_GEMV_VECTOR, ExpertPlan, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS,
+    MAX_HEAD_CLIPS, MAX_SHORT_CONVS, NORM_ROPE_MAX_HEAD_DIM, RawExpertForm, RoutePlan,
+    SegmentWeight, hc_up_gate_columns_supported, scatter_norm_width_supported,
 };
 use infer_ir::{
     AttentionInputKind, DataflowGraph, FusedRun, GateActivation, GatedProduct, GroupedIntFormat,
@@ -28,6 +28,12 @@ use std::collections::BTreeSet;
 const SCALED_SILU_NODES: usize = 2;
 /// Nodes covered by `[ExpertLinear(gate), ExpertLinear(up), Silu, Multiply]`.
 const SWIGLU_FUSED_NODES: usize = 4;
+/// Columns up to which a projection computes the gated product of its input itself.
+///
+/// Every block of the launch repeats the product over the whole row. While one pass of a block's
+/// eight 256-column warps covers it, that costs less than the launch it saves; on RTX 5090 a
+/// 6144-column product inside the projection made a decode step 5% slower.
+const MAX_PRODUCT_COLUMNS: usize = 2048;
 /// Nodes covered by a `GatedProduct` (`[Silu|Sigmoid, Multiply]`).
 const PRODUCT_RUN_NODES: usize = 2;
 
@@ -40,6 +46,8 @@ pub(super) const fn fused_launch_of(kind: FusedRunKind, nodes: usize) -> FusedLa
         FusedRunKind::NormedGroup => FusedLaunch::NormedGroup { nodes },
         FusedRunKind::MoeFusedRun => FusedLaunch::MoeFusedRun { nodes },
         FusedRunKind::StreamResidualFusedRun => FusedLaunch::StreamResidualFusedRun { nodes },
+        FusedRunKind::ResidualNorm => FusedLaunch::ResidualNorm { nodes },
+        FusedRunKind::ResidualProjection => FusedLaunch::ResidualProjection { nodes },
         FusedRunKind::NormRopeFlat => FusedLaunch::NormRope { nodes },
         FusedRunKind::ProductRun => FusedLaunch::ProductRun { nodes },
         FusedRunKind::AttentionInputBatch => FusedLaunch::AttentionInputBatch { nodes },
@@ -73,6 +81,12 @@ pub(super) fn lower_fused_run(
             }
             FusedRunKind::MoeFusedRun => check_moe_fused_run(graph, index, layout, model, prepared),
             FusedRunKind::StreamResidualFusedRun => check_hc_fused_run(graph, index, layout, model),
+            FusedRunKind::ResidualProjection => {
+                check_residual_projection(graph, index, mode, layout, model, prepared)
+            }
+            FusedRunKind::ResidualNorm => {
+                check_residual_norm(graph, index, mode, layout, model, prepared)
+            }
             FusedRunKind::NormRopeFlat if layout.lanes() == 1 => {
                 check_norm_rope(graph, index, model).unwrap_or(0)
             }
@@ -790,6 +804,127 @@ fn check_scatter_norm(run: &ScatterNorm, layout: &ArenaLayout, model: &ModelFact
         }
     }
     true
+}
+
+/// Whether the projection that closes a residual block runs with the steps around it at `index`.
+fn check_residual_projection(
+    graph: &DataflowGraph,
+    index: usize,
+    mode: CaptureMode,
+    layout: &ArenaLayout,
+    model: &ModelFacts,
+    prepared: &PreparedFacts,
+) -> usize {
+    if prepared.precise_dense()
+        || mode != CaptureMode::Flat
+        || layout.lanes() != 1
+        || !model.kernels.residual_projection
+    {
+        return 0;
+    }
+    let Some(run) = FusedRun::residual_projection_at(graph, index) else {
+        return 0;
+    };
+    let elements = |id| tensor_elements(&graph.tensors, id);
+    let (Some(columns), Some(outputs), Some(fact)) = (
+        elements(run.value),
+        elements(run.updated),
+        model.projections.get(&run.weight),
+    ) else {
+        return 0;
+    };
+    let narrow = layout.is_bf16(run.updated);
+    let weight = match fact.format {
+        Format::Dense => {
+            columns.is_multiple_of(DENSE_GEMV_VECTOR) && outputs >= MIN_BF16_ALONE_ROWS
+        }
+        Format::GroupedInt => {
+            !narrow
+                && fact
+                    .grouped_int_format
+                    .is_some_and(|format| SegmentWeight::takes(format, outputs, columns))
+        }
+        _ => false,
+    };
+    let fits = |id: TensorId, len: usize| {
+        !model.is_constant(id) && layout.is_bf16(id) == narrow && elements(id) == Some(len)
+    };
+    // Every block reads all of these, so the output must not overwrite one.
+    let unshared =
+        |id: TensorId, len: usize| fits(id, len) && layout.slot(id) != layout.slot(run.updated);
+    if weight
+        && fact.activation.is_none()
+        && unshared(run.value, columns)
+        && run
+            .gate
+            .is_none_or(|gate| columns <= MAX_PRODUCT_COLUMNS && unshared(gate, columns))
+        && run
+            .shared
+            .is_none_or(|(block, scale)| fits(block, outputs) && unshared(scale, 1))
+        && fits(run.residual, outputs)
+    {
+        FusedRun::ResidualProjection(run).nodes()
+    } else {
+        0
+    }
+}
+
+/// Whether the residual update at `index` and the next norm run as one launch.
+///
+/// Declined where the norm runs inside the quantizer of the projection it feeds. The launch that
+/// takes a norm with the projections after it is preferred to this one without a gated output,
+/// where both leave as many launches.
+fn check_residual_norm(
+    graph: &DataflowGraph,
+    index: usize,
+    mode: CaptureMode,
+    layout: &ArenaLayout,
+    model: &ModelFacts,
+    prepared: &PreparedFacts,
+) -> usize {
+    let Some(run) = FusedRun::residual_norm_at(graph, index) else {
+        return 0;
+    };
+    let nodes = FusedRun::ResidualNorm(run).nodes();
+    let norm = index + nodes - 1;
+    let quantized = graph
+        .nodes
+        .get(norm + 1)
+        .and_then(|next| next.inputs.get(1))
+        .and_then(|weight| model.projections.get(weight))
+        .is_some_and(|projection| projection.activation.is_some());
+    if quantized
+        || !model.kernels.scatter_norm
+        || !scatter_norm_width_supported(run.head_dim)
+        || !model.is_constant(run.weight)
+        || tensor_elements(&graph.tensors, run.weight) != Some(run.head_dim)
+        || (run.shared.is_none()
+            && check_normed_group(graph, norm, mode, layout, model, prepared) > 0)
+    {
+        return 0;
+    }
+    let rows = layout.lanes();
+    let fits = |id: TensorId, width: usize| {
+        !model.is_constant(id)
+            && layout.is_bf16(id) == layout.is_bf16(run.updated)
+            && operand_elements(&graph.tensors, false, layout.single_row(), id, rows)
+                == rows.checked_mul(width)
+    };
+    let mut rowwise = vec![run.residual, run.block, run.updated, run.normalized];
+    rowwise.extend(run.shared.map(|(out, _)| out));
+    // One block reads a whole row before it writes it, so only the gate, which has another
+    // stride, must not share storage with an output.
+    let gate_fits = run.shared.is_none_or(|(_, gate)| {
+        fits(gate, 1)
+            && layout.slot(gate) != layout.slot(run.updated)
+            && layout.slot(gate) != layout.slot(run.normalized)
+    });
+    let distinct = layout.slot(run.updated) != layout.slot(run.normalized);
+    if distinct && gate_fits && rowwise.iter().all(|&id| fits(id, run.head_dim)) {
+        nodes
+    } else {
+        0
+    }
 }
 
 fn check_sigmoid_mul(

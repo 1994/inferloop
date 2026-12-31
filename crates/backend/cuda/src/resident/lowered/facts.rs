@@ -75,6 +75,7 @@ pub(in crate::resident) struct KernelSupport {
     pub packed_moe: bool,
     pub raw_expert_tiles: bool,
     pub scatter_norm: bool,
+    pub residual_projection: bool,
     pub conv_verify_staged: bool,
     pub delta_verify_staged: bool,
     pub stacks_lanes: bool,
@@ -98,6 +99,7 @@ impl KernelSupport {
             packed_moe: kernels.moe.supports_packed_moe(),
             raw_expert_tiles: kernels.moe.supports_raw_expert_tiles(),
             scatter_norm: kernels.stream_residual.supports_scatter_norm(),
+            residual_projection: kernels.projection.supports_residual_projection(),
             conv_verify_staged: kernels.recurrent.supports_conv_verify_staged(),
             delta_verify_staged: kernels.recurrent_pool.supports_delta_verify_staged(),
             stacks_lanes: kernels.attention.stacks_lanes(

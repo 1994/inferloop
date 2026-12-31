@@ -3,10 +3,12 @@
 //! GGML blocks are decoded span by span through the shared decoder and scattered into the
 //! tile-major layout [`GroupedIntLayout`] describes. Formats differ only in [`CodePacking`] and
 //! whether they carry biases, so a new format adds no branch here.
-use crate::mlp::code_shape;
+use crate::device::CudaDevice;
+use crate::mlp::{GroupedIntTermsMemory, code_shape};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, NIBBLE_PAIR_STRIDE,
+    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, NIBBLE_PAIR_STRIDE, TermForm,
+    scaled_span_bytes,
 };
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
@@ -31,21 +33,104 @@ pub struct GroupedIntTiled {
     rows: usize,
     columns: usize,
     codes: Vec<u8>,
-    factors: Vec<f32>,
-    biases: Option<Vec<f32>>,
+    terms: TiledTerms,
+}
+
+/// The packed per-group terms of a [`GroupedIntTiled`], by [`TermForm`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TiledTerms {
+    Values {
+        factors: Vec<f32>,
+        /// Present exactly when the format has biases.
+        biases: Option<Vec<f32>>,
+    },
+    Scaled(Vec<u8>),
+}
+
+impl TiledTerms {
+    /// Upload the terms.
+    /// # Errors
+    /// Returns allocation or transfer failures.
+    pub fn upload(self, device: &CudaDevice) -> Result<GroupedIntTermsMemory> {
+        let runtime = device.runtime();
+        Ok(match self {
+            Self::Values { factors, biases } => GroupedIntTermsMemory::Values {
+                factors: runtime.upload(factors)?,
+                biases: biases.map(|biases| runtime.upload(biases)).transpose()?,
+            },
+            Self::Scaled(terms) => GroupedIntTermsMemory::Scaled(runtime.upload(terms)?),
+        })
+    }
+
+    fn zeroed(form: TermForm, format: GroupedIntFormat, layout: &GroupedIntLayout) -> Self {
+        match form {
+            TermForm::Values => Self::Values {
+                factors: vec![0.0; layout.terms],
+                biases: format.has_biases().then(|| vec![0.0; layout.terms]),
+            },
+            TermForm::Scaled => Self::Scaled(vec![0; layout.scaled]),
+        }
+    }
+
+    /// Write the terms of row `lane_row` of span `tile_span`.
+    fn scatter(
+        &mut self,
+        format: GroupedIntFormat,
+        tile_span: usize,
+        lane_row: usize,
+        span: &GroupedSpan,
+    ) {
+        let groups = format.span_groups();
+        match self {
+            Self::Values { factors, biases } => {
+                for group in 0..groups {
+                    let term = (tile_span * groups + group) * GROUPED_INT_TILE_ROWS + lane_row;
+                    factors[term] = span.factors[group];
+                    if let Some(biases) = biases {
+                        biases[term] = span.biases[group];
+                    }
+                }
+            }
+            Self::Scaled(terms) => {
+                let (bases, stride) = scaled_span_bytes(format);
+                let width = bases / (GROUPED_INT_TILE_ROWS * size_of::<u16>());
+                let (head, multipliers) = terms[tile_span * stride..][..stride].split_at_mut(bases);
+                let head = &mut head[lane_row * width * size_of::<u16>()..];
+                for (slot, base) in head
+                    .as_chunks_mut::<{ size_of::<u16>() }>()
+                    .0
+                    .iter_mut()
+                    .zip(&span.bases[..width])
+                {
+                    *slot = base.to_le_bytes();
+                }
+                for (group, multiplier) in span.multipliers[..groups].iter().enumerate() {
+                    let at = (group * GROUPED_INT_TILE_ROWS + lane_row) * width;
+                    multipliers[at..at + width].copy_from_slice(&multiplier[..width]);
+                }
+            }
+        }
+    }
 }
 
 impl GroupedIntTiled {
-    /// Pack row-major GGML blocks of `format`.
+    /// Pack row-major GGML blocks of `format`, with their terms in `form`.
     /// # Errors
-    /// Rejects a shape the layout cannot tile, a payload whose length disagrees with the shape,
+    /// Rejects a form `format` does not have, a shape the layout cannot tile, a payload whose length disagrees with the shape,
     /// or a malformed block.
     pub fn from_blocks(
         format: GroupedIntFormat,
+        form: TermForm,
         rows: usize,
         columns: usize,
         blocks: &[u8],
     ) -> Result<Self> {
+        if form == TermForm::Scaled && TermForm::smallest(format) != form {
+            return Err(Error::unsupported(format!(
+                "{} has no scaled terms",
+                format.label()
+            )));
+        }
         let layout = GroupedIntLayout::new(format, rows, columns)?;
         let stride = span_bytes(format)?;
         let spans = columns / GROUPED_INT_SPAN;
@@ -65,8 +150,7 @@ impl GroupedIntTiled {
             rows,
             columns,
             codes: vec![0; layout.codes],
-            factors: vec![0.0; layout.terms],
-            biases: format.has_biases().then(|| vec![0.0; layout.terms]),
+            terms: TiledTerms::zeroed(form, format, &layout),
         };
         let mut span = GroupedSpan::default();
         for (index, stored) in blocks.chunks_exact(stride).enumerate() {
@@ -82,14 +166,7 @@ impl GroupedIntTiled {
         let tile = row / GROUPED_INT_TILE_ROWS;
         let lane_row = row % GROUPED_INT_TILE_ROWS;
         let tile_span = tile * spans + span_index;
-        let groups = self.format.span_groups();
-        for group in 0..groups {
-            let term = (tile_span * groups + group) * GROUPED_INT_TILE_ROWS + lane_row;
-            self.factors[term] = span.factors[group];
-            if let Some(biases) = &mut self.biases {
-                biases[term] = span.biases[group];
-            }
-        }
+        self.terms.scatter(self.format, tile_span, lane_row, span);
         let packing = CodePacking::of(self.format);
         if packing == CodePacking::Byte {
             let base = tile_span * GROUPED_INT_SPAN * GROUPED_INT_TILE_ROWS;
@@ -159,21 +236,15 @@ impl GroupedIntTiled {
         &self.codes
     }
 
-    /// Tile-major per-group factors.
+    /// Tile-major per-group terms.
     #[must_use]
-    pub fn factors(&self) -> &[f32] {
-        &self.factors
+    pub const fn terms(&self) -> &TiledTerms {
+        &self.terms
     }
 
-    /// Tile-major per-group biases, present exactly when the format has them.
+    /// The codes and terms a device upload takes, moved out instead of copied.
     #[must_use]
-    pub fn biases(&self) -> Option<&[f32]> {
-        self.biases.as_deref()
-    }
-
-    /// The codes, factors and biases a device upload takes, moved out instead of copied.
-    #[must_use]
-    pub fn into_parts(self) -> (Vec<u8>, Vec<f32>, Option<Vec<f32>>) {
-        (self.codes, self.factors, self.biases)
+    pub fn into_parts(self) -> (Vec<u8>, TiledTerms) {
+        (self.codes, self.terms)
     }
 }

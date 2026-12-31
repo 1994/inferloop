@@ -210,6 +210,8 @@ pub(in crate::resident) enum FusedLaunch {
     NormedGroup { nodes: usize },
     MoeFusedRun { nodes: usize },
     StreamResidualFusedRun { nodes: usize },
+    ResidualNorm { nodes: usize },
+    ResidualProjection { nodes: usize },
     NormRope { nodes: usize },
     ProductRun { nodes: usize },
     AttentionInputBatch { nodes: usize },
@@ -233,6 +235,8 @@ impl FusedLaunch {
             Self::NormedMix { nodes } => Some((FusedRunKind::NormedMix, nodes)),
             Self::NormedGroup { nodes } => Some((FusedRunKind::NormedGroup, nodes)),
             Self::MoeFusedRun { nodes } => Some((FusedRunKind::MoeFusedRun, nodes)),
+            Self::ResidualNorm { nodes } => Some((FusedRunKind::ResidualNorm, nodes)),
+            Self::ResidualProjection { nodes } => Some((FusedRunKind::ResidualProjection, nodes)),
             Self::StreamResidualFusedRun { nodes } => {
                 Some((FusedRunKind::StreamResidualFusedRun, nodes))
             }

@@ -13,10 +13,11 @@ use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::device::device_error as error;
 use crate::mlp::ProjectionWeight;
 use crate::resident::weights::activation::ActivationDtype;
-use infer_core::{Result, TensorId};
+use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseBf16Out, DenseBf16Segment, DenseSegment, GroupedIntWeight, InputNorm,
-    MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput, SegmentWeight,
+    MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, ResidualProjectionBuffers, SegmentBf16Input,
+    SegmentInput, SegmentWeight,
 };
 use infer_ir::{DataflowGraph, FusedRun, TensorSpec};
 use std::collections::BTreeSet;
@@ -46,6 +47,85 @@ impl Capture<'_> {
         (2..=MAX_DENSE_SEGMENT_ROWS).contains(&self.arena.lanes())
     }
 
+    /// The weight as a shared-input launch reads it, when one takes its storage.
+    fn segment_weight(
+        &self,
+        weight: TensorId,
+        rows: usize,
+        (outputs, columns): (usize, usize),
+    ) -> Option<SegmentWeight<'_>> {
+        Some(match self.weights.projections.get(&weight)? {
+            ProjectionWeight::Dense(weight) => SegmentWeight::Bf16(buffer(weight).ok()?),
+            ProjectionWeight::GroupedInt {
+                codes,
+                terms,
+                format,
+            } if rows == 1 && SegmentWeight::takes(*format, outputs, columns) => {
+                SegmentWeight::Coded(GroupedIntWeight {
+                    format: *format,
+                    codes: buffer(codes).ok()?,
+                    terms: terms.operand().ok()?,
+                })
+            }
+            ProjectionWeight::Fp8Block(weight, scales, _) if rows == 1 => SegmentWeight::Fp8Block {
+                weight: buffer(weight).ok()?,
+                scales: buffer(scales).ok()?,
+                block: FP8_BLOCK_COLUMNS,
+            },
+            ProjectionWeight::Fp8(weight, scales) if rows == 1 => SegmentWeight::Fp8Channel {
+                weight: buffer(weight).ok()?,
+                scales: buffer(scales).ok()?,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Record the projection that closes a residual block with the steps around it.
+    /// # Errors
+    /// Returns a missing activation slot or a rejected launch.
+    pub(super) fn record_residual_projection(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Result<usize> {
+        let Some(run) = FusedRun::residual_projection_at(graph, index) else {
+            return Ok(0);
+        };
+        let value = self.input_float(run.value)?;
+        let out = self.arena.float(run.updated).map_err(error)?;
+        let Some(weight) = self.segment_weight(run.weight, 1, (out.len(), value.len())) else {
+            return Ok(0);
+        };
+        let gate = run.gate.map(|id| self.input_float(id)).transpose()?;
+        let shared = run
+            .shared
+            .map(|(block, scale)| {
+                Ok::<_, Error>((self.input_float(block)?, self.input_float(scale)?))
+            })
+            .transpose()?;
+        let recorded = self
+            .weights
+            .kernels
+            .projection
+            .residual_projection(
+                self.scope,
+                &ResidualProjectionBuffers {
+                    value,
+                    gate,
+                    weight,
+                    shared,
+                    residual: self.input_float(run.residual)?,
+                    out,
+                },
+            )
+            .map_err(error)?;
+        Ok(if recorded {
+            FusedRun::ResidualProjection(run).nodes()
+        } else {
+            0
+        })
+    }
+
     /// Filter the declared dense-group members by their weights and output geometry, stopping
     /// at the first unsupported projection.
     fn segment_members(
@@ -70,37 +150,7 @@ impl Capture<'_> {
                     return None;
                 }
                 let outputs = total_outputs / rows;
-                let proj_weight = self.weights.projections.get(weight_id)?;
-                let weight = match proj_weight {
-                    ProjectionWeight::Dense(weight) => SegmentWeight::Bf16(buffer(weight).ok()?),
-                    ProjectionWeight::GroupedInt {
-                        codes,
-                        factors,
-                        biases,
-                        format,
-                    } if rows == 1 && SegmentWeight::takes(*format, outputs, columns) => {
-                        SegmentWeight::Coded(GroupedIntWeight {
-                            format: *format,
-                            codes: buffer(codes).ok()?,
-                            factors: buffer(factors).ok()?,
-                            biases: biases.as_ref().map(buffer).transpose().ok()?,
-                        })
-                    }
-                    ProjectionWeight::Fp8Block(weight, scales, _) if rows == 1 => {
-                        SegmentWeight::Fp8Block {
-                            weight: buffer(weight).ok()?,
-                            scales: buffer(scales).ok()?,
-                            block: FP8_BLOCK_COLUMNS,
-                        }
-                    }
-                    ProjectionWeight::Fp8(weight, scales) if rows == 1 => {
-                        SegmentWeight::Fp8Channel {
-                            weight: buffer(weight).ok()?,
-                            scales: buffer(scales).ok()?,
-                        }
-                    }
-                    _ => return None,
-                };
+                let weight = self.segment_weight(*weight_id, rows, (outputs, columns))?;
                 Some((*output, weight))
             })
             .collect()
