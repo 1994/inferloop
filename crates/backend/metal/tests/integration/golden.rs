@@ -16,6 +16,14 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
 
+/// The references keep keys and values in F32.
+fn reference_config() -> MetalConfig {
+    MetalConfig {
+        kv_cache: KvCacheEncoding::F32,
+        ..MetalConfig::default()
+    }
+}
+
 #[test]
 fn actual_metal_gpu_matches_official_layer_hidden_logits_for_both_hybrid_configs() {
     if !MetalBackend::available() {
@@ -31,7 +39,7 @@ fn actual_metal_gpu_matches_official_layer_hidden_logits_for_both_hybrid_configs
         let mut package =
             ModelPackage::open_with(default_registry().unwrap(), &root, ModelId::new(1).unwrap())
                 .unwrap();
-        let mut backend = MetalBackend::from_package(&mut package, MetalConfig::default()).unwrap();
+        let mut backend = MetalBackend::from_package(&mut package, reference_config()).unwrap();
         backend.enable_layer_probes(1024 * 1024).unwrap();
         let model = backend.model().clone();
         let mut registry = KernelRegistry::default();
@@ -208,8 +216,7 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_moe_configs() {
             ModelId::new(1).unwrap(),
         )
         .unwrap();
-        let mut backend =
-            MetalBackend::from_quantized(&mut package, MetalConfig::default()).unwrap();
+        let mut backend = MetalBackend::from_quantized(&mut package, reference_config()).unwrap();
         let model = backend.model().clone();
         let mut registry = KernelRegistry::default();
         registry.register(&MetalKernels).unwrap();
@@ -249,7 +256,7 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_inkling2_tiny() -> Result
     let golden: serde_json::Value = serde_json::from_slice(&read(root.join("golden.json"))?)?;
     // The quantized package binds the leading rows of the padded vocabulary tables.
     let mut package = QuantizedPackage::open_with(default_registry()?, &root, ModelId::ONE)?;
-    let mut backend = MetalBackend::from_quantized(&mut package, MetalConfig::default())?;
+    let mut backend = MetalBackend::from_quantized(&mut package, reference_config())?;
     let model = backend.model().clone();
     let mut registry = KernelRegistry::default();
     registry.register(&MetalKernels)?;
@@ -392,7 +399,7 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_an_mlx_stacked_moe() {
     let mut package =
         QuantizedPackage::open_with(default_registry().unwrap(), &root, ModelId::new(1).unwrap())
             .unwrap();
-    let mut backend = MetalBackend::from_quantized(&mut package, MetalConfig::default()).unwrap();
+    let mut backend = MetalBackend::from_quantized(&mut package, reference_config()).unwrap();
     let model = backend.model().clone();
     let mut registry = KernelRegistry::default();
     registry.register(&MetalKernels).unwrap();

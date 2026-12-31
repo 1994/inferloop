@@ -73,6 +73,43 @@ fn load_attachments(
     })
 }
 
+impl BackendAttachments {
+    /// Device bytes the draft heads and the vision tower keep.
+    fn resident_bytes(&self) -> u64 {
+        let mtp = self.mtp.as_deref();
+        let draft = self.block_draft.as_deref();
+        let vision = self.vision.as_deref();
+        mtp.map_or(0, MetalMtpDraft::resident_bytes)
+            .saturating_add(draft.map_or(0, MetalBlockDraft::resident_bytes))
+            .saturating_add(vision.map_or(0, MetalVisionTower::resident_bytes))
+    }
+}
+
+/// Prefix cache for a load that names none: a share of the memory that weights, scratch,
+/// attachments, probes and a KV pool of explicit size leave.
+fn default_prefix_cache(
+    graph: &DataflowGraph,
+    retained: u64,
+    config: &MetalConfig,
+    attachments: &BackendAttachments,
+) -> Result<u64> {
+    let element = KvElement::try_from(config.kv_cache)?.bytes();
+    let (block, _) = kv_block_layout(graph, config.block_size, element)?;
+    let pool = u64::try_from(config.kv_cache_blocks.unwrap_or(0))
+        .map_err(|_| Error::invalid("KV block count"))?
+        .saturating_mul(block);
+    let held = [
+        retained,
+        attachments.resident_bytes(),
+        config.probe_bytes,
+        pool,
+    ];
+    let left = held
+        .into_iter()
+        .fold(config.memory_bytes, u64::saturating_sub);
+    Ok(left / PREFIX_CACHE_SHARE)
+}
+
 fn fixed_with_attachments<'a>(
     weights: impl Iterator<Item = &'a Buffer>,
     scratch_bytes: u64,
@@ -80,35 +117,9 @@ fn fixed_with_attachments<'a>(
     config: &MetalConfig,
     attachments: &BackendAttachments,
 ) -> Result<u64> {
-    fixed_device_bytes(
-        weights,
-        scratch_bytes,
-        greedy_bytes,
-        config.prefix_cache_bytes,
-    )?
-    .checked_add(
-        attachments
-            .mtp
-            .as_deref()
-            .map_or(0, MetalMtpDraft::resident_bytes),
-    )
-    .and_then(|total| {
-        total.checked_add(
-            attachments
-                .block_draft
-                .as_deref()
-                .map_or(0, MetalBlockDraft::resident_bytes),
-        )
-    })
-    .and_then(|total| {
-        total.checked_add(
-            attachments
-                .vision
-                .as_deref()
-                .map_or(0, MetalVisionTower::resident_bytes),
-        )
-    })
-    .ok_or_else(|| Error::invalid("Metal fixed device bytes overflow"))
+    fixed_device_bytes(weights, scratch_bytes, greedy_bytes, config.prefix_budget())?
+        .checked_add(attachments.resident_bytes())
+        .ok_or_else(|| Error::invalid("Metal fixed device bytes overflow"))
 }
 
 struct BuiltStepBackend {
@@ -190,6 +201,7 @@ use infer_executor::KvElement;
 use infer_executor::{
     COMPLETION_POOL_SIZE, Executor, GREEDY_WORDS, MAX_TICKET_TASKS, ModelBinding, OutputPool,
     ProbeRing, RuntimeState, StateArena, StateArenaConfig, StepFlight, allocate_kv,
+    kv_block_layout,
 };
 use infer_format::HostTensor;
 use infer_gpu_api::Device;
@@ -292,6 +304,10 @@ fn private_state_reserve(recipe: &infer_ir::StateRecipe, model: &ModelIr) -> Res
         .and_then(|batch| per_sequence.checked_mul(batch))
         .ok_or_else(|| Error::invalid("Metal private state reserve overflow"))
 }
+/// One part in this many of the memory left by weights and scratch goes to prefix snapshots. The
+/// budget is counted twice (a step's new snapshots exist beside those they replace), so an eighth
+/// leaves three quarters to the KV pool and the running sequences.
+const PREFIX_CACHE_SHARE: u64 = 8;
 fn retained_bytes(graph: &DataflowGraph, weights: u64, config: &MetalConfig) -> Result<u64> {
     scratch_layout(graph, config.prefill_chunk_tokens)?
         .into_iter()
@@ -332,7 +348,7 @@ fn preflight(
     if retained
         .checked_add(
             config
-                .prefix_cache_bytes
+                .prefix_budget()
                 .checked_mul(2)
                 .ok_or_else(|| Error::invalid("prefix budget overflow"))?,
         )
@@ -596,10 +612,18 @@ impl MetalBackend {
         graph: DataflowGraph,
         gpu: MetalDevice,
         mut weights: ResidentWeights,
-        config: MetalConfig,
+        mut config: MetalConfig,
         attachments: BackendAttachments,
     ) -> Result<Self> {
         bank_experts(&gpu, &graph, &mut weights)?;
+        if config.prefix_cache_bytes.is_none() {
+            config.prefix_cache_bytes = Some(default_prefix_cache(
+                &graph,
+                retained_bytes(&graph, weights.plan.resident_bytes, &config)?,
+                &config,
+                &attachments,
+            )?);
+        }
         preflight(&gpu, &graph, weights.plan.resident_bytes, &config)?;
         let sizes = scratch_layout(&graph, config.prefill_chunk_tokens)?;
         let scratch_bytes = sizes.iter().try_fold(0u64, |n, size| {
@@ -622,7 +646,7 @@ impl MetalBackend {
         let arena_config = StateArenaConfig {
             block_size: config.block_size,
             memory_bytes: config.memory_bytes,
-            prefix_cache_bytes: config.prefix_cache_bytes,
+            prefix_cache_bytes: config.prefix_budget(),
             probe_bytes: config.probe_bytes,
             max_prefixes: MAX_PREFIX_ENTRIES,
             namespace: weights.identity.as_bytes().to_vec(),

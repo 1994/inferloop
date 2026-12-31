@@ -42,11 +42,10 @@ type Sequence = infer_executor::SequenceState<MetalBuffer>;
 type CachedPrefix = infer_executor::CachedPrefix<MetalBuffer>;
 /// One prefix snapshot queued during step encoding.
 type PendingPrefix = infer_executor::PendingPrefix<MetalBuffer>;
-/// Default token rows in a layer-major prefill chunk: eight matrix-unit token tiles. On an M4
-/// with a 2B hybrid decoder, 512-token prompts prefill at 227 / 454 / 532 / 582 tok/s for widths 32 / 128 /
-/// 256 / 512; 256 keeps most of the gain while bounding scratch and how long one prompt step
-/// holds back concurrent decodes.
-const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 256;
+/// Default token rows in a layer-major prefill chunk: sixteen matrix-unit token tiles. The rate
+/// of a chunk levels off here, while scratch and the time one prompt step holds back concurrent
+/// decodes keep growing with it.
+const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 512;
 /// Default temporary upload staging budget (4 MiB).
 const DEFAULT_STAGING_BYTES: usize = 4 * MIB;
 /// Default device memory budget (512 MiB).
@@ -55,15 +54,16 @@ const DEFAULT_MEMORY_BYTES: u64 = 512 * MIB_U64;
 const DEFAULT_PAGE_TOKENS: usize = 16;
 /// Default op-trace ring capacity.
 const DEFAULT_TRACE_CAPACITY: usize = 8192;
-/// Default prefix-cache budget (16 MiB).
-const DEFAULT_PREFIX_CACHE_BYTES: u64 = 16 * MIB_U64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetalConfig {
     pub memory_bytes: u64,
     pub block_size: usize,
     pub trace_capacity: usize,
-    pub prefix_cache_bytes: u64,
+    /// Bytes of private state (recurrent state, readouts) the prefix snapshots may hold; their
+    /// pages belong to the KV pool. `None` takes a share of the memory the weights leave.
+    #[serde(default)]
+    pub prefix_cache_bytes: Option<u64>,
     pub probe_bytes: u64,
     /// None chooses a bounded pool from the available device budget.
     #[serde(default)]
@@ -90,7 +90,7 @@ pub struct MetalConfig {
     pub mtp_depth: usize,
 }
 const fn default_kv_cache() -> KvCacheEncoding {
-    KvCacheEncoding::F32
+    KvCacheEncoding::F16
 }
 const fn default_prefill_chunk() -> usize {
     DEFAULT_PREFILL_CHUNK_TOKENS
@@ -98,13 +98,19 @@ const fn default_prefill_chunk() -> usize {
 const fn default_staging_bytes() -> usize {
     DEFAULT_STAGING_BYTES
 }
+impl MetalConfig {
+    /// The prefix budget in effect; loading replaces an automatic one with its derived size.
+    pub(in crate::executor) fn prefix_budget(&self) -> u64 {
+        self.prefix_cache_bytes.unwrap_or(0)
+    }
+}
 impl Default for MetalConfig {
     fn default() -> Self {
         Self {
             memory_bytes: DEFAULT_MEMORY_BYTES,
             block_size: DEFAULT_PAGE_TOKENS,
             trace_capacity: DEFAULT_TRACE_CAPACITY,
-            prefix_cache_bytes: DEFAULT_PREFIX_CACHE_BYTES,
+            prefix_cache_bytes: None,
             probe_bytes: 0,
             kv_cache_blocks: None,
             prefill_chunk_tokens: default_prefill_chunk(),

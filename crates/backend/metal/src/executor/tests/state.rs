@@ -23,7 +23,7 @@ fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
         &mut package,
         MetalConfig {
             block_size: 2,
-            prefix_cache_bytes: 0,
+            prefix_cache_bytes: Some(0),
             probe_bytes: 1 << 20,
             kv_cache,
             ..MetalConfig::default()

@@ -23,12 +23,26 @@ fn attention_route_selects_gqa_and_falls_back_cleanly() {
     let threads = ATTENTION_SIMDGROUPS * SIMD_LANES;
     // 12 query heads / 2 kv heads = 6 -> 2 subgroups of (4 + 2) per KV head => 4 total groups.
     assert_eq!(
-        AttentionRoute::select(&attention_args(12, 2, 128, 0)).unwrap(),
+        AttentionRoute::select(&attention_args(12, 2, 96, 0), true).unwrap(),
         AttentionRoute::GqaVector { groups: 4, threads }
+    );
+    // Compiled widths take up to eight heads of a KV head at once, one thread per dimension.
+    for (heads, dim, groups) in [(12, 128, 2), (20, 64, 4), (8, 256, 2)] {
+        assert_eq!(
+            AttentionRoute::select(&attention_args(heads, 2, dim, 0), true).unwrap(),
+            AttentionRoute::Heads {
+                groups,
+                threads: u64::from(dim)
+            }
+        );
+    }
+    assert_eq!(
+        AttentionRoute::select(&attention_args(8, 2, 256, 0), false).unwrap(),
+        AttentionRoute::GqaVectorWide { groups: 2, threads }
     );
     // Relative bias forces general per-row kernel.
     assert_eq!(
-        AttentionRoute::select(&attention_args(12, 2, 128, 8)).unwrap(),
+        AttentionRoute::select(&attention_args(12, 2, 128, 8), true).unwrap(),
         AttentionRoute::PerRow {
             groups: 12,
             threads
@@ -36,7 +50,7 @@ fn attention_route_selects_gqa_and_falls_back_cleanly() {
     );
     // Head dim <= 128 uses narrow GQA, 128..=256 uses wide GQA; > 256 is unsupported by Metal attention.
     assert_eq!(
-        AttentionRoute::select(&attention_args(8, 2, 256, 0)).unwrap(),
+        AttentionRoute::select(&attention_args(6, 2, 256, 0), true).unwrap(),
         AttentionRoute::GqaVectorWide { groups: 2, threads }
     );
     assert_eq!(
@@ -50,17 +64,17 @@ fn attention_route_selects_gqa_and_falls_back_cleanly() {
     assert_eq!(AttentionRoute::clamp_threads(threads, 384).unwrap(), 384);
     assert_eq!(AttentionRoute::clamp_threads(threads, 300).unwrap(), 288);
     assert!(AttentionRoute::clamp_threads(threads, 16).is_err());
-    assert!(AttentionRoute::select(&attention_args(12, 2, 320, 0)).is_err());
+    assert!(AttentionRoute::select(&attention_args(12, 2, 320, 0), true).is_err());
     // MHA (q == kv) and non-multiple-of-4 dims fall back to per-row.
     assert_eq!(
-        AttentionRoute::select(&attention_args(8, 8, 64, 0)).unwrap(),
+        AttentionRoute::select(&attention_args(8, 8, 64, 0), true).unwrap(),
         AttentionRoute::PerRow { groups: 8, threads }
     );
     assert_eq!(
-        AttentionRoute::select(&attention_args(8, 2, 6, 0)).unwrap(),
+        AttentionRoute::select(&attention_args(8, 2, 6, 0), true).unwrap(),
         AttentionRoute::PerRow { groups: 8, threads }
     );
-    assert!(AttentionRoute::select(&attention_args(4, 2, 512, 0)).is_err());
+    assert!(AttentionRoute::select(&attention_args(4, 2, 512, 0), true).is_err());
 }
 
 #[test]

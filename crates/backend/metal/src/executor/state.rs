@@ -74,7 +74,7 @@ impl MetalBackend {
             self.executor.backend.weights.values(),
             self.executor.backend.scratch_bytes,
             self.executor.greedy.raw().length(),
-            self.executor.backend.config.prefix_cache_bytes,
+            self.executor.backend.config.prefix_budget(),
         )?
         .checked_add(
             self.executor.arena.kv_block_bytes() * self.executor.arena.kv_capacity() as u64,

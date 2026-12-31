@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::mem::take;
 use std::result::Result as StdResult;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
 /// Raw tokenizer, template, and generation metadata read from a package container.
@@ -33,6 +33,8 @@ const TEXT_MAX_BYTES: usize = 2 * MIB;
 const MAX_CHAT_MESSAGES: usize = 256;
 /// Template evaluation fuel bounding render work per chat request.
 const TEMPLATE_FUEL: u64 = 100_000;
+/// What a request can say about thinking: nothing, off, or on.
+const THINKING_MODES: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -197,6 +199,8 @@ pub struct TextAssets {
     /// Whether the tokenizer's decoder can be applied to a token sub-list independently.
     streaming_decode: bool,
     tool_supported: bool,
+    /// [`Self::generation_prompt_tokens`] per thinking mode: unset, off, on.
+    generation_prompt: [OnceLock<usize>; THINKING_MODES],
 }
 impl TextAssets {
     /// Resolve chat generation settings, including the tokenizer's end-of-message token.
@@ -297,6 +301,7 @@ impl TextAssets {
             template_switches_reasoning,
             streaming_decode,
             tool_supported,
+            generation_prompt: Default::default(),
         })
     }
     /// Whether the package declares a recognized tool-call envelope.
@@ -441,6 +446,47 @@ impl TextAssets {
             ));
         }
         Ok(rendered)
+    }
+    /// Tokens the template appends after the last message to open the reply, such as the role
+    /// header and an empty reasoning block. The next turn of the conversation renders the reply in
+    /// their place, so only the prompt before them is sure to come back.
+    ///
+    /// Zero when the template adds none, or not simply at the end.
+    #[must_use]
+    pub fn generation_prompt_tokens(&self, enable_thinking: Option<bool>) -> usize {
+        let mode = enable_thinking.map_or(0, |on| 1 + usize::from(on));
+        *self.generation_prompt[mode].get_or_init(|| {
+            let message = [ChatMessage {
+                role: "user".into(),
+                content: "a".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning: None,
+            }];
+            let render = |add_generation_prompt| {
+                self.render_chat(
+                    &message,
+                    &ChatOptions {
+                        add_generation_prompt,
+                        enable_thinking,
+                        tools: None,
+                    },
+                )
+            };
+            let (Ok(open), Ok(closed)) = (render(true), render(false)) else {
+                return 0;
+            };
+            if !open.starts_with(&closed) {
+                return 0;
+            }
+            let (Ok(open), Ok(closed)) = (self.encode(&open, false), self.encode(&closed, false))
+            else {
+                return 0;
+            };
+            // The last token of the message may have merged with the first of the opening.
+            let kept = open.iter().zip(&closed).take_while(|(a, b)| a == b);
+            open.len() - kept.count()
+        })
     }
     /// # Errors
     /// Returns a template, tokenization, or capacity error if chat rendering or encoding fails.

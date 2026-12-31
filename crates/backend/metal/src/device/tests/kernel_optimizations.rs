@@ -2,7 +2,7 @@ use super::{
     AttentionCase, AttentionInputs, PAGE_TOKENS, bindings, reference_attention, spread, values,
 };
 use crate::constants::{
-    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, NORM_MAX_THREADS, SIMD_LANES,
+    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_PAGE_STEP, NORM_MAX_THREADS, SIMD_LANES,
 };
 use crate::device::{Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables};
 use crate::executor::dispatch_policy::{AttentionRoute, DeltaLaunch, RopeLaunch};
@@ -121,13 +121,18 @@ fn run_gqa_case(
         sinks: u32::from(case.sinks),
         encodings: 0,
     };
-    let (pipeline, groups, threads) = match AttentionRoute::select(&args)? {
+    let (pipeline, groups, threads) = match AttentionRoute::select(&args, thread_cap.is_none())? {
         AttentionRoute::GqaVector { groups, threads } => {
             (Pipeline::AttentionGqa(element), groups, threads)
         }
         AttentionRoute::GqaVectorWide { groups, threads } => {
             (Pipeline::AttentionGqaWide(element), groups, threads)
         }
+        AttentionRoute::Heads { groups, threads } => (
+            Pipeline::AttentionHeads(element, args.head_dim),
+            groups,
+            threads,
+        ),
         AttentionRoute::PerRow { .. } => {
             return Err(Error::invariant("expected vectorized GQA route"));
         }
@@ -162,12 +167,14 @@ fn run_gqa_case(
         groups as usize,
         threads,
     )?];
-    if ATTENTION_BLOCK_DIMS.contains(&args.head_dim) {
+    if ATTENTION_BLOCK_DIMS.contains(&args.head_dim)
+        && args.page_tokens.is_multiple_of(ATTENTION_BLOCK_PAGE_STEP)
+    {
         launches.push(Dispatch::grouped(
             Pipeline::AttentionBlock(element, args.head_dim),
             &args.words(),
             query_heads,
-            ATTENTION_BLOCK_THREADS,
+            u64::from(args.head_dim),
         )?);
     }
     let command = gpu.queue.new_command_buffer();
@@ -196,7 +203,14 @@ fn gqa_attention_matches_reference_across_f32_f16_windows_and_sinks() -> Result<
     }
     autoreleasepool(|| {
         let gpu = MetalDevice::open()?;
-        for heads in [(16, 2, 64), (12, 2, 64), (6, 2, 128), (8, 2, 256)] {
+        for heads in [
+            (16, 2, 64),
+            (12, 2, 64),
+            (6, 2, 128),
+            (20, 2, 128),
+            (6, 2, 256),
+            (8, 2, 256),
+        ] {
             for runs in [vec![(1, 35)], vec![(1, 23), (1, 5)]] {
                 for (element, tol) in [(KvElement::F32, 1e-4), (KvElement::F16, 5e-3)] {
                     for (window, sinks) in [(None, false), (Some(8), true)] {
@@ -277,13 +291,22 @@ fn run_delta_device(
         key_run: word(value_heads / key_heads)?,
         encodings: 0,
     };
-    let launch_geom = DeltaLaunch::select(&args)?;
-    let dispatch = Dispatch::grouped(
-        Pipeline::Delta,
-        &args.words(),
-        launch_geom.groups as usize,
-        launch_geom.threads,
-    )?;
+    let grouped = |pipeline, launch: DeltaLaunch| {
+        Dispatch::grouped(
+            pipeline,
+            &args.words(),
+            launch.groups as usize,
+            launch.threads,
+        )
+    };
+    let dispatch = match DeltaLaunch::blocked(&args) {
+        Some((long, launch)) => grouped(Pipeline::DeltaStep, launch)?.with_long_runs(
+            long,
+            launch.groups as usize,
+            launch.threads,
+        )?,
+        None => grouped(Pipeline::Delta, DeltaLaunch::select(&args)?)?,
+    };
     let command = gpu.queue.new_command_buffer();
     let encoder = command.new_compute_command_encoder();
     encoder.use_resource(&state_buf, MTLResourceUsage::Read | MTLResourceUsage::Write);
@@ -393,8 +416,15 @@ fn delta_sram_tiling_matches_reference_across_key_dims_and_rows() -> Result<()> 
     }
     autoreleasepool(|| {
         let gpu = MetalDevice::open()?;
-        for (kd, vd) in [(64, 32), (128, 32), (192, 32)] {
-            for rows in [1, 16] {
+        for (kd, vd) in [
+            (64, 32),
+            (128, 32),
+            (192, 32),
+            (128, 160),
+            (256, 128),
+            (60, 40),
+        ] {
+            for rows in [1, 3, 4, 16, 37] {
                 check_delta_shape(&gpu, (2, 4, kd, vd), rows)?;
             }
         }

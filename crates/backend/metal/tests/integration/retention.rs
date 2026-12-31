@@ -18,7 +18,7 @@ fn backend(cache: u64) -> Result<MetalBackend> {
         MetalConfig {
             block_size: 2,
             kv_cache_blocks: Some(16),
-            prefix_cache_bytes: cache,
+            prefix_cache_bytes: Some(cache),
             ..Default::default()
         },
     )

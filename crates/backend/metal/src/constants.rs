@@ -42,15 +42,16 @@ pub const ATTENTION_GQA_MAX_HEAD_DIM: u64 = 128;
 pub const ATTENTION_GQA_WIDE_MAX_HEAD_DIM: u64 = 256;
 /// Vector element width for aligned Metal GQA KV cache reads.
 pub const ATTENTION_VECTOR_WIDTH: u32 = 4;
-/// Consecutive rows of one run a blocked (prompt) attention threadgroup attends: four SIMD groups
-/// of eight matrix rows. Narrower passes use only the per-row kernel.
+/// Consecutive rows of one run a blocked (prompt) attention threadgroup attends. Narrower passes
+/// use only the per-row kernel.
 pub const ATTENTION_BLOCK_ROWS: u64 = 32;
-/// Threads per blocked attention threadgroup (one SIMD group per eight rows).
-pub const ATTENTION_BLOCK_THREADS: u64 = ATTENTION_BLOCK_ROWS / 8 * SIMD_LANES;
-/// F32 values of the key/value tile a blocked attention threadgroup stages (16 KiB): a tile
-/// covers `ATTENTION_TILE_VALUES / head_dim` positions.
-pub const ATTENTION_TILE_VALUES: u64 = 4096;
+/// Query heads of one row that one launch of the shared-heads attention computes together.
+pub const ATTENTION_HEAD_LINES: u32 = 8;
+/// Blocked attention loads this many positions of a KV page as one matrix, so it needs pages of a
+/// multiple of it.
+pub const ATTENTION_BLOCK_PAGE_STEP: u32 = 8;
 /// Head widths the blocked attention kernel is compiled for; other widths use the per-row kernel.
+/// Its threadgroup has one thread per head dimension (a SIMD group per 32).
 pub const ATTENTION_BLOCK_DIMS: [u32; 3] = [64, 128, 256];
 /// Granularity of the head-width mask that tells kernels which widths the blocked attention
 /// covers: bit `head_dim / ATTENTION_BLOCK_DIM_STEP` per compiled width.
@@ -76,6 +77,22 @@ pub const DELTA_TILE_ELEMS: u64 = 4096;
 pub const DELTA_TILE_V_WIDE: u64 = 32;
 /// Value columns per tile when `128 < key_dim <= 256` (`256 * 16 = 4096`).
 pub const DELTA_TILE_V_NARROW: u64 = 16;
+/// Prompt rows one step of the blocked delta rule covers.
+pub const DELTA_BLOCK_ROWS: u64 = 16;
+/// Value columns per threadgroup of the blocked delta rule: 32 for each of its four SIMD groups.
+pub const DELTA_BLOCK_COLUMNS: u64 = 128;
+/// Threads per threadgroup of the blocked delta rule.
+pub const DELTA_BLOCK_THREADS: u64 = DELTA_BLOCK_COLUMNS;
+/// F32 values of each of its three staging tiles: `DELTA_BLOCK_ROWS` rows of keys or of value
+/// columns. A key row longer than `DELTA_BLOCK_COLUMNS` halves the rows of a step.
+pub const DELTA_BLOCK_ELEMS: u64 = DELTA_BLOCK_ROWS * DELTA_BLOCK_COLUMNS;
+/// Key and value extents the blocked delta rule loads as whole tiles.
+pub const DELTA_BLOCK_KEY_STEP: u32 = 8;
+/// See [`DELTA_BLOCK_KEY_STEP`].
+pub const DELTA_BLOCK_VALUE_STEP: u32 = 32;
+/// Fewest rows per run the blocked delta rule takes; fewer advance the state row by row.
+pub const DELTA_BLOCK_MIN_ROWS: u32 = 4;
+const _: () = assert!(DELTA_BLOCK_ELEMS / DELTA_MAX_KEY_DIM >= 8);
 /// Maximum `float4` chunks cached in registers per thread for fast two-pass norms.
 pub const NORM_CACHE_VEC4: u64 = 8;
 /// Adjacent outputs one GEMV SIMD group computes.
@@ -107,6 +124,9 @@ const _: () = assert!(K_BLOCK_VALUES as usize == infer_ir::GROUPED_INT_SPAN);
 pub const MMA_OUTPUTS: u64 = 64;
 /// Token rows one matrix-unit projection threadgroup computes.
 pub const MMA_TOKENS: u64 = 32;
+/// Token rows of the taller tile that serves passes of more than [`MMA_TOKENS`] rows: each decoded
+/// weight multiplies twice as many tokens.
+pub const MMA_TALL_TOKENS: u64 = 2 * MMA_TOKENS;
 /// K values one matrix-unit projection step stages.
 pub const MMA_DEPTH: u64 = 32;
 /// Threads of a matrix-unit projection threadgroup (four SIMD groups).

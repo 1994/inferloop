@@ -51,16 +51,16 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
         speculation::resolve(
             selection
                 .num_speculative_tokens
-                .unwrap_or(SpeculativeTokens::Auto),
+                .unwrap_or(SpeculativeTokens::Depth(0)),
             selection.max_num_batched_tokens,
             &package,
         )
     };
-    // The explicit `--kv-cache-dtype`, else the package's declaration, else F32: Metal has no
+    // The explicit `--kv-cache-dtype`, else the package's declaration, else F16: Metal has no
     // BF16 KV for the model-dtype default CUDA takes. The backend rejects FP8 and BF16.
     let kv_cache = match selection.kv_cache_dtype {
         Some(explicit) => explicit,
-        None => package.declared_kv_cache()?.unwrap_or(KvCacheEncoding::F32),
+        None => package.declared_kv_cache()?.unwrap_or(KvCacheEncoding::F16),
     };
     let default_chunk = MetalBackend::default_prefill_chunk_tokens(&package.imported.model);
     Ok(SelectedBackend::Metal(Box::new(

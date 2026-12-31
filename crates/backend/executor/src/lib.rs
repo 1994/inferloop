@@ -17,7 +17,9 @@ mod speculation;
 #[cfg(test)]
 mod tests;
 
-pub use arena::{EncodingUndo, KvAllocation, StateArena, StateArenaConfig, allocate_kv};
+pub use arena::{
+    EncodingUndo, KvAllocation, StateArena, StateArenaConfig, allocate_kv, kv_block_layout,
+};
 pub use checkpoint::{
     CHECKPOINT_SIZE_LIMIT_FACTOR, Checkpoint, RestoredBlock, SavedSequence, capture_sequence,
     check_checkpoint_size, restore_sequence,
