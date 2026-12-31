@@ -2286,6 +2286,13 @@ pub struct RaggedConvBf16Buffers<'a> {
     pub batch_info: Buffer<'a, i32>,
 }
 
+/// Scratch for the chunked segments of a ragged batch, sized by [`RaggedDeltaPlan::chunk_scratch`].
+#[derive(Clone, Copy)]
+pub struct RaggedChunkScratch<'a> {
+    pub halves: Buffer<'a, Bf16>,
+    pub floats: Buffer<'a, f32>,
+}
+
 /// Operands of a ragged gated delta recurrence with F32 activations over per-slot state matrices.
 #[derive(Clone, Copy)]
 pub struct RaggedDeltaBuffers<'a> {
@@ -2299,6 +2306,8 @@ pub struct RaggedDeltaBuffers<'a> {
     pub header: Buffer<'a, i32>,
     pub row_meta: Buffer<'a, i32>,
     pub batch_info: Buffer<'a, i32>,
+    /// Scratch of the segments that run as chunks; without it, every row is walked.
+    pub chunks: Option<RaggedChunkScratch<'a>>,
 }
 
 /// Operands of a ragged gated delta recurrence with BF16 activations over per-slot state matrices.
@@ -2314,6 +2323,8 @@ pub struct RaggedDeltaBf16Buffers<'a> {
     pub header: Buffer<'a, i32>,
     pub row_meta: Buffer<'a, i32>,
     pub batch_info: Buffer<'a, i32>,
+    /// Scratch of the segments that run as chunks; without it, every row is walked.
+    pub chunks: Option<RaggedChunkScratch<'a>>,
 }
 
 /// Operands of the fused single-slot convolution verification with BF16 activations.

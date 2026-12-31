@@ -198,7 +198,7 @@ impl CudaExecutor {
         let captured = self
             .capture_ragged_with_retry(pool, baseline, envelope)
             .unwrap_or_else(|error| {
-                tracing::info!(target: "infer::executor", %error, "unified ragged graph capture unavailable");
+                tracing::warn!(target: "infer::executor", %error, "unified ragged graph capture unavailable");
                 None
             });
         let Some((config, program, remaining)) = captured else {

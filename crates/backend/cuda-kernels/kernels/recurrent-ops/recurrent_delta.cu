@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "common/reduce.cuh"
+#include "ragged_segments.cuh"
 #include "state_io.cuh"
 
 namespace {

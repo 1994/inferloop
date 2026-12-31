@@ -73,10 +73,10 @@ pub use kernels::{
     Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers, NormFp8RowBuffers,
     NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers, Nvfp4Inputs, PoolDeltaBf16Buffers,
     PoolDeltaBuffers, PreparedDeltaBf16Buffers, PreparedDeltaBuffers, ProductBf16Buffers,
-    ProductBuffers, Projection, REPLAY_CURSOR_FIELDS, RaggedConvBf16Buffers, RaggedConvBuffers,
-    RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent, RecurrentPool, ReplayBuffers,
-    ResidualProjectionBuffers, Rope, RopeBf16Buffers, RopeBuffers, RouteCompaction, Sampling,
-    SegmentBf16Input, SegmentInput, SegmentWeight, State, TreeConvCommit, TreeConvPlan,
+    ProductBuffers, Projection, REPLAY_CURSOR_FIELDS, RaggedChunkScratch, RaggedConvBf16Buffers,
+    RaggedConvBuffers, RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent, RecurrentPool,
+    ReplayBuffers, ResidualProjectionBuffers, Rope, RopeBf16Buffers, RopeBuffers, RouteCompaction,
+    Sampling, SegmentBf16Input, SegmentInput, SegmentWeight, State, TreeConvCommit, TreeConvPlan,
     TreeConvVerify, TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, WeightRef,
 };
 pub use plan::{
@@ -87,9 +87,9 @@ pub use plan::{
     GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
     MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout, NormPlan,
     NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
-    RaggedConvPlan, RaggedDeltaPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan, RouteTile,
-    RowNormPlan, RowsKernel, RowsPlan, SamplePlan, SortedRouteGeometry, SplitGemmPlan, SplitPlan,
-    THREE_ROWS, UnaryOp, hc_up_gate_columns_supported, moe_sorts_routes,
+    RaggedChunks, RaggedConvPlan, RaggedDeltaPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan,
+    RouteTile, RowNormPlan, RowsKernel, RowsPlan, SamplePlan, SortedRouteGeometry, SplitGemmPlan,
+    SplitPlan, THREE_ROWS, UnaryOp, hc_up_gate_columns_supported, moe_sorts_routes,
 };
 pub use ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PLE_CHANNEL_WORD, PLE_CONV_ROWS, PleGatherFormat,

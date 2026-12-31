@@ -213,10 +213,11 @@ __global__ void rec_delta_ragged(
     int rows,
     int slots,
     int max_segments,
-    int state_is_bf16) {
+    int state_is_bf16,
+    int chunked_segments) {
     rec_delta_ragged_impl(
         out, state, qkv, beta, alpha, decay, bias, header, row_meta, batch_info, kh, vh, key_run,
-        dim, rows, slots, max_segments, state_is_bf16);
+        dim, rows, slots, max_segments, state_is_bf16, chunked_segments);
 }
 
 __global__ void rec_delta_ragged_bf16(
@@ -237,10 +238,11 @@ __global__ void rec_delta_ragged_bf16(
     int rows,
     int slots,
     int max_segments,
-    int state_is_bf16) {
+    int state_is_bf16,
+    int chunked_segments) {
     rec_delta_ragged_impl(
         out, state, qkv, beta, alpha, decay, bias, header, row_meta, batch_info, kh, vh, key_run,
-        dim, rows, slots, max_segments, state_is_bf16);
+        dim, rows, slots, max_segments, state_is_bf16, chunked_segments);
 }
 
 }  // extern "C"

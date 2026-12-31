@@ -840,6 +840,10 @@ pub struct RaggedConvPlan {
 }
 
 /// Ragged gated delta recurrence over heterogeneous prefill, decode, and verify segments.
+///
+/// The batch descriptors must hold segments inside `rows` and `slots`, and the rows of a segment
+/// that runs as chunks (see [`Self::chunks`]) are active and at consecutive positions; only the
+/// kernel that walks rows skips a segment or a row that is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RaggedDeltaPlan {
     /// Number of key/query heads per row.
@@ -856,4 +860,56 @@ pub struct RaggedDeltaPlan {
     pub slots: usize,
     /// Upper bound on active segments dispatched in one static CUDA graph launch.
     pub max_segments: usize,
+}
+
+/// Head dimension of the chunked recurrence's tensor-core scan (`SCAN_MMA_DIM`).
+const CHUNK_DIM: usize = 128;
+/// Rows of one chunk (`MAX_CHUNK`).
+const CHUNK_ROWS: usize = 64;
+/// Rows up to which a segment stays on the kernel that walks its rows (`RAGGED_SERIAL_ROWS`).
+const SERIAL_ROWS: usize = 16;
+/// Most segments of one batch the chunked recurrence takes. Every graph launches blocks for all of
+/// them; a batch rarely holds more prompts, and the others stay on the kernel that walks rows.
+const MAX_CHUNKED_SEGMENTS: usize = 8;
+
+/// The part of a ragged batch that runs as chunks, like a prompt graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaggedChunks {
+    /// Segments that may take chunks.
+    pub segments: usize,
+    /// Rows of the scratch, where each segment occupies whole chunks.
+    pub lanes: usize,
+}
+
+impl RaggedDeltaPlan {
+    /// Which segments run as chunks: those longer than a few rows, when the head dimension has a
+    /// tensor-core scan. `None` when no segment of this batch can.
+    #[must_use]
+    pub fn chunks(&self) -> Option<RaggedChunks> {
+        let segments = MAX_CHUNKED_SEGMENTS
+            .min(self.max_segments)
+            .min(self.rows / (SERIAL_ROWS + 1));
+        // Each segment pads at most one chunk.
+        (self.dim == CHUNK_DIM && segments > 0).then_some(RaggedChunks {
+            segments,
+            lanes: (self.rows / CHUNK_ROWS + segments) * CHUNK_ROWS,
+        })
+    }
+
+    /// Elements of the BF16 and of the F32 scratch those chunks need; `None` without chunks or when
+    /// a size overflows.
+    #[must_use]
+    pub fn chunk_scratch(&self) -> Option<[usize; 2]> {
+        let RaggedChunks { lanes, .. } = self.chunks()?;
+        let heads = lanes.checked_mul(self.value_heads)?;
+        let halves = self
+            .key_heads
+            .checked_add(self.value_heads)?
+            .checked_mul(2 * CHUNK_DIM)?
+            .checked_mul(lanes)?
+            .checked_add(heads.checked_mul(CHUNK_ROWS)?)?;
+        let gates = self.rows.checked_mul(self.value_heads)?.checked_mul(2)?;
+        let floats = heads.checked_mul(CHUNK_DIM + 1)?.checked_add(gates)?;
+        Some([halves, floats])
+    }
 }
