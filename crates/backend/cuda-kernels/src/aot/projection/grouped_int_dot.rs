@@ -1,4 +1,4 @@
-//! Grouped-int projections of two to eight rows through the hand-written int8 dot-product kernel.
+//! Grouped-int projections of two to four rows through the hand-written int8 dot-product kernel.
 //!
 //! Zero `unsafe`: launches delegate to `aot::core_module::record_3d` over checked operand buffers.
 use super::super::core_module::record_3d;
@@ -7,7 +7,7 @@ use super::super::fatbin::{LoadedFatbin, MIN_SM75, embedded};
 use super::super::runtime::Argument;
 use crate::contract::buffer::Buffer;
 use crate::contract::grouped_int::{
-    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntWeight,
+    CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntKind as Kind, GroupedIntLayout, GroupedIntWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -23,16 +23,15 @@ const THREADS: u32 = 256;
 /// Output tiles one wide CTA covers, sharing each quantized span; a narrow CTA covers one tile
 /// with eight reduction splits instead.
 const WIDE_TILES: usize = 4;
-/// Activation rows of each compiled variant; a launch takes the smallest that holds its rows.
-const ROW_VARIANTS: [usize; 3] = [2, 4, 8];
+/// Activation rows of each compiled variant; a launch takes the smallest that holds its rows. The
+/// tensor cores run five rows as fast as sixteen, so there is no wider one.
+const ROW_VARIANTS: [usize; 2] = [2, 4];
 /// Alignment of the activation and term rows the kernel reads as `float4`.
 const VECTOR_BYTES: u64 = 16;
-/// Values per term group the two-high-bit entry reads.
-const HIGH_TWO_GROUP: usize = 16;
 /// Minimum wave ratio multiplying factor (`2`).
 const HALF_DIVISOR: usize = 2;
 /// Entry name prefixes, by packing and offset kind; the variants append `_r{rows}`.
-const ENTRIES: [(&str, Kind); 6] = [
+const ENTRIES: [(&str, Kind); Kind::COUNT] = [
     ("grouped_int_dot_nibble_zero", Kind::NibbleZero),
     ("grouped_int_dot_nibble_bias", Kind::NibbleBias),
     ("grouped_int_dot_high1_zero", Kind::HighOneZero),
@@ -47,37 +46,6 @@ pub(super) struct RowsShape {
     pub(super) rows: usize,
     pub(super) outputs: usize,
     pub(super) columns: usize,
-}
-
-/// The packing and offset kind of one compiled entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
-    NibbleZero,
-    NibbleBias,
-    HighOneZero,
-    HighOneBias,
-    HighTwoZero,
-    ByteZero,
-}
-
-impl Kind {
-    /// The entry for `format`, when one is compiled.
-    const fn of(format: GroupedIntFormat) -> Option<Self> {
-        let bias = matches!(format.offset(), CodeOffset::Bias);
-        match (CodePacking::of(format), bias) {
-            (CodePacking::Nibble, false) => Some(Self::NibbleZero),
-            (CodePacking::Nibble, true) => Some(Self::NibbleBias),
-            (CodePacking::NibbleHigh { high_bits: 1 }, false) => Some(Self::HighOneZero),
-            (CodePacking::NibbleHigh { high_bits: 1 }, true) => Some(Self::HighOneBias),
-            (CodePacking::NibbleHigh { high_bits: 2 }, false)
-                if format.group_values() == HIGH_TWO_GROUP =>
-            {
-                Some(Self::HighTwoZero)
-            }
-            (CodePacking::Byte, false) => Some(Self::ByteZero),
-            _ => None,
-        }
-    }
 }
 
 /// How many tiles one CTA of an entry covers.

@@ -1070,6 +1070,8 @@ fn verify_bf16_norm(device: &Device, rows: usize, dim: usize, gated: bool) {
                 let gate = gate_host[row * dim + col];
                 expected *= gate / (1.0 + (-gate).exp());
             }
+            // The output is stored in BF16, so the reference rounds like it.
+            let expected = bf16::from_f32(expected).to_f32();
             let actual = got[row * dim + col].to_f32();
             assert!(
                 (actual - expected).abs() <= 0.05,
@@ -1268,8 +1270,9 @@ fn fatbin_bf16_mlp_product_matches_reference() {
     let d_gate = device.upload(gate_host.clone()).expect("gate");
     let d_up = device.upload(up_host.clone()).expect("up");
     let d_out = device.zeros::<bf16>(LEN).expect("out");
+    let mlp = &kernels(0).mlp;
     run_graph(&device, |rec| {
-        kernels(0).mlp.product_bf16(
+        mlp.product_bf16(
             rec,
             ProductBf16Buffers {
                 out: d_out.bf16_buffer(),

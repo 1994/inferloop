@@ -47,15 +47,20 @@ GGML 的 Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K 走同一条路径，每个事�
 | GGML block 的位布局 | `infer_format::gguf::grouped::decode_span`（CPU 参考 `dequantize` 也走它） |
 | 设备布局（packing、tile、term 下标） | `infer_cuda_kernels::contract::{CodePacking, GroupedIntLayout}` |
 | CUDA host 打包 | `loading::GroupedIntTiled`（按 packing 分支，不按格式） |
-| CUDA kernel | `nibble` / `high` / `byte` 家族；group、zero point、高位数与行块高度是 const generic |
+| 设备上已编译的编码组合（packing × 零点或 bias × group） | `infer_cuda_kernels::contract::GroupedIntKind` |
+| CUDA kernel | 解码原语只在 `kernels/common/grouped_int.cuh`，按 `GroupedIntKind` 实例化，不按格式名分支 |
 
-每种格式解码为每值一个无符号 code 加每组一个 factor（和 bias）。4-bit code 两个一字节；5/6-bit 的低 4 位同样打包，高 1–2 位放在 nibble 之后的高位平面；8-bit 按字节存放。`GgufPackage` 只返回原始 block，由各后端自己打包，Metal 复用 `decode_span` 与 `GroupedIntFormat`。新增一个与现有 packing 兼容的格式只需：`GroupedIntFormat` 一个变体、`decode_span` 一个分支、后端声明一行。
+每种格式解码为每值一个无符号 code 加每组一个 factor（和 bias）。4-bit code 两个一字节；5/6-bit 的低 4 位同样打包，高 1–2 位放在 nibble 之后的高位平面；8-bit 按字节存放。
+
+CUDA 按激活行数选 kernel：单行走带宽型 GEMV，同一输入的多个投影（格式可以不同，可与 BF16 混排）合成一次启动；两到四行走 int8 点积；更多行走 BF16 张量核 tile，每个块把权重解码一次、供 16 / 32 / 64 行激活共用。没有编译对应组合的格式由通用行 kernel 执行。
+
+`GgufPackage` 只返回原始 block，由各后端自己打包，Metal 复用 `decode_span` 与 `GroupedIntFormat`。新增一个与现有 packing 兼容的格式只需：`GroupedIntFormat` 一个变体、`decode_span` 一个分支、后端声明一行。
 
 ## 17.3 低比特格式
 
 IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 是向量量化或查表格式：几个值共用一个码本索引。展开成“每值一个 code”会让模型体积膨胀数倍，因此：
 
-- **专家权重保留原始 GGML block**，由 kernel 直接解码；GGUF 的每专家输出 `*.scale` 绑定为专家视图的输出 scale，IR 与 CPU 参考按 `scale[e] * (W_e x)` 实现。
+- **专家权重保留原始 GGML block**，由 kernel 直接解码（重排成 tile 布局会让 Q4_K 专家从约 4.5 bpw 涨到约 6 bpw）。一两个 token 的批次每个 warp 算一个输出；更大的批次先按专家给路由排序，再用 BF16 张量核 tile 处理选中同一专家的 pair，每个 tile 只解码一次权重，gate、up 与 SiLU 在同一次启动里完成；选择规则在 `ExpertPlan::raw_form`；GGUF 的每专家输出 `*.scale` 绑定为专家视图的输出 scale，IR 与 CPU 参考按 `scale[e] * (W_e x)` 实现。
 - **dense 投影**中出现的少量此类张量走“解码 → 8-bit code”路径。
 - `decode_span` 仍为每种格式写一个分支，它是 CPU 参考与 dense 路径的唯一来源；码本表只在 `infer-ggml-tables` 定义一次，由 kernel-api 生成给 shader，不手抄第二份。
 
@@ -90,7 +95,7 @@ pub static ACME_MLX: MlxLayout = MlxLayout {
 
 KV 编码是运行时策略，与权重编码无关，不写进 `WeightEncoding` 或 GGUF 元数据：
 
-- `infer_ir::KvCacheEncoding`：`F32`、`F16`、`Bf16`、`Fp8E4m3`、`NvFp4`。选择顺序：`--kv-cache-dtype` > CUDA 按权重格式的默认（NVFP4 权重存 `NvFp4`，FP8 权重存 `Fp8E4m3`）> 包声明（checkpoint 的 `kv_cache_scheme`；GGUF 声明 F16）> 模型 dtype。包声明了后端存不了的编码时加载前报错。
+- `infer_ir::KvCacheEncoding`：`F32`、`F16`、`Bf16`、`Fp8E4m3`、`NvFp4`。选择顺序：`--kv-cache-dtype` > CUDA 按权重格式的默认（NVFP4 权重存 `NvFp4`，FP8 权重存 `Fp8E4m3`）> 包声明（checkpoint 的 `kv_cache_scheme`）> BF16。F16 不作为 CUDA 的默认，也不跟随 F16 checkpoint：16 位 KV 里只有 BF16 页有张量核 prompt kernel，且 attention 本就以 BF16 计算。包声明了后端存不了的编码时加载前报错。
 - 页字节、前缀与 checkpoint 身份都包含 KV 编码，不同编码之间不复用页。编码以 `StorageUnit`（若干元素占若干字节）计价：标量编码一元素一单位，NVFP4 一单位是 16 个值占 9 字节；`StateRecipe` 的 KV 区域按整单位计 extent，一行不能切开一个块。
 - CUDA 的 F16、FP8 与 NVFP4 共用同一条“窄 KV”通道（分页、slot 绑定、导出、前缀复制与预算），F16 使用单位 scale；Metal 存 F32 或 F16，以 F32 累加，checkpoint 以 F32 保存页，NVFP4 在 Metal 上报 Unsupported。
 - K、V 分别选择与 Q8_0 / Q4_0 块量化 KV 尚未实现。

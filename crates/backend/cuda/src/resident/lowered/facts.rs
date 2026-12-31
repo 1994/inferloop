@@ -6,7 +6,6 @@
 //! CUDA stream recording.
 use crate::AttentionProfile;
 use crate::RecurrentProfile;
-use crate::buffers::Matrix;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::launch::attention_mma::catalog::Variant;
@@ -18,6 +17,7 @@ use crate::resident::attention_lowering::{
     LaneAttentionState, Prepared as AttentionPrepared, prefill_candidates,
 };
 use crate::resident::dense_attention::{AttentionKind, DenseAttention};
+use crate::resident::fusion_batch::batched_shape;
 use crate::resident::launch_eligibility;
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::{self, MlpExtents, QuantKind};
@@ -73,6 +73,7 @@ pub(in crate::resident) struct KernelSupport {
     pub fp8_row_norm: bool,
     pub dense_segments: bool,
     pub packed_moe: bool,
+    pub raw_expert_tiles: bool,
     pub scatter_norm: bool,
     pub conv_verify_staged: bool,
     pub delta_verify_staged: bool,
@@ -95,6 +96,7 @@ impl KernelSupport {
             fp8_row_norm: kernels.norm.supports_fp8_row(),
             dense_segments: kernels.projection.supports_dense_segments(),
             packed_moe: kernels.moe.supports_packed_moe(),
+            raw_expert_tiles: kernels.moe.supports_raw_expert_tiles(),
             scatter_norm: kernels.stream_residual.supports_scatter_norm(),
             conv_verify_staged: kernels.recurrent.supports_conv_verify_staged(),
             delta_verify_staged: kernels.recurrent_pool.supports_delta_verify_staged(),
@@ -117,7 +119,6 @@ pub(in crate::resident) struct ProjectionFact {
     pub fp8_input: bool,
     pub has_compact_fp8_scale: bool,
     pub grouped_int_format: Option<GroupedIntFormat>,
-    pub grouped_int_has_biases: bool,
 }
 
 impl ProjectionFact {
@@ -317,8 +318,8 @@ impl ModelFacts {
         let (fusion_shape, fusion_tiling) =
             weights.fusion.as_ref().map_or((None, None), |fusion| {
                 (
-                    fusion.projection.dense().map(Matrix::shape),
-                    Some(fusion.tiling),
+                    batched_shape(&fusion.projection),
+                    fusion.projection.dense().map(|_| fusion.tiling),
                 )
             });
         Self {
@@ -362,9 +363,9 @@ fn projection_fact(
     id: TensorId,
 ) -> ProjectionFact {
     let shape = weight.shape();
-    let (grouped_int_format, grouped_int_has_biases) = match weight {
-        ProjectionWeight::GroupedInt { format, biases, .. } => (Some(*format), biases.is_some()),
-        _ => (None, false),
+    let grouped_int_format = match weight {
+        ProjectionWeight::GroupedInt { format, .. } => Some(*format),
+        _ => None,
     };
     ProjectionFact {
         format: Format::of(weight),
@@ -373,7 +374,6 @@ fn projection_fact(
         fp8_input: weights.fp8_inputs.contains(&id),
         has_compact_fp8_scale: matches!(weight, ProjectionWeight::Fp8Block(_, _, Some(_))),
         grouped_int_format,
-        grouped_int_has_biases,
     }
 }
 

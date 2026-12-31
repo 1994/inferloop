@@ -227,7 +227,6 @@ fn gated_mlp_facts(
                 fp8_input: false,
                 has_compact_fp8_scale: false,
                 grouped_int_format: None,
-                grouped_int_has_biases: false,
             },
         );
     }

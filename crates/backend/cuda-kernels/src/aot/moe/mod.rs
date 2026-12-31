@@ -2,6 +2,7 @@
 //! dense BF16, FP8 channel/block, and packed banks, `core-ops.fatbin` for routing and combine).
 mod packed;
 mod prompt;
+mod raw;
 
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
@@ -92,6 +93,10 @@ impl Moe for FatbinMoe {
                 Argument::I32(i32::from(plan.normalize)),
             ],
         )
+    }
+
+    fn supports_raw_expert_tiles(&self) -> bool {
+        packed::available(self.ordinal)
     }
 
     fn supports_packed_moe(&self) -> bool {

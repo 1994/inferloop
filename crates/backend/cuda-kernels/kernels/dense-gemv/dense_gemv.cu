@@ -6,18 +6,13 @@
 // output; CTAs never straddle segments, and each CTA takes its segment's storage:
 //
 // - BF16 `[rows_s, columns]`: one warp per output row walks the columns with 16-byte loads.
-// - Byte-coded groups in the 16-row tile-major layout of the grouped-int kernels (`CodePacking`
-//   and `GroupedIntLayout` in infer-cuda-kernels): per tile and 256-value span, code byte
-//   `value * 16 + row`, then one F32 factor per 32-value group at
-//   `(tile_span * 8 + group) * 16 + row`; a value is `factor * (code - zero)`. One warp per tile:
-//   lane l takes value `32 j + l` of every group j, so one 16-byte load holds that value for all
-//   16 rows, and a transposing shuffle tree reduces the 16 row sums.
+// - Grouped-integer codes in the 16-row tile-major layout (`CodePacking` and `GroupedIntLayout`
+//   in infer-cuda-kernels), in any mix of formats: see `gemv_grouped.cuh`.
 //
 // `SPLIT` warps share one row (or tile) when a launch has too few to fill the device; their
 // partial sums add in a fixed order through shared memory.
 //
-// Numeric contract: F32 activations; BF16 weights widen exactly, codes decode exactly to
-// `code - zero`; F32 fused multiply-adds in a fixed per-lane order, then a fixed shuffle tree and
+// Numeric contract: F32 activations; BF16 weights widen exactly, F32 fused multiply-adds in a fixed per-lane order, then a fixed shuffle tree and
 // split order. Reference plus tolerance against the tile GEMVs, whose reduction orders differ.
 //
 // Requirements, checked by the host: columns a multiple of 8 (256 with a coded segment), coded
@@ -30,6 +25,7 @@
 #include <cstdint>
 #include "common/activation.cuh"
 #include "common/convert.cuh"
+#include "common/grouped_int.cuh"
 #include "common/math.cuh"
 #include "common/mma.cuh"
 #include "common/pdl.cuh"
@@ -52,6 +48,7 @@ using infer_cuda::store_act;
 #include "gemv_mma.cuh"
 #include "gemv_hc_mma.cuh"
 #include "gemv_entries_fp32.cuh"
+#include "gemv_grouped.cuh"
 #include "gemv_entries_bf16.cuh"
 #include "lmhead_int8.cuh"
 #include "draft_top.cuh"

@@ -7,7 +7,8 @@ use super::super::driver::Function;
 use super::super::runtime::{
     Allocation, Argument, DType, Device, Graph, bf16, f4e2m1fnx2, f8e4m3fn, f16,
 };
-use super::{dense_gemv, grouped_int_dot};
+use super::grouped_int_dot::RowsShape;
+use super::{dense_gemv, grouped_int_dot, grouped_int_tile};
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
@@ -37,7 +38,7 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 41] = [
+const DENSE_ENTRIES: [&str; 59] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -79,6 +80,24 @@ const DENSE_ENTRIES: [&str; 41] = [
     "proj_dense_f32",
     "proj_dense_f16",
     "proj_grouped_int",
+    "proj_grouped_mma_nibble_zero_m16",
+    "proj_grouped_mma_nibble_zero_m32",
+    "proj_grouped_mma_nibble_zero_m64",
+    "proj_grouped_mma_nibble_bias_m16",
+    "proj_grouped_mma_nibble_bias_m32",
+    "proj_grouped_mma_nibble_bias_m64",
+    "proj_grouped_mma_high1_zero_m16",
+    "proj_grouped_mma_high1_zero_m32",
+    "proj_grouped_mma_high1_zero_m64",
+    "proj_grouped_mma_high1_bias_m16",
+    "proj_grouped_mma_high1_bias_m32",
+    "proj_grouped_mma_high1_bias_m64",
+    "proj_grouped_mma_high2_zero_m16",
+    "proj_grouped_mma_high2_zero_m32",
+    "proj_grouped_mma_high2_zero_m64",
+    "proj_grouped_mma_byte_zero_m16",
+    "proj_grouped_mma_byte_zero_m32",
+    "proj_grouped_mma_byte_zero_m64",
 ];
 
 const FP8_ROWS_MIN: usize = 2;
@@ -317,8 +336,6 @@ const LAST_ROW_COUNT_OFFSET: usize = 1;
 const PACKING_NIBBLE: i32 = 0;
 const PACKING_HIGH: i32 = 1;
 const PACKING_BYTE: i32 = 2;
-const MIN_GROUPED_DOT_ROWS: usize = 2;
-const MAX_GROUPED_DOT_ROWS: usize = 8;
 const VECTOR_BYTES: u64 = 16;
 const ROTARY_AXES: usize = 3;
 const METADATA_FIELDS: usize = 4;
@@ -615,14 +632,48 @@ fn launch_nvfp4_w4a32(
     )
 }
 
-fn launch_grouped_int_general(
+/// Project through the kernels that decode a weight tile in the CTA, or through the general
+/// kernel for the formats and alignments they do not take.
+fn launch_grouped_int(
     ordinal: usize,
     recording: &Recording<'_>,
-    (rows, outputs, columns): (usize, usize, usize),
+    shape: RowsShape,
     out: Buffer<'_, f32>,
     x: Buffer<'_, f32>,
     weight: GroupedIntWeight<'_>,
 ) -> Result<()> {
+    if shape.rows == 1 {
+        let segment = DenseSegment {
+            weight: SegmentWeight::Coded(weight),
+            out: out.slice(0..shape.outputs)?,
+        };
+        let input = SegmentInput::raw(x.slice(0..shape.columns)?);
+        if SegmentWeight::takes(weight.format, shape.outputs, shape.columns)
+            && dense_gemv::project(ordinal, recording, input, &[segment])?
+        {
+            return Ok(());
+        }
+    }
+    if grouped_int_tile::takes(shape, x, &weight) {
+        let entries = proj_module(ordinal)?;
+        return grouped_int_tile::project(recording, shape, out, x, weight, &entries);
+    }
+    launch_grouped_int_general(ordinal, recording, shape, out, x, weight)
+}
+
+fn launch_grouped_int_general(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    shape: RowsShape,
+    out: Buffer<'_, f32>,
+    x: Buffer<'_, f32>,
+    weight: GroupedIntWeight<'_>,
+) -> Result<()> {
+    let RowsShape {
+        rows,
+        outputs,
+        columns,
+    } = shape;
     if rows == 0 {
         return Err(Error::unsupported("grouped-int projection over zero rows"));
     }
@@ -1596,25 +1647,15 @@ impl Projection for FatbinProjection {
                     && w.factors.address().is_multiple_of(VECTOR_BYTES)
                     && w.biases
                         .is_none_or(|b| b.address().is_multiple_of(VECTOR_BYTES));
-                if (MIN_GROUPED_DOT_ROWS..=MAX_GROUPED_DOT_ROWS).contains(&rows)
-                    && aligned
-                    && grouped_int_dot::available(self.ordinal, w.format, rows)?
-                {
-                    let shape = grouped_int_dot::RowsShape {
-                        rows,
-                        outputs,
-                        columns,
-                    };
+                let shape = RowsShape {
+                    rows,
+                    outputs,
+                    columns,
+                };
+                if aligned && grouped_int_dot::available(self.ordinal, w.format, rows)? {
                     return grouped_int_dot::project(self.ordinal, recording, shape, out, x, w);
                 }
-                launch_grouped_int_general(
-                    self.ordinal,
-                    recording,
-                    (rows, outputs, columns),
-                    out,
-                    x,
-                    w,
-                )
+                launch_grouped_int(self.ordinal, recording, shape, out, x, w)
             }
         }
     }
@@ -1692,14 +1733,12 @@ impl Projection for FatbinProjection {
                 weight.format.label()
             )));
         }
-        launch_grouped_int_general(
-            self.ordinal,
-            recording,
-            (1, out.len(), plan.columns),
-            out,
-            x,
-            weight,
-        )
+        let shape = RowsShape {
+            rows: 1,
+            outputs: out.len(),
+            columns: plan.columns,
+        };
+        launch_grouped_int(self.ordinal, recording, shape, out, x, weight)
     }
 
     fn supports_dense_segments(&self) -> bool {

@@ -75,9 +75,11 @@ fn launch_drafted(
         vocabulary,
         offset,
     };
+    // The first use loads the modules, which synchronizes and so cannot happen while capturing.
+    let kernels = kernels(0);
     let graph = device
         .capture(|recording| {
-            kernels(0).sampling.sample_rows(
+            kernels.sampling.sample_rows(
                 recording,
                 &plan,
                 (d_params.buffer(), d_drafts.buffer()),

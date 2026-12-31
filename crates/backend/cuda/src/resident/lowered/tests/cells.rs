@@ -338,7 +338,6 @@ fn projection_fixture() -> Result<(DataflowGraph, ModelFacts)> {
             fp8_input: false,
             has_compact_fp8_scale: false,
             grouped_int_format: Some(GroupedIntFormat::Q4K),
-            grouped_int_has_biases: false,
         },
     );
     model

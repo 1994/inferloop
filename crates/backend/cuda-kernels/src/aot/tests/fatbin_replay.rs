@@ -150,6 +150,8 @@ fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
 }
 
 fn run(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<bool>) {
+    // The first use loads the modules, which synchronizes and so cannot happen while capturing.
+    let _loaded = kernels(0);
     let mut recorded = false;
     let graph = device
         .capture(|scope| {

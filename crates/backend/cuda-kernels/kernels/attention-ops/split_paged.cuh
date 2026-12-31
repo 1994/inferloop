@@ -256,6 +256,103 @@ __device__ __forceinline__ void split_partial_impl(
     }
 }
 
+// The merge of a four-warp CTA over `E` columns per lane: the warps share the parts, and every
+// lane requests eight parts' rows at once, so the merge waits for memory a few times in all
+// instead of once per part.
+template <int E, typename ActT>
+__device__ __forceinline__ void merge_split_wide(
+    ActT* __restrict__ out,
+    const float* __restrict__ numerator,
+    const float* __restrict__ maxima,
+    const float* __restrict__ sums,
+    int64_t out_base,
+    int64_t p_base,
+    int64_t p_stride,
+    int parts) {
+    constexpr int DIM = E * WARP_SIZE;
+    constexpr int WARPS = FAST_SPLIT_WARPS;
+    constexpr int LANE_PARTS = MERGE_PARTS_SMEM / WARP_SIZE;
+    constexpr int STEP = 8;
+    const int warp = static_cast<int>(threadIdx.x) / WARP_SIZE;
+    const int lane = static_cast<int>(threadIdx.x) & (WARP_SIZE - 1);
+    __shared__ float s_w[MERGE_PARTS_SMEM];
+    __shared__ float s_acc[WARPS][E][WARP_SIZE];
+    if (warp == 0) {
+        float maximum[LANE_PARTS];
+        float sum[LANE_PARTS];
+        float max_m = MASKED_SCORE;
+#pragma unroll
+        for (int i = 0; i < LANE_PARTS; ++i) {
+            const int s = i * WARP_SIZE + lane;
+            maximum[i] = s < parts ? maxima[p_base + s * p_stride] : MASKED_SCORE;
+            sum[i] = s < parts ? sums[p_base + s * p_stride] : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < LANE_PARTS; ++i) {
+            max_m = fmaxf(max_m, maximum[i]);
+        }
+        max_m = warp_max(max_m);
+        float total = 0.0f;
+#pragma unroll
+        for (int i = 0; i < LANE_PARTS; ++i) {
+            maximum[i] = fast_exp2f((maximum[i] - max_m) * LOG2E);
+            total += sum[i] * maximum[i];
+        }
+        const float inverse = 1.0f / fmaxf(warp_sum(total), 1.0e-20f);
+#pragma unroll
+        for (int i = 0; i < LANE_PARTS; ++i) {
+            s_w[i * WARP_SIZE + lane] = maximum[i] * inverse;
+        }
+    }
+    __syncthreads();
+    float acc[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        acc[e] = 0.0f;
+    }
+    const float4* rows = reinterpret_cast<const float4*>(numerator);
+    for (int first = warp; first < parts; first += STEP * WARPS) {
+        float4 part[STEP][E / 4];
+#pragma unroll
+        for (int i = 0; i < STEP; ++i) {
+            const int s = first + i * WARPS;
+            const int64_t at = ((p_base + s * p_stride) * DIM + lane * E) / 4;
+#pragma unroll
+            for (int e = 0; e < E / 4; ++e) {
+                part[i][e] = s < parts ? rows[at + e] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < STEP; ++i) {
+            const int s = first + i * WARPS;
+            const float w = s < parts ? s_w[s] : 0.0f;
+#pragma unroll
+            for (int e = 0; e < E / 4; ++e) {
+                acc[4 * e] = fmaf(part[i][e].x, w, acc[4 * e]);
+                acc[4 * e + 1] = fmaf(part[i][e].y, w, acc[4 * e + 1]);
+                acc[4 * e + 2] = fmaf(part[i][e].z, w, acc[4 * e + 2]);
+                acc[4 * e + 3] = fmaf(part[i][e].w, w, acc[4 * e + 3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        s_acc[warp][e][lane] = acc[e];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                sum += s_acc[w][e][lane];
+            }
+            store_act(out + out_base + lane * E + e, sum);
+        }
+    }
+}
+
 template <typename ActT>
 __device__ __forceinline__ void merge_split_partials(
     ActT* __restrict__ out,
@@ -271,6 +368,16 @@ __device__ __forceinline__ void merge_split_partials(
     const int nthreads = static_cast<int>(blockDim.x);
     const int warp_id = tid / WARP_SIZE;
     const int lane = tid & (WARP_SIZE - 1);
+    if (nthreads == FAST_SPLIT_WARPS * WARP_SIZE && parts <= MERGE_PARTS_SMEM) {
+        if (dim == 256) {
+            merge_split_wide<8>(out, numerator, maxima, sums, out_base, p_base, p_stride, parts);
+            return;
+        }
+        if (dim == 128) {
+            merge_split_wide<4>(out, numerator, maxima, sums, out_base, p_base, p_stride, parts);
+            return;
+        }
+    }
 
     __shared__ float s_w[MERGE_PARTS_SMEM];
     __shared__ float s_max_m;

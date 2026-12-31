@@ -1,7 +1,5 @@
 //! Geometry passed to a kernel launch; owns no device handles.
 
-use infer_ir::GroupedIntFormat;
-
 /// Maximum head dimension supported by the fused warp RMS norm + `RoPE` kernel.
 pub const NORM_ROPE_MAX_HEAD_DIM: usize = 256;
 
@@ -203,20 +201,6 @@ pub const fn moe_sorts_routes(pairs: usize, experts: usize) -> bool {
         EXPERT_MAJOR_ROWS
     };
     pairs >= floor
-}
-
-/// Whether `format` has fused decode `expert_swiglu_*` and `expert_down_combine_*` kernels.
-#[must_use]
-pub const fn moe_raw_fused_format(format: GroupedIntFormat) -> bool {
-    matches!(
-        format,
-        GroupedIntFormat::Q8_0
-            | GroupedIntFormat::Q4K
-            | GroupedIntFormat::Q5K
-            | GroupedIntFormat::Q6K
-            | GroupedIntFormat::Iq4Nl
-            | GroupedIntFormat::Iq4Xs
-    )
 }
 
 /// Top-scoring expert selection.
@@ -522,7 +506,8 @@ pub struct SamplePlan {
 pub enum RowsKernel {
     /// Scalar row reductions, for few rows against a wide output.
     Small,
-    /// The grouped-integer GEMV for one row, else 32 activation rows per decoded weight tile.
+    /// Grouped-integer weights: the GEMV for one row, the int8 dot product for a few, else
+    /// tensor-core tiles that decode a weight once for all their activation rows.
     GroupedInt,
     /// Tensor-core products over tiles of the output and reduction.
     Tiled {

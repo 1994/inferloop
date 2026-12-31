@@ -491,7 +491,7 @@ pub const PROJECTION_GROUPED_INT_GEMV: KernelCell = KernelCell::new(
     CellId::new("projection.grouped_int.gemv"),
     CellFamily::PROJECTION,
     KernelFramework::Aot,
-    "grouped_int_gemv",
+    "dense_gemv_grouped_s8",
     cuda(CudaCellRequirements::portable(FATBIN_SM75, CUDA_11_8)),
 )
 .serves(DECODE, GROUPED_INT)
@@ -505,7 +505,7 @@ pub const PROJECTION_GROUPED_INT_ROWS: KernelCell = KernelCell::new(
     CellId::new("projection.grouped_int.rows"),
     CellFamily::PROJECTION,
     KernelFramework::Aot,
-    "proj_grouped_int (batched rows)",
+    "grouped_int_dot / proj_grouped_int_mma (batched rows)",
     cuda(CudaCellRequirements::portable(FATBIN_SM75, CUDA_11_8)),
 )
 .serves(PREFILL_OR_DECODE, GROUPED_INT);

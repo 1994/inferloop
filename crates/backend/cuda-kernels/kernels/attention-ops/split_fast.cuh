@@ -3,6 +3,17 @@
 
 namespace  {
 
+// Units `[x, y)` of `UNIT` positions that part `split` of `parts` attends in `[start, pos]`.
+template <int UNIT>
+__device__ __forceinline__ int2 split_unit_range(int start, int pos, int parts, int split) {
+    if (pos < 0) return make_int2(0, 0);
+    const int lowest = start / UNIT;
+    const int end = pos / UNIT + 1;
+    const int count = (end - lowest + parts - 1) / parts;
+    const int first = lowest + split * count;
+    return make_int2(first, min(end, first + count));
+}
+
 template <int FMT, int GROUP, int DIM, typename ActT = float>
 __device__ __forceinline__ void split_partial_fast_impl(
     float* __restrict__ numerator,
@@ -27,6 +38,9 @@ __device__ __forceinline__ void split_partial_fast_impl(
     int row_offset) {
     constexpr int E = DIM / WARP_SIZE;
     constexpr int TILE_T = (DIM == 128) ? FAST_SPLIT_TILE : 2;
+    // Requesting a tile's values with its keys saves a memory round trip per tile; the narrower
+    // heads' four resident CTAs do not have the registers for both.
+    constexpr bool VALUES_WITH_KEYS = DIM == 256;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid / WARP_SIZE;
     const int thread_lane = tid & (WARP_SIZE - 1);
@@ -38,15 +52,10 @@ __device__ __forceinline__ void split_partial_fast_impl(
 
     const int pos = metadata[2];
     const int start = (window > 0 && pos + 1 > window) ? (pos + 1 - window) : 0;
-    int first_blk = 0;
-    int last_blk = 0;
-    if (pos >= 0) {
-        const int lowest = start / block_size;
-        const int end = pos / block_size + 1;
-        const int block_count = (end - lowest + parts - 1) / parts;
-        first_blk = lowest + split * block_count;
-        last_blk = min(end, first_blk + block_count);
-    }
+    // The parts divide the window by units of one tile per warp rather than by KV blocks, so a
+    // short context still spreads over every part. `block_size` is a multiple of `UNIT`.
+    constexpr int UNIT = FAST_SPLIT_WARPS * TILE_T;
+    const int2 units = split_unit_range<UNIT>(start, pos, parts, split);
 
     auto p_idx_for = [=](int g) -> int64_t {
         if (row_stride <= 1) {
@@ -55,7 +64,7 @@ __device__ __forceinline__ void split_partial_fast_impl(
         return (static_cast<int64_t>(kv) * parts + split) * row_stride + (row_offset + g);
     };
 
-    if (pos < 0 || first_blk >= last_blk) {
+    if (pos < 0 || units.x >= units.y) {
         if (warp_id == 0) {
 #pragma unroll
             for (int g = 0; g < GROUP; ++g) {
@@ -112,98 +121,100 @@ __device__ __forceinline__ void split_partial_fast_impl(
         sum_exp[g] = 0.0f;
     }
 
-    for (int blk = first_blk; blk < last_blk; ++blk) {
-        const int phys = table[blk];
-        const int k_beg = max(start, blk * block_size);
-        const int k_end = min(pos, (blk + 1) * block_size - 1);
-        const int b_len = k_end - k_beg + 1;
-        const int base_row = phys * block_size + (k_beg - blk * block_size);
-        const int64_t kv_blk_base = (static_cast<int64_t>(kv) * capacity + base_row) * DIM + thread_lane * E;
-        for (int t_blk = 0; t_blk < b_len; t_blk += FAST_SPLIT_WARPS * TILE_T) {
-            const int t0 = t_blk + warp_id * TILE_T;
-            if (t0 + TILE_T <= b_len) {
-                float scores[GROUP][TILE_T];
-                {
-                    float kv_buf[TILE_T][E];
+    int blk = -1;
+    int64_t blk_base = 0;
+    for (int unit = units.x; unit < units.y; ++unit) {
+        const int row = unit * UNIT;
+        if (row / block_size != blk) {
+            blk = row / block_size;
+            blk_base = (static_cast<int64_t>(kv) * capacity + table[blk] * block_size) * DIM + thread_lane * E;
+        }
+        const int64_t row_base = blk_base - static_cast<int64_t>(blk) * block_size * DIM;
+        const int t0 = row + warp_id * TILE_T;
+        if (t0 >= start && t0 + TILE_T <= pos + 1) {
+            float scores[GROUP][TILE_T];
+            float v_buf[TILE_T][E];
+            const auto load_values = [&] {
+#pragma unroll
+                for (int t = 0; t < TILE_T; ++t) {
+                    kv_load_vec_t<FMT, E>(values, row_base + static_cast<int64_t>(t0 + t) * DIM, DIM, v_buf[t]);
+                }
+            };
+            {
+                float kv_buf[TILE_T][E];
+#pragma unroll
+                for (int t = 0; t < TILE_T; ++t) {
+                    kv_load_vec_t<FMT, E>(keys, row_base + static_cast<int64_t>(t0 + t) * DIM, DIM, kv_buf[t]);
+                }
+                if constexpr (VALUES_WITH_KEYS) load_values();
+#pragma unroll
+                for (int g = 0; g < GROUP; ++g) {
 #pragma unroll
                     for (int t = 0; t < TILE_T; ++t) {
-                        kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, DIM, kv_buf[t]);
-                    }
-#pragma unroll
-                    for (int g = 0; g < GROUP; ++g) {
-#pragma unroll
-                        for (int t = 0; t < TILE_T; ++t) {
-                            float dot = 0.0f;
-#pragma unroll
-                            for (int e = 0; e < E; ++e) {
-                                dot = fmaf(q_reg[g][e], kv_buf[t][e], dot);
-                            }
-                            scores[g][t] = warp_sum(dot);
-                        }
-                    }
-                }
-                {
-                    float kv_buf[TILE_T][E];
-#pragma unroll
-                    for (int t = 0; t < TILE_T; ++t) {
-                        kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, DIM, kv_buf[t]);
-                    }
-#pragma unroll
-                    for (int g = 0; g < GROUP; ++g) {
-                        float tmax = max_score[g];
-#pragma unroll
-                        for (int t = 0; t < TILE_T; ++t) {
-                            tmax = fmaxf(tmax, scores[g][t]);
-                        }
-                        const float rescale = (sum_exp[g] > 0.0f) ? fast_exp2f(max_score[g] - tmax) : 0.0f;
-                        float w[TILE_T];
-                        float wsum = sum_exp[g] * rescale;
-#pragma unroll
-                        for (int t = 0; t < TILE_T; ++t) {
-                            w[t] = fast_exp2f(scores[g][t] - tmax);
-                            wsum += w[t];
-                        }
-#pragma unroll
-                        for (int e = 0; e < E; ++e) {
-                            float a = acc[g][e] * rescale;
-#pragma unroll
-                            for (int t = 0; t < TILE_T; ++t) {
-                                a = fmaf(w[t], kv_buf[t][e], a);
-                            }
-                            acc[g][e] = a;
-                        }
-                        max_score[g] = tmax;
-                        sum_exp[g] = wsum;
-                    }
-                }
-            } else {
-                for (int t = t0; t < b_len; ++t) {
-                    float k_vec[E];
-                    kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t) * DIM, DIM, k_vec);
-                    float s_vec[GROUP];
-#pragma unroll
-                    for (int g = 0; g < GROUP; ++g) {
                         float dot = 0.0f;
 #pragma unroll
                         for (int e = 0; e < E; ++e) {
-                            dot = fmaf(q_reg[g][e], k_vec[e], dot);
+                            dot = fmaf(q_reg[g][e], kv_buf[t][e], dot);
                         }
-                        s_vec[g] = warp_sum(dot);
+                        scores[g][t] = warp_sum(dot);
                     }
-                    float v_vec[E];
-                    kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t) * DIM, DIM, v_vec);
+                }
+            }
+            if constexpr (!VALUES_WITH_KEYS) load_values();
 #pragma unroll
-                    for (int g = 0; g < GROUP; ++g) {
-                        const float next_max = fmaxf(max_score[g], s_vec[g]);
-                        const float rescale = (sum_exp[g] > 0.0f) ? fast_exp2f(max_score[g] - next_max) : 0.0f;
-                        const float weight = fast_exp2f(s_vec[g] - next_max);
-                        sum_exp[g] = sum_exp[g] * rescale + weight;
+            for (int g = 0; g < GROUP; ++g) {
+                float tmax = max_score[g];
 #pragma unroll
-                        for (int e = 0; e < E; ++e) {
-                            acc[g][e] = fmaf(weight, v_vec[e], acc[g][e] * rescale);
-                        }
-                        max_score[g] = next_max;
+                for (int t = 0; t < TILE_T; ++t) {
+                    tmax = fmaxf(tmax, scores[g][t]);
+                }
+                const float rescale = (sum_exp[g] > 0.0f) ? fast_exp2f(max_score[g] - tmax) : 0.0f;
+                float w[TILE_T];
+                float wsum = sum_exp[g] * rescale;
+#pragma unroll
+                for (int t = 0; t < TILE_T; ++t) {
+                    w[t] = fast_exp2f(scores[g][t] - tmax);
+                    wsum += w[t];
+                }
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    float a = acc[g][e] * rescale;
+#pragma unroll
+                    for (int t = 0; t < TILE_T; ++t) {
+                        a = fmaf(w[t], v_buf[t][e], a);
                     }
+                    acc[g][e] = a;
+                }
+                max_score[g] = tmax;
+                sum_exp[g] = wsum;
+            }
+        } else {
+            for (int t = max(t0, start); t < min(t0 + TILE_T, pos + 1); ++t) {
+                float k_vec[E];
+                kv_load_vec_t<FMT, E>(keys, row_base + static_cast<int64_t>(t) * DIM, DIM, k_vec);
+                float s_vec[GROUP];
+#pragma unroll
+                for (int g = 0; g < GROUP; ++g) {
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < E; ++e) {
+                        dot = fmaf(q_reg[g][e], k_vec[e], dot);
+                    }
+                    s_vec[g] = warp_sum(dot);
+                }
+                float v_vec[E];
+                kv_load_vec_t<FMT, E>(values, row_base + static_cast<int64_t>(t) * DIM, DIM, v_vec);
+#pragma unroll
+                for (int g = 0; g < GROUP; ++g) {
+                    const float next_max = fmaxf(max_score[g], s_vec[g]);
+                    const float rescale = (sum_exp[g] > 0.0f) ? fast_exp2f(max_score[g] - next_max) : 0.0f;
+                    const float weight = fast_exp2f(s_vec[g] - next_max);
+                    sum_exp[g] = sum_exp[g] * rescale + weight;
+#pragma unroll
+                    for (int e = 0; e < E; ++e) {
+                        acc[g][e] = fmaf(weight, v_vec[e], acc[g][e] * rescale);
+                    }
+                    max_score[g] = next_max;
                 }
             }
         }

@@ -1238,8 +1238,9 @@ fn the_draft_walk_draws_from_the_softmax_of_its_scores() {
     let d_support = device
         .upload(vec![bits(0.5); rows * 2 * TOP_K])
         .expect("support");
+    let draft = &kernels(0).draft;
     run_graph(&device, |rec| {
-        kernels(0).draft.walk(
+        draft.walk(
             rec,
             DraftWalk {
                 tokens: d_tokens.buffer(),

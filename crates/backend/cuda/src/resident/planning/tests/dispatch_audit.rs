@@ -141,7 +141,6 @@ fn proj_fact(
         fp8_input: false,
         has_compact_fp8_scale,
         grouped_int_format,
-        grouped_int_has_biases: false,
     }
 }
 

@@ -5,23 +5,24 @@ use crate::kernel_source::runtime::{Allocation, DType, bf16};
 
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    DenseSegment, GroupedIntWeight, InputNorm, SegmentInput, SegmentWeight,
+    CodePacking, DenseSegment, GroupedIntLayout, GroupedIntWeight, InputNorm, RowsKernel, RowsPlan,
+    SegmentInput, SegmentWeight, WeightRef,
 };
-use infer_ir::GroupedIntFormat;
+use infer_ir::{CodeOffset, GroupedIntFormat};
 
 /// Storage of one test segment and its rows.
 #[derive(Clone, Copy)]
 enum Kind {
     Bf16(usize),
-    Coded(usize),
+    Coded(GroupedIntFormat, usize),
 }
 
 /// Input columns and segments of every case: the six Inkling 2 attention projections of one
 /// input in BF16 (8600 rows, past one wave of one-warp CTAs), the same mixed as its `Q8_0`
 /// file stores them (the 24-row sink stays BF16), single launches that take one and two warps
-/// per row, a lone coded tile split across four warps, ragged tiny segments over a short row,
-/// and a long row.
-const CASES: [(usize, &[Kind]); 7] = [
+/// per row, a lone coded tile over fewer spans than warps, ragged tiny segments over a short row,
+/// a long row, and every packing and offset in one launch.
+const CASES: [(usize, &[Kind]); 9] = [
     (
         2304,
         &[
@@ -36,31 +37,68 @@ const CASES: [(usize, &[Kind]); 7] = [
     (
         2304,
         &[
-            Kind::Coded(3072),
-            Kind::Coded(384),
+            Kind::Coded(GroupedIntFormat::Q8_0, 3072),
+            Kind::Coded(GroupedIntFormat::Q8_0, 384),
             Kind::Bf16(24),
-            Kind::Coded(3072),
-            Kind::Coded(1024),
-            Kind::Coded(1024),
+            Kind::Coded(GroupedIntFormat::Q8_0, 3072),
+            Kind::Coded(GroupedIntFormat::Q8_0, 1024),
+            Kind::Coded(GroupedIntFormat::Q8_0, 1024),
         ],
     ),
     (2304, &[Kind::Bf16(3072)]),
     (2304, &[Kind::Bf16(1024)]),
-    (512, &[Kind::Coded(16)]),
+    (512, &[Kind::Coded(GroupedIntFormat::Q8_0, 16)]),
     (64, &[Kind::Bf16(5), Kind::Bf16(1), Kind::Bf16(37)]),
-    (4608, &[Kind::Bf16(64), Kind::Coded(32)]),
+    (
+        4608,
+        &[Kind::Bf16(64), Kind::Coded(GroupedIntFormat::Q8_0, 32)],
+    ),
+    (2304, &EVERY_KIND),
+    (256, &EVERY_KIND),
 ];
+/// One segment of every packing and offset the kernels are compiled for, and a BF16 one between.
+const EVERY_KIND: [Kind; 8] = [
+    Kind::Coded(GroupedIntFormat::Q4_0, 48),
+    Kind::Coded(GroupedIntFormat::Q4K, 1024),
+    Kind::Coded(GroupedIntFormat::Q5_0, 16),
+    Kind::Bf16(24),
+    Kind::Coded(GroupedIntFormat::Q5K, 384),
+    Kind::Coded(GroupedIntFormat::Q6K, 2048),
+    Kind::Coded(GroupedIntFormat::Q8_0, 80),
+    Kind::Coded(GroupedIntFormat::Q4_1, 32),
+];
+/// Rows of the multi-row cases: full and partial tiles of each tensor-core launch.
+const TILE_BATCHES: [usize; 7] = [5, 8, 16, 33, 64, 100, 256];
+/// BF16 activations and tensor-core accumulation against F64 over the same rounded weights.
+const TILE_TOLERANCE: f64 = 1e-4;
 /// F32 accumulation against F64: relative to the largest output, floored at one.
 const TOLERANCE: f64 = 1e-5;
 /// Rows of one coded tile, values of one span and of one factor group.
 const TILE_ROWS: usize = 16;
 const SPAN: usize = 256;
-const GROUP: usize = 32;
-/// The `Q8_0` zero point.
-const ZERO: f64 = 128.0;
+/// Values a nibble byte column pairs, and the low half of them.
+const NIBBLE_GROUP: usize = 64;
+const NIBBLE_HALF: usize = 32;
+const NIBBLE_BITS: usize = 4;
 
-/// Uploaded codes and factors of a coded segment.
-type Coded = (Allocation<u8>, Allocation<f32>);
+/// Uploaded codes, factors and biases of a coded segment.
+struct Coded {
+    format: GroupedIntFormat,
+    codes: Allocation<u8>,
+    factors: Allocation<f32>,
+    biases: Option<Allocation<f32>>,
+}
+
+impl Coded {
+    fn weight(&self) -> Result<GroupedIntWeight<'_>> {
+        Ok(GroupedIntWeight {
+            format: self.format,
+            codes: buffer(&self.codes)?,
+            factors: buffer(&self.factors)?,
+            biases: self.biases.as_ref().map(buffer).transpose()?,
+        })
+    }
+}
 
 /// One uploaded segment and its reference values, row-major `[rows, columns]`.
 struct Segment {
@@ -96,35 +134,174 @@ fn bf16_segment(device: &CudaDevice, seed: usize, rows: usize, columns: usize) -
     })
 }
 
+/// The code of `value` in span `tile_span` for row `row` of its tile, read by the documented
+/// layout of `CodePacking`; `nibbles` is the byte length of the whole matrix's nibble plane.
+fn code_at(
+    codes: &[u8],
+    bits: usize,
+    nibbles: usize,
+    tile_span: usize,
+    value: usize,
+    row: usize,
+) -> u8 {
+    if bits > NIBBLE_BITS + 2 {
+        return codes[(tile_span * SPAN + value) * TILE_ROWS + row];
+    }
+    let column = (tile_span * SPAN + value) / NIBBLE_GROUP * NIBBLE_HALF + value % NIBBLE_HALF;
+    let byte = codes[column * TILE_ROWS + row];
+    let high_half = value % NIBBLE_GROUP >= NIBBLE_HALF;
+    let low = if high_half {
+        byte >> NIBBLE_BITS
+    } else {
+        byte & 0x0f
+    };
+    let high_bits = bits.saturating_sub(NIBBLE_BITS);
+    if high_bits == 0 {
+        return low;
+    }
+    let words = NIBBLE_HALF * high_bits;
+    let (slot, word) = (value / words, value % words);
+    let bit = NIBBLE_BITS * high_bits * slot + high_bits * (row % NIBBLE_BITS);
+    let offset = nibbles
+        + tile_span * words * TILE_ROWS
+        + (word * NIBBLE_BITS + row / NIBBLE_BITS) * size_of::<u32>()
+        + bit / 8;
+    let mask = (1u8 << high_bits) - 1;
+    low | ((codes[offset] >> (bit % 8)) & mask) << NIBBLE_BITS
+}
+
 /// A coded segment written straight into the tile-major layout, with its values read back
 /// through the layout's index formula.
-fn coded_segment(device: &CudaDevice, seed: usize, rows: usize, columns: usize) -> Result<Segment> {
+fn coded_segment(
+    device: &CudaDevice,
+    format: GroupedIntFormat,
+    seed: usize,
+    rows: usize,
+    columns: usize,
+) -> Result<Segment> {
     let spans = columns / SPAN;
-    let codes: Vec<u8> = (0..rows * columns)
-        .map(|i| u8::try_from(step(i, seed, 256)).unwrap_or(0))
+    let group = format.group_values();
+    let layout = GroupedIntLayout::new(format, rows, columns)?;
+    let bits = CodePacking::of(format).code_bits();
+    let codes: Vec<u8> = (0..layout.codes)
+        .map(|i| u8::try_from(step(i, seed, 251)).unwrap_or(0))
         .collect();
-    let factors: Vec<f32> = (0..rows * columns / GROUP)
-        .map(|i| f32::from(u8::try_from(step(i, seed + 7, 61)).unwrap_or(0) + 1) / 4096.0)
-        .collect();
+    let terms = |salt: usize| -> Vec<f32> {
+        (0..layout.terms)
+            .map(|i| f32::from(u8::try_from(step(i, seed + salt, 61)).unwrap_or(0) + 1) / 4096.0)
+            .collect()
+    };
+    let factors = terms(7);
+    let biases = format.has_biases().then(|| terms(19));
     let mut values = Vec::with_capacity(rows * columns);
     for row in 0..rows {
         let (tile, lane_row) = (row / TILE_ROWS, row % TILE_ROWS);
         for column in 0..columns {
             let (span, value) = (column / SPAN, column % SPAN);
             let tile_span = tile * spans + span;
-            let code = codes[(tile_span * SPAN + value) * TILE_ROWS + lane_row];
-            let factor =
-                factors[(tile_span * (SPAN / GROUP) + value / GROUP) * TILE_ROWS + lane_row];
-            values.push(f64::from(factor) * (f64::from(code) - ZERO));
+            let code = code_at(&codes, bits, rows * columns / 2, tile_span, value, lane_row);
+            let term = (tile_span * (SPAN / group) + value / group) * TILE_ROWS + lane_row;
+            let factor = f64::from(factors[term]);
+            values.push(match (format.offset(), &biases) {
+                (CodeOffset::Zero(zero), _) => factor * (f64::from(code) - f64::from(zero)),
+                (CodeOffset::Bias, Some(biases)) => {
+                    factor.mul_add(f64::from(code), -f64::from(biases[term]))
+                }
+                (CodeOffset::Bias, None) => return Err(error("biased format without biases")),
+            });
         }
     }
     Ok(Segment {
         rows,
         values,
         bf16: None,
-        coded: Some((upload(device, codes)?, upload(device, factors)?)),
+        coded: Some(Coded {
+            format,
+            codes: upload(device, codes)?,
+            factors: upload(device, factors)?,
+            biases: biases.map(|biases| upload(device, biases)).transpose()?,
+        }),
         out: upload(device, vec![f32::NAN; rows])?,
     })
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn grouped_int_batches_match_the_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    for (seed, kind) in EVERY_KIND.into_iter().enumerate() {
+        let Kind::Coded(format, rows) = kind else {
+            continue;
+        };
+        for columns in [SPAN, 9 * SPAN] {
+            let segment = coded_segment(&device, format, seed, rows, columns)?;
+            for batch in TILE_BATCHES {
+                check_batch(&device, &segment, batch, columns)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `value` as a tile stages it in BF16.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Decoded weights are F32 values held in F64"
+)]
+fn rounded(value: f64) -> f64 {
+    f64::from(bf16::from_f32(value as f32).to_f32())
+}
+
+/// Project `batch` rows by `segment` against F64 over the BF16 weights the tiles decode to and
+/// activations BF16 holds exactly.
+fn check_batch(device: &CudaDevice, segment: &Segment, batch: usize, columns: usize) -> Result<()> {
+    let coded = segment
+        .coded
+        .as_ref()
+        .ok_or_else(|| error("coded segment"))?;
+    let x: Vec<f32> = (0..batch * columns)
+        .map(|i| f32::from(u8::try_from(step(i, batch, 129)).unwrap_or(0)) / 64.0 - 1.0)
+        .collect();
+    let xs = upload(device, x.clone())?;
+    let out = upload(device, vec![f32::NAN; batch * segment.rows])?;
+    let plan = RowsPlan {
+        kernel: RowsKernel::GroupedInt,
+        rows: batch,
+        outputs: segment.rows,
+        columns,
+    };
+    // The first use loads the modules, which synchronizes and so cannot happen while capturing.
+    let kernels = device.kernels();
+    let graph = device.tile().capture(|scope| {
+        let weight = WeightRef::GroupedInt(coded.weight()?);
+        kernels
+            .projection
+            .rows(scope, &plan, buffer(&out)?, buffer(&xs)?, weight)
+            .map_err(error)
+    })?;
+    device.runtime().sync(graph.launch())?;
+    let actual = device.runtime().read(&out)?;
+    let weights: Vec<f64> = segment.values.iter().copied().map(rounded).collect();
+    let expected: Vec<f64> = x
+        .chunks(columns)
+        .flat_map(|row| {
+            weights
+                .chunks(columns)
+                .map(move |w| w.iter().zip(row).map(|(w, x)| w * f64::from(*x)).sum())
+        })
+        .collect();
+    let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
+    for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+        if !a.is_finite() || (f64::from(*a) - e).abs() > TILE_TOLERANCE * scale {
+            return Err(Error::invariant(format!(
+                "{} {batch}x{}x{columns} value {i}: {a} vs {e}",
+                coded.format.label(),
+                segment.rows
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -148,7 +325,7 @@ fn check(device: &CudaDevice, columns: usize, kinds: &[Kind]) -> Result<()> {
         .enumerate()
         .map(|(seed, kind)| match *kind {
             Kind::Bf16(rows) => bf16_segment(device, seed, rows, columns),
-            Kind::Coded(rows) => coded_segment(device, seed, rows, columns),
+            Kind::Coded(format, rows) => coded_segment(device, format, seed, rows, columns),
         })
         .collect::<Result<Vec<_>>>()?;
     let xs = upload(device, x.clone())?;
@@ -158,12 +335,7 @@ fn check(device: &CudaDevice, columns: usize, kinds: &[Kind]) -> Result<()> {
             .map(|segment| {
                 let weight = match (&segment.bf16, &segment.coded) {
                     (Some(weight), _) => SegmentWeight::Bf16(buffer(weight)?),
-                    (None, Some((codes, factors))) => SegmentWeight::Coded(GroupedIntWeight {
-                        format: GroupedIntFormat::Q8_0,
-                        codes: buffer(codes)?,
-                        factors: buffer(factors)?,
-                        biases: None,
-                    }),
+                    (None, Some(coded)) => SegmentWeight::Coded(coded.weight()?),
                     (None, None) => return Err(error("segment without a weight")),
                 };
                 Ok(DenseSegment {
@@ -206,7 +378,11 @@ fn check(device: &CudaDevice, columns: usize, kinds: &[Kind]) -> Result<()> {
 /// Normalized inputs: a whole-row norm with scale offsets 1 and 0, before BF16 and coded runs.
 const NORMALIZED: [(f32, usize, &[Kind]); 2] = [
     (1.0, 2304, &[Kind::Bf16(384), Kind::Bf16(24)]),
-    (0.0, 2304, &[Kind::Coded(1024), Kind::Bf16(24)]),
+    (
+        0.0,
+        2304,
+        &[Kind::Coded(GroupedIntFormat::Q8_0, 1024), Kind::Bf16(24)],
+    ),
 ];
 /// Norm epsilon of the normalized cases.
 const EPSILON: f32 = 1e-6;
@@ -253,7 +429,7 @@ fn check_normalized(
         .enumerate()
         .map(|(seed, kind)| match *kind {
             Kind::Bf16(rows) => bf16_segment(device, seed, rows, columns),
-            Kind::Coded(rows) => coded_segment(device, seed, rows, columns),
+            Kind::Coded(format, rows) => coded_segment(device, format, seed, rows, columns),
         })
         .collect::<Result<Vec<_>>>()?;
     let (xs, ws) = (upload(device, first)?, upload(device, scale)?);
@@ -263,12 +439,7 @@ fn check_normalized(
             .map(|segment| {
                 let weight = match (&segment.bf16, &segment.coded) {
                     (Some(weight), _) => SegmentWeight::Bf16(buffer(weight)?),
-                    (None, Some((codes, factors))) => SegmentWeight::Coded(GroupedIntWeight {
-                        format: GroupedIntFormat::Q8_0,
-                        codes: buffer(codes)?,
-                        factors: buffer(factors)?,
-                        biases: None,
-                    }),
+                    (None, Some(coded)) => SegmentWeight::Coded(coded.weight()?),
                     (None, None) => return Err(error("segment without a weight")),
                 };
                 Ok(DenseSegment {

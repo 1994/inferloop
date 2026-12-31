@@ -38,6 +38,8 @@ const TREE_ATTN_WARPS: usize = 4;
 const TREE_ATTN_THREADS: u32 = 128;
 const FAST_SPLIT_DIM_128: usize = 128;
 const FAST_SPLIT_DIM_256: usize = 256;
+/// Rows of the largest unit `split_fast.cuh` reads through one page-table entry.
+const FAST_SPLIT_UNIT: usize = 16;
 const MAX_CTA_WARPS: usize = 8;
 /// Maximum warps per CTA for `attn_split_partial` when co-scheduling candidate lanes of one
 /// sequence (`16 * 32 = 512` threads; keeps `<= 128` regs/thread within SM80+ CTA limits and
@@ -589,7 +591,7 @@ impl FatbinAttention {
         recording.retain(buffers.table);
 
         let (partial_entry, grid_x, threads) =
-            split_partial_launch(heads, kv_heads, dim, lanes, per_lane, table_group)?;
+            split_partial_launch(decode, lanes, per_lane, table_group)?;
         let entries = attention_entries(self.ordinal)?;
         let partial_fn = entries.function(for_format(partial_entry, fmt)?)?;
         record_3d(
@@ -739,7 +741,7 @@ impl FatbinAttention {
         recording.retain(buffers.table);
 
         let (partial_entry, grid_x, threads) =
-            split_partial_launch_bf16(heads, kv_heads, dim, lanes, per_lane, table_group)?;
+            split_partial_launch_bf16(decode, lanes, per_lane, table_group)?;
         let entries = attention_entries(self.ordinal)?;
         let partial_fn = entries.function(for_format(partial_entry, fmt)?)?;
         record_3d(
@@ -1809,19 +1811,29 @@ impl Attention for FatbinAttention {
     }
 }
 
+/// Whether the one-row split kernels take `decode`. They resolve a page once per unit of 16
+/// (`dim == 128`) or 8 rows, so a block must hold whole units.
+const fn fast_split(decode: DecodePlan, lanes: usize) -> bool {
+    let group = decode.heads / decode.kv_heads;
+    lanes == 1
+        && (group == 1 || group == 2 || group == FAST_SPLIT_MAX_GROUP)
+        && (decode.dim == FAST_SPLIT_DIM_128 || decode.dim == FAST_SPLIT_DIM_256)
+        && decode.block.is_multiple_of(FAST_SPLIT_UNIT)
+}
+
 pub(super) fn split_partial_launch(
-    heads: usize,
-    kv_heads: usize,
-    dim: usize,
+    decode: DecodePlan,
     lanes: usize,
     per_lane: bool,
     table_group: usize,
 ) -> Result<(&'static str, u32, u32)> {
-    let group = heads / kv_heads;
-    if lanes == 1
-        && (group == 1 || group == 2 || group == FAST_SPLIT_MAX_GROUP)
-        && (dim == FAST_SPLIT_DIM_128 || dim == FAST_SPLIT_DIM_256)
-    {
+    let DecodePlan {
+        heads,
+        kv_heads,
+        dim,
+        ..
+    } = decode;
+    if fast_split(decode, lanes) {
         let entry = if dim == FAST_SPLIT_DIM_128 {
             "attn_split_partial_fast_d128"
         } else {
@@ -1835,18 +1847,18 @@ pub(super) fn split_partial_launch(
 }
 
 pub(super) fn split_partial_launch_bf16(
-    heads: usize,
-    kv_heads: usize,
-    dim: usize,
+    decode: DecodePlan,
     lanes: usize,
     per_lane: bool,
     table_group: usize,
 ) -> Result<(&'static str, u32, u32)> {
-    let group = heads / kv_heads;
-    if lanes == 1
-        && (group == 1 || group == 2 || group == FAST_SPLIT_MAX_GROUP)
-        && (dim == FAST_SPLIT_DIM_128 || dim == FAST_SPLIT_DIM_256)
-    {
+    let DecodePlan {
+        heads,
+        kv_heads,
+        dim,
+        ..
+    } = decode;
+    if fast_split(decode, lanes) {
         let entry = if dim == FAST_SPLIT_DIM_128 {
             "attn_split_partial_fast_d128_bf16"
         } else {

@@ -8,6 +8,7 @@
 //!    **sigmoid** output gate.
 //! 4. Qwen Sparse Attention (QSA) indexer weights on full-attention layers (`indexer.*`, exact
 //!    dense equivalence up to `indexer.top_k` tokens).
+use super::expert_field;
 use infer_core::{Error, Result};
 use infer_format::{Metadata, MetadataValue};
 use infer_ir::{MAX_PLE_NGRAM, PleNgram, ValueHeadOrder};
@@ -447,6 +448,9 @@ fn map_block_tensor(layer: &str, field: &str, shape: &[usize]) -> Option<MappedT
     let linear = format!("{layer}linear_attn.");
     let attn = format!("{layer}self_attn.");
     let mlp = format!("{layer}mlp.");
+    if let Some(mapped) = expert_field(&mlp, field, shape) {
+        return Some(mapped);
+    }
     Some(match field {
         // Hyper-connection mixers.
         "hc_attn_norm.weight" => MappedTensor::named(format!("{layer}hc_attn.norm.weight")),
@@ -501,24 +505,6 @@ fn map_block_tensor(layer: &str, field: &str, shape: &[usize]) -> Option<MappedT
         "ple_norm_query.weight" => MappedTensor::named(format!("{layer}ple.norm_query.weight")),
         "ple_norm_conv.weight" => MappedTensor::named(format!("{layer}ple.norm_conv.weight")),
         "ple_conv1d.weight" => MappedTensor::named(format!("{layer}ple.conv1d.weight")),
-        // MoE & dense FFN.
-        "ffn_gate_inp.weight" => MappedTensor::named(format!("{mlp}gate.weight")),
-        "ffn_gate_exps.weight" => MappedTensor::named(format!("{mlp}experts.gate_proj.weight")),
-        "ffn_up_exps.weight" => MappedTensor::named(format!("{mlp}experts.up_proj.weight")),
-        "ffn_down_exps.weight" => MappedTensor::named(format!("{mlp}experts.down_proj.weight")),
-        "ffn_gate_inp_shexp.weight" => {
-            let [hidden] = *shape else {
-                return None;
-            };
-            MappedTensor::named(format!("{mlp}shared_expert_gate.weight")).reshaped(vec![1, hidden])
-        }
-        "ffn_gate_shexp.weight" => {
-            MappedTensor::named(format!("{mlp}shared_expert.gate_proj.weight"))
-        }
-        "ffn_up_shexp.weight" => MappedTensor::named(format!("{mlp}shared_expert.up_proj.weight")),
-        "ffn_down_shexp.weight" => {
-            MappedTensor::named(format!("{mlp}shared_expert.down_proj.weight"))
-        }
         "ffn_gate.weight" => MappedTensor::named(format!("{mlp}gate_proj.weight")),
         "ffn_up.weight" => MappedTensor::named(format!("{mlp}up_proj.weight")),
         "ffn_down.weight" => MappedTensor::named(format!("{mlp}down_proj.weight")),

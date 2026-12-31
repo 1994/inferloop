@@ -5,12 +5,13 @@ use crate::buffers::buffer;
 use crate::device::device_error as error;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, FloatBuffer, RouteCompaction,
-    RoutePlan,
+    Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, FloatBuffer,
+    RouteCompaction, RoutePlan,
 };
 use infer_ir::{DataflowGraph, FusedRun, TensorNode, TensorOp};
 use infer_kernel_api::abi::NodeArgs;
 use std::collections::BTreeMap;
+use std::mem::discriminant;
 
 /// Existing supported routing reduction extent; this is a shape legality bound.
 const MAX_ROUTING_EXPERTS: usize = 4096;
@@ -232,9 +233,28 @@ impl Capture<'_> {
             ExpertSwigluRecorded::Unsupported => None,
             ExpertSwigluRecorded::Standard => Some((run.routes, RouteCompaction::Compact)),
             ExpertSwigluRecorded::GroupedCompacted => {
-                Some((run.routes, RouteCompaction::ReuseScratch))
+                // Each bank encoding has its own route table layout.
+                let compaction = match self.down_weight(graph, index + SWIGLU_FUSED_NODES)? {
+                    Some(down) if discriminant(&down) == discriminant(&gate_w) => {
+                        RouteCompaction::ReuseScratch
+                    }
+                    _ => RouteCompaction::Compact,
+                };
+                Some((run.routes, compaction))
             }
         })
+    }
+
+    /// The bank of the down projection opening at `index`, when one does.
+    fn down_weight(&self, graph: &DataflowGraph, index: usize) -> Result<Option<ExpertWeight<'_>>> {
+        let Some(FusedRun::ExpertDownCombine(run)) = FusedRun::at(graph, index) else {
+            return Ok(None);
+        };
+        self.weights
+            .expert_banks
+            .get(&run.weights[0])
+            .map(|bank| bank.projection.expert_weight(bank.quantized_inputs))
+            .transpose()
     }
 
     fn try_record_expert_down_combine(

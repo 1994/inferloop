@@ -26,18 +26,14 @@ constexpr int MMA_K = 16;
 constexpr int MMA_K_STEP = WARPS * MMA_K;
 constexpr int TILE_ROWS = 16;
 constexpr int SPAN = 256;
-constexpr int GROUP = 32;
-constexpr int GROUPS = SPAN / GROUP;
 // Segment storage codes; they match the host's storage codes.
 constexpr int BF16 = 0;
-constexpr int CODED_STORAGE = 1;
 constexpr int FP8_BLOCK_STORAGE = 2;
 constexpr int FP8_CHANNEL_STORAGE = 3;
 constexpr int FP8_BLOCK_LEN = 128;
 
 enum class StorageMode {
     Bf16,
-    Coded,
     Fp8,
 };
 
@@ -210,73 +206,48 @@ __device__ __forceinline__ float fp8_channel_row(
     return sum * __ldg(w_scales + row);
 }
 
-// One coded tile: this warp's share of the spans. Per span every lane issues its eight code
-// vectors, eight inputs and one float4 of the span's factors at once, so a span costs one memory
-// round trip; the factors pass through this warp's slice of `staged`. Returns, on lane l, the sum
-// of row `tile_row(l)`; lanes l and l ^ 1 hold the same row.
-__device__ __forceinline__ float coded_tile(
-    const Input& x, const uint8_t* codes, const float* factors, int columns,
-    int zero, int tile, int part, int split, int lane, float4* staged) {
-    const int spans = columns / SPAN;
-    float sum[TILE_ROWS];
-#pragma unroll
-    for (int r = 0; r < TILE_ROWS; ++r) {
-        sum[r] = 0.0f;
-    }
-    const float offset = static_cast<float>(zero);
-    for (int span = part; span < spans; span += split) {
-        const int64_t tile_span = static_cast<int64_t>(tile) * spans + span;
-        const uint4* code = reinterpret_cast<const uint4*>(codes + tile_span * SPAN * TILE_ROWS);
-        const float4* factor =
-            reinterpret_cast<const float4*>(factors + tile_span * GROUPS * TILE_ROWS);
-        uint4 bytes[GROUPS];
-        float xv[GROUPS];
-#pragma unroll
-        for (int group = 0; group < GROUPS; ++group) {
-            bytes[group] = __ldcs(code + group * GROUP + lane);
-            xv[group] = load1(x, span * SPAN + group * GROUP + lane);
-        }
-        const float4 own = __ldcs(factor + lane);
-        __syncwarp();
-        staged[lane] = own;
-        __syncwarp();
-#pragma unroll
-        for (int group = 0; group < GROUPS; ++group) {
-            const uint32_t words[4] = {bytes[group].x, bytes[group].y, bytes[group].z,
-                                       bytes[group].w};
-#pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                const float4 f = staged[group * (TILE_ROWS / 4) + w];
-                const float scaled[4] = {f.x * xv[group], f.y * xv[group], f.z * xv[group],
-                                         f.w * xv[group]};
-#pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    const float c = static_cast<float>((words[w] >> (8 * b)) & 0xffu) - offset;
-                    sum[4 * w + b] = fmaf(scaled[b], c, sum[4 * w + b]);
-                }
-            }
-        }
-    }
-    // Transposing tree: each step halves the rows a lane keeps and doubles their lanes.
-#pragma unroll
-    for (int half = TILE_ROWS / 2; half >= 1; half /= 2) {
-        const bool upper = (lane & (2 * half)) != 0;
-#pragma unroll
-        for (int r = 0; r < half; ++r) {
-            const float send = upper ? sum[r] : sum[r + half];
-            const float keep = upper ? sum[r + half] : sum[r];
-            sum[r] = keep + __shfl_xor_sync(0xffffffffu, send, 2 * half);
-        }
-    }
-    return sum[0] + __shfl_xor_sync(0xffffffffu, sum[0], 1);
-}
-
-// The tile row lane `lane` holds after `coded_tile`'s tree.
+// The tile row lane `lane` holds after `tile_tree`.
 __device__ __forceinline__ int tile_row(int lane) {
     return (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) + (lane & 2 ? 1 : 0);
 }
 
-// `MODE` specializes each launch family so BF16, coded, and FP8 keep separate register budgets.
+// The input of a launch: with `normalize`, every CTA derives the row's RMS itself, so the norm
+// needs no launch of its own.
+template <int WARP_COUNT>
+__device__ __forceinline__ Input normalized_input(
+    const float* x, int normalize, float epsilon, const float* norm_weight, float norm_offset,
+    int columns) {
+    Input input{x, 1.0f, normalize != 0 ? norm_weight : nullptr, norm_offset};
+    if (normalize == 0) {
+        return input;
+    }
+    // Unrolled so each thread requests all of its values before the first returns.
+    __shared__ float squares[WARP_COUNT];
+    const float4* source = reinterpret_cast<const float4*>(x);
+    float sum = 0.0f;
+#pragma unroll 8
+    for (int i = static_cast<int>(threadIdx.x); i < columns / 4; i += WARP_COUNT * WARP) {
+        const float4 v = source[i];
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    if (threadIdx.x % WARP == 0) {
+        squares[threadIdx.x / WARP] = sum;
+    }
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < WARP_COUNT; ++w) {
+        total += squares[w];
+    }
+    input.inverse = 1.0f / sqrtf(total / static_cast<float>(columns) + epsilon);
+    return input;
+}
+
+// `MODE` specializes each launch family so BF16 and FP8 keep separate register budgets.
 template <int SPLIT, int WARP_COUNT, StorageMode MODE>
 __device__ __forceinline__ void project(
     const float* __restrict__ x,
@@ -286,22 +257,15 @@ __device__ __forceinline__ void project(
     float norm_offset,
     int columns,
     int segments,
-    int zero,
     const int (&storage)[MAX_SEGMENTS],
     const void* const (&weights)[MAX_SEGMENTS],
     const float* const (&factors)[MAX_SEGMENTS],
     float* const (&outs)[MAX_SEGMENTS],
     const int (&rows)[MAX_SEGMENTS]) {
-    constexpr bool CODED = MODE == StorageMode::Coded;
     constexpr int UNITS_PER_BLOCK = WARP_COUNT / SPLIT;
-    constexpr int PARTIAL_COLS = CODED ? TILE_ROWS : 1;
-    constexpr int STAGED_WARPS = CODED ? WARP_COUNT : 1;
-    constexpr int STAGED_LANES = CODED ? WARP : 1;
-    __shared__ float partial[WARP_COUNT][PARTIAL_COLS];
-    // One span's factors per warp: GROUPS * TILE_ROWS floats, one float4 per lane.
-    __shared__ float4 staged[STAGED_WARPS][STAGED_LANES];
+    __shared__ float partial[WARP_COUNT];
     __shared__ float* s_out;
-    // Find this CTA's segment and its first unit (row or tile) there; constant indices keep the
+    // Find this CTA's segment and its first row there; constant indices keep the
     // operands in registers.
     int block = static_cast<int>(blockIdx.x);
     int kind = BF16;
@@ -311,7 +275,7 @@ __device__ __forceinline__ void project(
     int units = 0;
 #pragma unroll
     for (int s = 0; s < MAX_SEGMENTS; ++s) {
-        const int count = CODED && storage[s] == CODED_STORAGE ? rows[s] / TILE_ROWS : rows[s];
+        const int count = rows[s];
         const int blocks = (count + UNITS_PER_BLOCK - 1) / UNITS_PER_BLOCK;
         if (out == nullptr && s < segments) {
             if (block < blocks) {
@@ -336,33 +300,8 @@ __device__ __forceinline__ void project(
         (void)s_out;
     }
     const int warp = static_cast<int>(threadIdx.x) / WARP;
-    Input input{x, 1.0f, normalize != 0 ? norm_weight : nullptr, norm_offset};
-    if (normalize != 0) {
-        // Every CTA derives the row's RMS itself, so the norm needs no launch of its own.
-        // Unrolled so each thread requests all of its values before the first returns.
-        __shared__ float squares[WARP_COUNT];
-        const float4* source = reinterpret_cast<const float4*>(x);
-        float sum = 0.0f;
-#pragma unroll 8
-        for (int i = static_cast<int>(threadIdx.x); i < columns / 4; i += WARP_COUNT * WARP) {
-            const float4 v = source[i];
-            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-#pragma unroll
-        for (int o = WARP / 2; o > 0; o /= 2) {
-            sum += __shfl_xor_sync(0xffffffffu, sum, o);
-        }
-        if (threadIdx.x % WARP == 0) {
-            squares[warp] = sum;
-        }
-        __syncthreads();
-        float total = 0.0f;
-#pragma unroll
-        for (int w = 0; w < WARP_COUNT; ++w) {
-            total += squares[w];
-        }
-        input.inverse = 1.0f / sqrtf(total / static_cast<float>(columns) + epsilon);
-    }
+    const Input input = normalized_input<WARP_COUNT>(
+        x, normalize, epsilon, norm_weight, norm_offset, columns);
     const int lane = static_cast<int>(threadIdx.x) % WARP;
     const int part = warp % SPLIT;
     const int unit = block * UNITS_PER_BLOCK + warp / SPLIT;
@@ -373,14 +312,7 @@ __device__ __forceinline__ void project(
         kind = BF16;
     }
     if (live) {
-        if constexpr (MODE == StorageMode::Coded) {
-            sum = kind == CODED_STORAGE
-                      ? coded_tile(input, static_cast<const uint8_t*>(weight), factor, columns, zero,
-                                   unit, part, SPLIT, lane, staged[warp])
-                      : bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit,
-                                 part, SPLIT, lane);
-        } else if constexpr (MODE == StorageMode::Fp8) {
-            (void)staged;
+        if constexpr (MODE == StorageMode::Fp8) {
             if (kind == FP8_BLOCK_STORAGE) {
                 sum = fp8_block_row(input.row, input.inverse, input.weight, input.offset,
                                     static_cast<const uint8_t*>(weight), factor, columns,
@@ -391,35 +323,31 @@ __device__ __forceinline__ void project(
                                       unit, part, SPLIT, lane);
             }
         } else {
-            (void)staged;
             sum = bf16_row(input, static_cast<const __nv_bfloat16*>(weight), columns, unit, part,
                            SPLIT, lane);
         }
     }
-    // A BF16 row's sum is on every lane; a tile's row `tile_row(l)` on lanes l and l ^ 1.
-    const bool coded = (MODE == StorageMode::Coded) && (kind == CODED_STORAGE);
-    const bool writer = coded ? (lane & 1) == 0 : lane == 0;
-    const int index = coded ? tile_row(lane) : 0;
-    const int target = coded ? unit * TILE_ROWS + index : unit;
+    // A row's sum is on every lane.
+    const bool writer = lane == 0;
     if constexpr (SPLIT == 1) {
         if (live && writer) {
-            out[target] = sum;
+            out[unit] = sum;
         }
     } else {
         if (writer) {
-            partial[warp][index] = sum;
+            partial[warp] = sum;
         }
         __syncthreads();
         if (live && part == 0 && writer) {
-            float total = partial[warp][index];
+            float total = partial[warp];
 #pragma unroll
             for (int p = 1; p < SPLIT; ++p) {
-                total += partial[warp + p][index];
+                total += partial[warp + p];
             }
             if constexpr (MODE == StorageMode::Fp8) {
-                s_out[target] = total;
+                s_out[unit] = total;
             } else {
-                out[target] = total;
+                out[unit] = total;
             }
         }
     }

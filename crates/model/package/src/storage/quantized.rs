@@ -308,8 +308,6 @@ pub struct QuantizedPackage {
     pub ple_table: Option<PleHostTable>,
     /// KV storage declared by the checkpoint, separate from weight encoding.
     pub kv_cache_dtype: Option<TensorDtype>,
-    /// Floating dtype the checkpoint's config names for the model (`dtype` or `torch_dtype`).
-    pub checkpoint_dtype: Option<TensorDtype>,
     /// Encodings a NVIDIA Model Optimizer package declares per stored tensor.
     modelopt: BTreeMap<String, modelopt::Format>,
     shards: BTreeMap<String, TensorFile>,
@@ -362,8 +360,8 @@ impl QuantizedPackage {
         Ok(())
     }
 
-    /// The KV storage this package declares: its checkpoint's KV scheme, or the format's own
-    /// convention (a GGUF file's half precision); `None` when it declares none.
+    /// The KV storage this package declares through its checkpoint's KV scheme; `None` when it
+    /// declares none, as GGUF files do.
     ///
     /// # Errors
     /// Rejects a declared dtype no KV cache stores.
@@ -381,20 +379,14 @@ impl QuantizedPackage {
             .transpose()
     }
 
-    /// The KV storage to load when the operator chose none, resolved as vLLM resolves `auto`:
-    /// the declared KV storage, else the model's dtype. An F16 checkpoint stores F16; a BF16,
-    /// F32 or unstated one stores BF16, the dtype a CUDA device serves an F32 checkpoint in.
+    /// The KV storage a CUDA device loads when the operator chose none and none follows the
+    /// weights: the declared one, else BF16. It does not follow an F16 checkpoint: attention
+    /// computes in BF16, and only BF16 pages have tensor-core prompt kernels at 16 bits.
     ///
     /// # Errors
     /// Rejects a declared dtype no KV cache stores.
     pub fn default_kv_cache(&self) -> Result<KvCacheEncoding> {
-        Ok(self.declared_kv_cache()?.unwrap_or_else(|| {
-            if self.checkpoint_dtype == Some(TensorDtype::F16) {
-                KvCacheEncoding::F16
-            } else {
-                KvCacheEncoding::Bf16
-            }
-        }))
+        Ok(self.declared_kv_cache()?.unwrap_or(KvCacheEncoding::Bf16))
     }
 
     /// Open with an explicit provider registry, so a caller can add its own model families.
@@ -468,7 +460,6 @@ impl QuantizedPackage {
             solospec: None,
             ple_table: None,
             kv_cache_dtype: declared_kv_dtype(&value["quantization_config"]["kv_cache_scheme"])?,
-            checkpoint_dtype: checkpoint_dtype(&value),
             modelopt,
             shards,
             tensor_map,
@@ -510,7 +501,6 @@ impl QuantizedPackage {
             solospec: None,
             ple_table: None,
             kv_cache_dtype: None,
-            checkpoint_dtype: checkpoint_dtype(value),
             shards,
             tensor_map,
             activation_rules: Vec::new(),
@@ -560,9 +550,7 @@ impl QuantizedPackage {
             dflash2: None,
             solospec: None,
             ple_table: None,
-            // A GGUF file stores no KV encoding; half precision is the GGML runtimes' default.
-            kv_cache_dtype: Some(TensorDtype::F16),
-            checkpoint_dtype: None,
+            kv_cache_dtype: None,
             modelopt: BTreeMap::new(),
             shards: BTreeMap::new(),
             tensor_map: BTreeMap::new(),
@@ -1813,23 +1801,6 @@ fn validate_groups(quant: &serde_json::Value) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The floating dtype a Hugging Face config names for the model, at its top level or, for a
-/// multimodal wrapper, in its text config.
-fn checkpoint_dtype(config: &serde_json::Value) -> Option<TensorDtype> {
-    let named = |value: &serde_json::Value| {
-        ["dtype", "torch_dtype"]
-            .iter()
-            .find_map(|key| value[key].as_str())
-            .and_then(|name| match name {
-                "float32" => Some(TensorDtype::F32),
-                "float16" => Some(TensorDtype::F16),
-                "bfloat16" => Some(TensorDtype::BF16),
-                _ => None,
-            })
-    };
-    named(config).or_else(|| named(&config["text_config"]))
 }
 
 fn declared_kv_dtype(scheme: &serde_json::Value) -> Result<Option<TensorDtype>> {

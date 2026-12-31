@@ -15,12 +15,12 @@ use crate::strategy::projection::{narrow_dense_layout, vendor_dense};
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{
     CONV_HISTORY, ExpertPlan, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, MAX_HEAD_CLIPS,
-    MAX_SHORT_CONVS, NORM_ROPE_MAX_HEAD_DIM, RoutePlan, SegmentWeight,
-    hc_up_gate_columns_supported, moe_raw_fused_format, scatter_norm_width_supported,
+    MAX_SHORT_CONVS, NORM_ROPE_MAX_HEAD_DIM, RawExpertForm, RoutePlan, SegmentWeight,
+    hc_up_gate_columns_supported, scatter_norm_width_supported,
 };
 use infer_ir::{
-    AttentionInputKind, CodeOffset, DataflowGraph, FusedRun, GROUPED_INT_SPAN, GateActivation,
-    GatedProduct, ScatterNorm, TensorNode, TensorOp,
+    AttentionInputKind, DataflowGraph, FusedRun, GateActivation, GatedProduct, GroupedIntFormat,
+    ScatterNorm, TensorNode, TensorOp,
 };
 use std::collections::BTreeSet;
 
@@ -297,7 +297,7 @@ fn check_hc_up_gate(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SegmentKind {
     Bf16,
-    Coded(Option<u8>),
+    Coded,
     Fp8Block,
     Fp8Channel,
 }
@@ -366,7 +366,7 @@ fn check_dense_group(
     }
     if single && members.len() < 2 {
         let alone = match members[0] {
-            (_, SegmentKind::Coded(_) | SegmentKind::Fp8Block | SegmentKind::Fp8Channel) => true,
+            (_, SegmentKind::Coded | SegmentKind::Fp8Block | SegmentKind::Fp8Channel) => true,
             (out, SegmentKind::Bf16) => {
                 tensor_elements(&graph.tensors, out).is_some_and(|len| len >= MIN_BF16_ALONE_ROWS)
             }
@@ -377,7 +377,7 @@ fn check_dense_group(
     }
     let outputs: Vec<TensorId> = members.iter().map(|&(out, _)| out).collect();
     if !slots_distinct(layout, &[run.input], &outputs)
-        || (rows == 1 && !single_row_segments_compatible(&members, columns))
+        || (rows == 1 && !single_row_segments_compatible(&members))
     {
         return 0;
     }
@@ -452,7 +452,7 @@ fn check_normed_group(
     if members.is_empty()
         || !only_readers(members.len())
         || !slots_distinct(layout, &[run.input], &outputs)
-        || !single_row_segments_compatible(&members, columns)
+        || !single_row_segments_compatible(&members)
     {
         return 0;
     }
@@ -486,16 +486,11 @@ fn f32_members(
                 Format::Dense => SegmentKind::Bf16,
                 Format::GroupedInt
                     if rows == 1
-                        && !fact.grouped_int_has_biases
                         && fact
                             .grouped_int_format
                             .is_some_and(|fmt| SegmentWeight::takes(fmt, out_dim, columns)) =>
                 {
-                    let zero = fact.grouped_int_format.and_then(|fmt| match fmt.offset() {
-                        CodeOffset::Zero(z) => Some(z),
-                        CodeOffset::Bias => None,
-                    });
-                    SegmentKind::Coded(zero)
+                    SegmentKind::Coded
                 }
                 Format::Fp8Block if rows == 1 => SegmentKind::Fp8Block,
                 Format::Fp8 if rows == 1 => SegmentKind::Fp8Channel,
@@ -549,20 +544,14 @@ fn slots_distinct(layout: &ArenaLayout, read: &[TensorId], outputs: &[TensorId])
     true
 }
 
-fn single_row_segments_compatible(members: &[(TensorId, SegmentKind)], columns: usize) -> bool {
-    let mut zeros = members.iter().filter_map(|&(_, kind)| match kind {
-        SegmentKind::Coded(z) => z,
-        _ => None,
-    });
-    let zero = zeros.next();
+fn single_row_segments_compatible(members: &[(TensorId, SegmentKind)]) -> bool {
     let has_fp8 = members
         .iter()
         .any(|&(_, kind)| matches!(kind, SegmentKind::Fp8Block | SegmentKind::Fp8Channel));
     let all_fp8 = members
         .iter()
         .all(|&(_, kind)| matches!(kind, SegmentKind::Fp8Block | SegmentKind::Fp8Channel));
-    let coded_columns = zero.is_none() || columns.is_multiple_of(GROUPED_INT_SPAN);
-    coded_columns && (!has_fp8 || all_fp8) && zeros.all(|other| Some(other) == zero)
+    !has_fp8 || all_fp8
 }
 
 fn check_moe_fused_run(
@@ -655,12 +644,26 @@ fn check_expert_swiglu(
                 rows > 0 && run.experts > 0
             }
         }
-        (ExpertBankKind::RawGroupedInt(a), ExpertBankKind::RawGroupedInt(b))
-            if a == b && moe_raw_fused_format(a) =>
-        {
-            rows > 0 && run.experts > 0 && !plan.sorts_routes(rows)
+        (ExpertBankKind::RawGroupedInt(a), ExpertBankKind::RawGroupedInt(b)) if a == b => {
+            raw_experts_covered(&plan, a, (rows, scratch), model)
         }
         _ => false,
+    }
+}
+
+/// Whether a fused launch takes a raw GGML expert bank at `rows` tokens.
+fn raw_experts_covered(
+    plan: &ExpertPlan,
+    format: GroupedIntFormat,
+    (rows, scratch): (usize, usize),
+    model: &ModelFacts,
+) -> bool {
+    match plan.raw_form(format, rows, scratch) {
+        Some(RawExpertForm::Rows) => true,
+        Some(RawExpertForm::Tiles { .. }) => {
+            model.kernels.raw_expert_tiles || !plan.sorts_routes(rows)
+        }
+        None => false,
     }
 }
 
@@ -697,14 +700,10 @@ fn check_expert_down_combine(
                 rows > 0 && run.experts > 0 && run.active > 0 && run.rows > 0
             }
         }
-        ExpertBankKind::RawGroupedInt(format) if moe_raw_fused_format(format) => {
-            rows > 0
-                && run.experts > 0
-                && run.active > 0
-                && run.rows > 0
-                && !plan.sorts_routes(rows)
+        ExpertBankKind::RawGroupedInt(format) => {
+            raw_experts_covered(&plan, format, (rows, scratch), model)
         }
-        _ => false,
+        ExpertBankKind::Other => false,
     }
 }
 

@@ -7,7 +7,7 @@ use super::super::driver::Function;
 use super::super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::super::runtime::Argument;
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer};
-use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
+use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntLayout};
 use crate::contract::kernels::{
     DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK,
     LMHEAD_TOP_BLOCKS, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers,
@@ -32,12 +32,18 @@ const VECTOR: usize = DENSE_GEMV_VECTOR;
 const VECTOR_BYTES: u64 = 16;
 const INPUT_ARGUMENTS: usize = 5;
 const INPUT_VECTORS: usize = 2;
-const LEADING_ARGUMENTS: usize = 3;
+const LEADING_ARGUMENTS: usize = 2;
 const ROWS_LEADING_ARGUMENTS: usize = 4;
-const SEGMENT_ARGUMENTS: usize = 5;
+/// Per segment: storage, weight, factors, output, rows, and the biases of a grouped launch.
+const SEGMENT_ARGUMENTS: usize = 6;
 const ROWS_SEGMENT_ARGUMENTS: usize = 3;
 const BF16_STORAGE: i32 = 0;
-const CODED_STORAGE: i32 = 1;
+/// Low bits of a grouped-integer segment's storage; its kind and zero point follow at
+/// [`KIND_SHIFT`] and [`ZERO_SHIFT`].
+const GROUPED_STORAGE: i32 = 1;
+const KIND_SHIFT: u32 = 8;
+const ZERO_SHIFT: u32 = 16;
+const STORAGE_MASK: i32 = 0xff;
 const FP8_BLOCK_STORAGE: i32 = 2;
 const FP8_CHANNEL_STORAGE: i32 = 3;
 const FP8_BLOCK_LEN: usize = 128;
@@ -75,7 +81,7 @@ const LMHEAD_COLUMN_STEP: usize = 128;
 enum EntryKind {
     SingleBf16,
     SingleBf16Io,
-    SingleCoded,
+    SingleGrouped,
     SingleFp8,
     Rows8,
     Rows8Bf16Io,
@@ -88,7 +94,7 @@ impl EntryKind {
         match self {
             Self::SingleBf16 => "dense_gemv_",
             Self::SingleBf16Io => "dense_gemv_bf16_",
-            Self::SingleCoded => "dense_gemv_coded_",
+            Self::SingleGrouped => "dense_gemv_grouped_",
             Self::SingleFp8 => "dense_gemv_fp8_",
             Self::Rows8 => "dense_gemv_rows8_",
             Self::Rows8Bf16Io => "dense_gemv_rows8_bf16_",
@@ -99,7 +105,7 @@ impl EntryKind {
 
     const fn splits(self) -> &'static [usize] {
         match self {
-            Self::SingleCoded => &SPLITS,
+            Self::SingleGrouped => &[SPLIT_8],
             Self::SingleBf16
             | Self::SingleBf16Io
             | Self::SingleFp8
@@ -175,7 +181,7 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     for kind in [
         EntryKind::SingleBf16,
         EntryKind::SingleBf16Io,
-        EntryKind::SingleCoded,
+        EntryKind::SingleGrouped,
         EntryKind::SingleFp8,
         EntryKind::Rows8,
         EntryKind::Rows8Bf16Io,
@@ -269,8 +275,10 @@ fn split(
     } else {
         MIN_SPLIT_8_COLUMNS
     };
-    if kind != EntryKind::SingleCoded
-        && columns >= min_split8
+    if kind == EntryKind::SingleGrouped {
+        return Ok(SPLIT_8);
+    }
+    if columns >= min_split8
         && blocks(units, SPLIT_4) < entries.multiprocessors * MIN_BLOCKS_PER_MULTIPROCESSOR
     {
         return Ok(SPLIT_8);
@@ -310,8 +318,8 @@ struct Operands {
     storage: i32,
     weight: u64,
     factors: u64,
+    biases: Option<u64>,
     units: usize,
-    zero: Option<u8>,
 }
 
 fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
@@ -328,30 +336,31 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
                 storage: BF16_STORAGE,
                 weight: weight.address(),
                 factors: 0,
+                biases: None,
                 units: outputs,
-                zero: None,
             }
         }
         SegmentWeight::Coded(weight) => {
-            let CodeOffset::Zero(zero) = weight.format.offset() else {
-                return Err(Error::invalid(
-                    "dense GEMV coded segment without a zero point",
-                ));
+            let kind = GroupedIntKind::of(weight.format)
+                .ok_or_else(|| Error::unsupported("dense GEMV grouped segment format"))?;
+            let zero = match weight.format.offset() {
+                CodeOffset::Zero(zero) => i32::from(zero),
+                CodeOffset::Bias => 0,
             };
             let layout = GroupedIntLayout::new(weight.format, outputs, columns)?;
-            if !SegmentWeight::takes(weight.format, outputs, columns)
-                || weight.codes.len() != layout.codes
+            if weight.codes.len() != layout.codes
                 || weight.factors.len() != layout.terms
-                || weight.biases.is_some()
+                || weight.biases.map(Buffer::len)
+                    != weight.format.has_biases().then_some(layout.terms)
             {
-                return Err(Error::invalid("dense GEMV coded segment layout"));
+                return Err(Error::invalid("dense GEMV grouped segment layout"));
             }
             Operands {
-                storage: CODED_STORAGE,
+                storage: GROUPED_STORAGE | (kind as i32) << KIND_SHIFT | zero << ZERO_SHIFT,
                 weight: weight.codes.address(),
                 factors: weight.factors.address(),
+                biases: weight.biases.map(Buffer::address),
                 units: outputs / GROUPED_INT_TILE_ROWS,
-                zero: Some(zero),
             }
         }
         SegmentWeight::Fp8Block {
@@ -370,8 +379,8 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
                 storage: FP8_BLOCK_STORAGE,
                 weight: weight.address(),
                 factors: scales.address(),
+                biases: None,
                 units: outputs,
-                zero: None,
             }
         }
         SegmentWeight::Fp8Channel { weight, scales } => {
@@ -385,8 +394,8 @@ fn operands(segment: &DenseSegment<'_>, columns: usize) -> Result<Operands> {
                 storage: FP8_CHANNEL_STORAGE,
                 weight: weight.address(),
                 factors: scales.address(),
+                biases: None,
                 units: outputs,
-                zero: None,
             }
         }
     })
@@ -429,6 +438,9 @@ fn retain_segments(recording: &Recording<'_>, segments: &[DenseSegment<'_>]) {
             SegmentWeight::Coded(weight) => {
                 recording.retain(weight.codes);
                 recording.retain(weight.factors);
+                if let Some(biases) = weight.biases {
+                    recording.retain(biases);
+                }
             }
             SegmentWeight::Fp8Block { weight, scales, .. }
             | SegmentWeight::Fp8Channel { weight, scales } => {
@@ -443,7 +455,6 @@ fn retain_segments(recording: &Recording<'_>, segments: &[DenseSegment<'_>]) {
 fn build_single_arguments(
     input: [Argument; INPUT_ARGUMENTS],
     columns: usize,
-    zero: Option<u8>,
     segments: &[DenseSegment<'_>],
     operands: &[Operands],
 ) -> Result<Vec<Argument>> {
@@ -454,7 +465,6 @@ fn build_single_arguments(
     arguments.extend([
         Argument::I32(extent_i32(columns)?),
         Argument::I32(extent_i32(segments.len())?),
-        Argument::I32(i32::from(zero.unwrap_or(0))),
     ]);
     let slot = |s: usize| operands.get(s);
     arguments.extend(
@@ -501,8 +511,9 @@ pub(super) fn project(
     for segment in segments {
         extent_i32(segment.out.len())?;
     }
-    let mut zeros = operands.iter().filter_map(|operand| operand.zero);
-    let zero = zeros.next();
+    let grouped = operands
+        .iter()
+        .any(|operand| operand.storage & STORAGE_MASK == GROUPED_STORAGE);
     let has_fp8_block = operands
         .iter()
         .any(|operand| operand.storage == FP8_BLOCK_STORAGE);
@@ -516,24 +527,22 @@ pub(super) fn project(
     let aligned = inputs
         .into_iter()
         .chain(operands.iter().flat_map(|operand| {
-            let need_factors = operand.storage == CODED_STORAGE || operand.storage == BF16_STORAGE;
             [
                 operand.weight,
-                if need_factors { operand.factors } else { 0 },
+                if has_fp8 { 0 } else { operand.factors },
+                operand.biases.unwrap_or(0),
             ]
         }))
         .all(|address| address.is_multiple_of(VECTOR_BYTES));
-    let coded_columns = zero.is_none() || columns.is_multiple_of(GROUPED_INT_SPAN);
-    if !aligned || !coded_columns || (has_fp8 && !all_fp8) || zeros.any(|other| Some(other) != zero)
-    {
+    if !aligned || (has_fp8 && !all_fp8) {
         return Ok(false);
     }
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
     let units: Vec<usize> = operands.iter().map(|operand| operand.units).collect();
-    let kind = if zero.is_some() {
-        EntryKind::SingleCoded
+    let kind = if grouped {
+        EntryKind::SingleGrouped
     } else if has_fp8 {
         EntryKind::SingleFp8
     } else {
@@ -547,7 +556,17 @@ pub(super) fn project(
         .function;
     let grid =
         u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
-    let arguments = build_single_arguments(input, columns, zero, segments, &operands)?;
+    let mut arguments = build_single_arguments(input, columns, segments, &operands)?;
+    if grouped {
+        arguments.extend((0..MAX_DENSE_SEGMENTS).map(|s| {
+            Argument::Address(
+                operands
+                    .get(s)
+                    .and_then(|operand| operand.biases)
+                    .unwrap_or(0),
+            )
+        }));
+    }
     retain_segments(recording, segments);
     record_3d(
         recording,

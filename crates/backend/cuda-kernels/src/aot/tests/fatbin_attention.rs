@@ -948,28 +948,43 @@ fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
         split_partial_launch_geometry(8, 2, 4, true, 1).expect("per_lane 4 lanes"),
         (8, 128)
     );
+    let plan = |heads, kv_heads, dim, block| DecodePlan {
+        heads,
+        kv_heads,
+        dim,
+        window: 0,
+        block,
+    };
+    // A block smaller than the unit the fast kernel resolves a page for.
     assert_eq!(
-        split_partial_launch(16, 8, 128, 1, false, 1).expect("fast split gqa2 d128"),
+        split_partial_launch(plan(16, 8, 128, 8), 1, false, 1).expect("short blocks"),
+        ("attn_split_partial", 8, 64)
+    );
+    assert_eq!(
+        split_partial_launch(plan(16, 8, 128, 64), 1, false, 1).expect("fast split gqa2 d128"),
         ("attn_split_partial_fast_d128", 8, 128)
     );
     assert_eq!(
-        split_partial_launch(8, 2, 256, 1, false, 1).expect("fast split gqa4 d256"),
+        split_partial_launch(plan(8, 2, 256, 64), 1, false, 1).expect("fast split gqa4 d256"),
         ("attn_split_partial_fast_d256", 2, 128)
     );
     assert_eq!(
-        split_partial_launch(16, 2, 128, 1, false, 1).expect("gqa8 falls back to general"),
+        split_partial_launch(plan(16, 2, 128, 64), 1, false, 1)
+            .expect("gqa8 falls back to general"),
         ("attn_split_partial", 2, 256)
     );
     assert_eq!(
-        split_partial_launch_bf16(16, 8, 128, 1, false, 1).expect("fast bf16 split gqa2 d128"),
+        split_partial_launch_bf16(plan(16, 8, 128, 64), 1, false, 1)
+            .expect("fast bf16 split gqa2 d128"),
         ("attn_split_partial_fast_d128_bf16", 8, 128)
     );
     assert_eq!(
-        split_partial_launch_bf16(8, 2, 256, 1, false, 1).expect("fast bf16 split gqa4 d256"),
+        split_partial_launch_bf16(plan(8, 2, 256, 64), 1, false, 1)
+            .expect("fast bf16 split gqa4 d256"),
         ("attn_split_partial_fast_d256_bf16", 2, 128)
     );
     assert_eq!(
-        split_partial_launch_bf16(16, 2, 128, 1, false, 1)
+        split_partial_launch_bf16(plan(16, 2, 128, 64), 1, false, 1)
             .expect("bf16 gqa8 falls back to general"),
         ("attn_split_partial_bf16", 2, 256)
     );

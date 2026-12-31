@@ -3,6 +3,7 @@
 #include "common/activation.cuh"
 #include "common/canonical_fp8.cuh"
 #include "common/convert.cuh"
+#include "common/grouped_int.cuh"
 #include "common/math.cuh"
 #include "common/mma.cuh"
 #include "common/pdl.cuh"

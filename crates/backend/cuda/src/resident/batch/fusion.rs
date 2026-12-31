@@ -16,7 +16,7 @@ use crate::{device::cublaslt::Support, mlp::ProjectionWeight};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Buffer, EmbeddingBatchPlan, FusionNormBuffers, FusionNormPlan, FusionShape, LinearRowsPlan,
-    Recording,
+    Recording, RowsKernel, RowsPlan,
 };
 use infer_ir::TensorNode;
 /// Returns false before recording when this embedding is outside the validated capability.
@@ -167,7 +167,7 @@ pub(in crate::resident) fn warm(builder: &mut BatchBuilder<'_>, rows: usize) -> 
 }
 
 /// Gather every embedding row, normalize every embedding and external hidden
-/// row in one launch, then project the `[lanes, 2 * hidden]` input with one vendor GEMM.
+/// row in one launch, then project the `[lanes, 2 * hidden]` input with one GEMM.
 fn record_wide(
     builder: &mut BatchBuilder<'_>,
     scope: &Recording<'_>,
@@ -188,7 +188,7 @@ fn record_wide(
     }
     // The owner holds the widest prompt's rows; a narrower rung's grid reads its leading lanes.
     let Some(FusionWeights {
-        projection: ProjectionWeight::Dense(weight),
+        projection,
         norms,
         epsilon,
         offset,
@@ -231,6 +231,23 @@ fn record_wide(
         .map_err(error)?;
     let output = arena.buffer(slot).map_err(error)?;
     let kernels = &builder.weights.kernels;
+    let ProjectionWeight::Dense(weight) = projection else {
+        return kernels
+            .projection
+            .rows(
+                scope,
+                &RowsPlan {
+                    kernel: RowsKernel::GroupedInt,
+                    rows: lanes,
+                    outputs: hidden,
+                    columns,
+                },
+                output,
+                rows,
+                projection.weight_ref()?,
+            )
+            .map_err(error);
+    };
     let vendor = vendor(builder).ok_or_else(|| error("fusion batch vendor support"))?;
     // Every graph fills these rows itself, so none may reuse a narrowing another one recorded.
     vendor.clear_narrow_cache();

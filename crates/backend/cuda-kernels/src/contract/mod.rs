@@ -14,12 +14,13 @@ pub mod geometry;
 pub mod grouped_int;
 pub mod stream_residual;
 pub use grouped_int::{
-    CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan,
-    GroupedIntWeight, NIBBLE_PAIR_STRIDE,
+    CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntKind, GroupedIntLayout,
+    GroupedIntPlan, GroupedIntWeight, NIBBLE_PAIR_STRIDE,
 };
 pub mod kernels;
 pub mod plan;
 pub mod ple;
+pub mod raw_experts;
 pub mod recording;
 pub mod target;
 pub mod vision;
@@ -87,12 +88,13 @@ pub use plan::{
     NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
     RaggedConvPlan, RaggedDeltaPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan, RouteTile,
     RowNormPlan, RowsKernel, RowsPlan, SamplePlan, SortedRouteGeometry, SplitGemmPlan, SplitPlan,
-    THREE_ROWS, UnaryOp, hc_up_gate_columns_supported, moe_raw_fused_format, moe_sorts_routes,
+    THREE_ROWS, UnaryOp, hc_up_gate_columns_supported, moe_sorts_routes,
 };
 pub use ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PLE_CHANNEL_WORD, PLE_CONV_ROWS, PleGatherFormat,
     PleGatherPlan, PleOps,
 };
+pub use raw_experts::{RawExpertBlock, RawExpertForm, RawExpertTile, raw_expert_block};
 pub use recording::{Foreign, ForeignTrace, Recording};
 pub use stream_residual::{
     QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,

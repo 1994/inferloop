@@ -8,7 +8,7 @@
 //! on those two properties, never on a format name.
 use crate::contract::buffer::Buffer;
 use infer_core::{Error, Result};
-use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
+use infer_ir::{CodeOffset, GROUPED_INT_SPAN, GroupedIntFormat};
 
 /// Output rows one grouped-int tile covers.
 pub const GROUPED_INT_TILE_ROWS: usize = 16;
@@ -88,6 +88,56 @@ impl CodePacking {
         match self {
             Self::NibbleHigh { .. } => Some(values / 2),
             Self::Nibble | Self::Byte => None,
+        }
+    }
+}
+
+/// Values per term group of the kinds compiled with two high bits, and of all other kinds.
+const HIGH_TWO_GROUP: usize = 16;
+const WIDE_GROUP: usize = 32;
+
+/// The packing and offset pairs the hand-written kernels are compiled for. Their order
+/// indexes entry tables and is the segment kinds of `gemv_grouped.cuh`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupedIntKind {
+    /// Nibbles with a zero point.
+    NibbleZero,
+    /// Nibbles with a bias per group.
+    NibbleBias,
+    /// Five-bit codes with a zero point.
+    HighOneZero,
+    /// Five-bit codes with a bias per group.
+    HighOneBias,
+    /// Six-bit codes with a zero point, in 16-value groups.
+    HighTwoZero,
+    /// Byte codes with a zero point.
+    ByteZero,
+}
+
+impl GroupedIntKind {
+    /// Number of kinds.
+    pub const COUNT: usize = 6;
+
+    /// The kind that reads `format`, when one is compiled for its packing, offset and group.
+    #[must_use]
+    pub const fn of(format: GroupedIntFormat) -> Option<Self> {
+        let bias = matches!(format.offset(), CodeOffset::Bias);
+        let packing = CodePacking::of(format);
+        let group = match packing {
+            CodePacking::NibbleHigh { high_bits: 2 } => HIGH_TWO_GROUP,
+            _ => WIDE_GROUP,
+        };
+        if format.group_values() != group {
+            return None;
+        }
+        match (packing, bias) {
+            (CodePacking::Nibble, false) => Some(Self::NibbleZero),
+            (CodePacking::Nibble, true) => Some(Self::NibbleBias),
+            (CodePacking::NibbleHigh { high_bits: 1 }, false) => Some(Self::HighOneZero),
+            (CodePacking::NibbleHigh { high_bits: 1 }, true) => Some(Self::HighOneBias),
+            (CodePacking::NibbleHigh { high_bits: 2 }, false) => Some(Self::HighTwoZero),
+            (CodePacking::Byte, false) => Some(Self::ByteZero),
+            _ => None,
         }
     }
 }
