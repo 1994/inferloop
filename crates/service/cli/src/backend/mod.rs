@@ -223,7 +223,8 @@ pub struct Selection {
     pub kv_cache_dtype: Option<infer_ir::KvCacheEncoding>,
     /// Lossy load-time encoding of floating-point projections (`--quantize-projections`).
     pub quantize_projections: QuantizeProjections,
-    pub gpu_memory_utilization: f64,
+    /// Fraction of device memory the engine may use; `None` selects the backend's default.
+    pub gpu_memory_utilization: Option<f64>,
     /// Measure uncovered geometries; both modes reuse validated cached choices.
     pub autotune: bool,
     /// Device time the backend measures (`--device-timing`).

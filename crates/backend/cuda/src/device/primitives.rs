@@ -88,6 +88,14 @@ impl CudaDevice {
     }
 }
 
+impl CudaDevice {
+    /// Whether the device computes in the host's memory, which other programs need as well.
+    #[must_use]
+    pub const fn shares_host_memory(&self) -> bool {
+        self.properties.unified_memory
+    }
+}
+
 impl Device for CudaDevice {
     type Buffer = CudaBuffer;
     type Fence = CudaFence;

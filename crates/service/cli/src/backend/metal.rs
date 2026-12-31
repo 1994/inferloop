@@ -1,6 +1,7 @@
 use super::{QuantizeProjections, SelectedBackend, Selection, SpeculativeTokens, speculation};
 use crate::constants::DEFAULT_KV_PAGE_TOKENS;
 use crate::constants::DEFAULT_STAGING_MIB;
+use crate::constants::DEFAULT_UNIFIED_MEMORY_UTILIZATION;
 use crate::constants::MIB;
 use crate::support::memory::utilization_bytes;
 use infer_backend_metal::{MetalBackend, MetalConfig};
@@ -26,7 +27,12 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     let _ = (selection.autotune, selection.pool_capture);
     let recommended = MetalBackend::recommended_memory_bytes()
         .ok_or_else(|| Error::unsupported("no Metal device available"))?;
-    let share = utilization_bytes(recommended, selection.gpu_memory_utilization)?;
+    let share = utilization_bytes(
+        recommended,
+        selection
+            .gpu_memory_utilization
+            .unwrap_or(DEFAULT_UNIFIED_MEMORY_UTILIZATION),
+    )?;
     let memory_bytes = if memory_bytes == 0 {
         share
     } else {

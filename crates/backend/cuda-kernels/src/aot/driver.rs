@@ -15,8 +15,9 @@ use infer_core::{Error, ErrorCode, Fault, Result};
 use libloading::Library;
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
+use std::fmt::Display;
 use std::marker::PhantomData;
-use std::mem::size_of_val;
+use std::mem::{ManuallyDrop, size_of_val};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::result::Result as StdResult;
@@ -25,9 +26,11 @@ use std::sync::Arc;
 use std::sync::{OnceLock, RwLock, TryLockError};
 
 mod ordered;
+mod registered;
 mod tensor_map;
 pub mod trace;
 
+use registered::{HostPages, MemHostRegister, MemHostUnregister};
 pub use tensor_map::encode_tensor_map;
 
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
@@ -202,6 +205,8 @@ struct Driver {
     event_elapsed: EventElapsed,
     mem_alloc_host: MemAllocHost,
     mem_free_host: MemFreeHost,
+    mem_host_register: MemHostRegister,
+    mem_host_unregister: MemHostUnregister,
     launch_host_func: LaunchHostFunc,
     ordered: ordered::Calls,
 }
@@ -257,6 +262,8 @@ impl Driver {
             event_elapsed: symbol(&library, b"cuEventElapsedTime\0")?,
             mem_alloc_host: symbol(&library, b"cuMemAllocHost_v2\0")?,
             mem_free_host: symbol(&library, b"cuMemFreeHost\0")?,
+            mem_host_register: symbol(&library, b"cuMemHostRegister_v2\0")?,
+            mem_host_unregister: symbol(&library, b"cuMemHostUnregister\0")?,
             launch_host_func: symbol(&library, b"cuLaunchHostFunc\0")?,
             ordered: ordered::Calls::load(&library)?,
             _library: library,
@@ -760,20 +767,15 @@ impl Device {
         let bytes = bytes.max(1);
         // SAFETY: `pointer` is writable and the context is current; ownership moves into `Pinned`.
         let status = unsafe { (self.session.driver.mem_alloc_host)(&raw mut pointer, bytes) };
-        self.session.driver.check(status).map_err(|error| {
-            // Whatever the driver reports, such as an operating system limit on locked memory,
-            // the host has no room for the pages; the device is fine.
-            Error::new(
-                ErrorCode::Capacity,
-                format!("cannot page-lock {bytes} bytes of host memory: {error}"),
-            )
-        })?;
+        let checked = self.session.driver.check(status);
+        checked.map_err(|error| no_locked_memory(bytes, &error))?;
         // SAFETY: the driver just allocated `bytes` writable host bytes at `pointer`.
         unsafe { ptr::write_bytes(pointer.cast::<u8>(), 0, bytes) };
         Ok(Pinned {
             session: Arc::clone(&self.session),
             pointer,
             bytes,
+            registered: None,
         })
     }
 
@@ -1329,6 +1331,18 @@ pub struct Pinned {
     session: Arc<Session>,
     pointer: *mut c_void,
     bytes: usize,
+    /// The memory when this process allocated it, freed once unregistered; `None` for the
+    /// driver's own.
+    registered: Option<ManuallyDrop<HostPages>>,
+}
+
+/// Whatever the driver reports, such as an operating system limit on locked memory, the host has
+/// no room for the pages; the device is fine.
+fn no_locked_memory(bytes: usize, reason: &dyn Display) -> Error {
+    Error::new(
+        ErrorCode::Capacity,
+        format!("cannot page-lock {bytes} bytes of host memory: {reason}"),
+    )
 }
 
 impl Pinned {
@@ -1350,6 +1364,10 @@ impl Drop for Pinned {
         // A queued copy may still use this memory, so drain both streams before freeing. On a
         // failed device it leaks instead: the device may still write to it.
         if self.session.synchronize().is_err() || self.session.synchronize_bulk().is_err() {
+            return;
+        }
+        if let Some(pages) = self.registered.take() {
+            self.session.unregister(pages);
             return;
         }
         // SAFETY: the memory was allocated by this object and is freed once.

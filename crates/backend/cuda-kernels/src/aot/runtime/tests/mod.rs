@@ -416,7 +416,7 @@ const PARKED_ELEMENTS: usize = 3 * 1024 * 1024 + 7;
 #[ignore = "cuda-device: requires a CUDA device"]
 fn parking_and_restoring_never_wait_for_a_busy_device() -> Result<()> {
     let (device, _) = Device::open(0)?;
-    let shelf = HostShelf::new(&device, 0);
+    let shelf = HostShelf::new(&device, 0, 0)?;
     let values: Vec<u32> = (0..).take(PARKED_ELEMENTS).collect();
     let uploaded = device.upload(values.clone())?;
     let small = device.upload(vec![5u32, 6, 7])?;
@@ -444,7 +444,7 @@ fn parking_and_restoring_never_wait_for_a_busy_device() -> Result<()> {
 #[ignore = "cuda-device: requires a CUDA device"]
 fn a_block_given_back_with_copies_queued_can_be_refilled() -> Result<()> {
     let (device, _) = Device::open(0)?;
-    let shelf = HostShelf::new(&device, 0);
+    let shelf = HostShelf::new(&device, 0, 0)?;
     let sources = [vec![1u32; 4], vec![2; 4], vec![3; 4]];
     let uploaded = sources
         .iter()
@@ -472,7 +472,7 @@ const TWO_BLOCKS: u64 = 8 * 1024 * 1024;
 #[ignore = "cuda-device: requires a CUDA device"]
 fn a_shelf_pins_its_budget_ahead_and_the_rest_on_demand() -> Result<()> {
     let (device, _) = Device::open(0)?;
-    let shelf = HostShelf::new(&device, TWO_BLOCKS);
+    let shelf = HostShelf::new(&device, TWO_BLOCKS, TWO_BLOCKS)?;
     assert_eq!(shelf.ready()?, 2);
     let values: Vec<u32> = (0..).take(PARKED_ELEMENTS).collect();
     let uploaded = device.upload(values.clone())?;
@@ -483,6 +483,23 @@ fn a_shelf_pins_its_budget_ahead_and_the_rest_on_demand() -> Result<()> {
     drop(parked);
     assert_eq!(shelf.ready()?, 4);
     assert_eq!(device.read(&restored)?, values);
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn a_shelf_grows_to_its_budget_in_the_background() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let shelf = HostShelf::new(&device, 0, TWO_BLOCKS)?;
+    let deadline = Instant::now() + WAKE_LIMIT;
+    while shelf.ready()? < 2 {
+        assert!(Instant::now() < deadline, "blocks were not pinned ahead");
+        sleep(Duration::from_millis(1));
+    }
+    // Two blocks are the whole budget, so a third is pinned by its user.
+    let uploaded = device.upload(vec![7u8; 9 * 1024 * 1024])?;
+    drop(shelf.pack().park(&uploaded)?);
+    assert_eq!(shelf.ready()?, 3);
     Ok(())
 }
 

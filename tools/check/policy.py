@@ -257,6 +257,7 @@ UNSAFE_LOW_LEVEL_LAYERS = (
     # Unified CUDA AOT driver/runtime/contract layer.
     "crates/backend/cuda-kernels/src/aot/driver.rs",
     "crates/backend/cuda-kernels/src/aot/driver/ordered.rs",
+    "crates/backend/cuda-kernels/src/aot/driver/registered.rs",
     "crates/backend/cuda-kernels/src/aot/driver/tensor_map.rs",
     "crates/backend/cuda-kernels/src/aot/runtime.rs",
     "crates/backend/cuda-kernels/src/aot/runtime/",
@@ -300,6 +301,10 @@ UNSAFE_BUDGET = {
     # that allocate, copy and free without waiting for the device. Remove this entry and the
     # file's other two entries if snapshots stop using them.
     "crates/backend/cuda-kernels/src/aot/driver/ordered.rs": 27,
+    # Tracked by #684: `cuMemHostRegister`, the only way to lock host memory without stopping
+    # launches while its pages are prepared. Remove this entry if parked prefixes stop growing
+    # their host memory while serving.
+    "crates/backend/cuda-kernels/src/aot/driver/registered.rs": 5,
     # Tracked by #728: `cuTensorMapEncodeTiled`, the only way to describe the copy the FA3 kernels
     # load queries with. Remove this entry and the file's other entries if no kernel takes one.
     "crates/backend/cuda-kernels/src/aot/driver/tensor_map.rs": 2,
@@ -353,6 +358,7 @@ UNSAFE_BUDGET = {
 CUDA_KERNELS_UNSAFE_ALLOWED = (
     "crates/backend/cuda-kernels/src/aot/driver.rs",
     "crates/backend/cuda-kernels/src/aot/driver/ordered.rs",
+    "crates/backend/cuda-kernels/src/aot/driver/registered.rs",
     "crates/backend/cuda-kernels/src/aot/driver/tensor_map.rs",
     "crates/backend/cuda-kernels/src/aot/runtime.rs",
     "crates/backend/cuda-kernels/src/aot/runtime/",
