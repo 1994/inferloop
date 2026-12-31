@@ -55,7 +55,7 @@
      "3.0.10"
     ]
    },
-   "edges": 876,
+   "edges": 877,
    "features": [
     "cuda"
    ],
@@ -123,6 +123,6 @@
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "f83dd3586a7da4f96aac6667d1507f015cc317db4c42881920c35b0beb77f43f",
+ "lockfile_sha256": "5b184d43c091c0db3e33ac5b3811c88eb866f7a3f54f05cef6610303559e1faf",
  "schema": 1
 }
