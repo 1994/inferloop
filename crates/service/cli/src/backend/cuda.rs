@@ -1,5 +1,7 @@
 use super::{SelectedBackend, Selection};
-use crate::constants::{DEFAULT_GPU_MEMORY_UTILIZATION, GIB_U64, MIB_U64};
+use crate::constants::{
+    DEFAULT_GPU_MEMORY_UTILIZATION, DEFAULT_UNIFIED_MEMORY_UTILIZATION, GIB_U64, MIB_U64,
+};
 use crate::support::memory::utilization_bytes;
 use infer_backend_cuda::Arch;
 use infer_backend_cuda::device::{ColdPath, CudaDevice, DeviceProfile};
@@ -107,15 +109,21 @@ fn load_once(
     // Account for CUDA context and any pre-existing allocations so --gpu-memory-utilization
     // bounds real driver-visible (nvidia-smi) usage.
     let pre_load_driver_used = total.saturating_sub(free);
+    let utilization = memory_utilization(selection, device.shares_host_memory());
     // vLLM semantics: the utilization fraction bounds the whole engine, context and weights included.
-    let share = utilization_bytes(total, memory_utilization(selection))?;
+    let share = utilization_bytes(total, utilization)?;
     let requested = share.min(if memory_bytes == 0 {
         total
     } else {
         memory_bytes
     });
     let limit = requested.min(total.saturating_sub(GIB_U64));
-    let budget = LoadBudget { limit, free, total };
+    let budget = LoadBudget {
+        limit,
+        free,
+        total,
+        utilization,
+    };
     let (summary, mut package) =
         preflight_and_report(path, &device, budget, limit, memory_bytes, selection, auto)?;
     attach_selected_draft(path, selection, &mut package)?;
@@ -124,7 +132,7 @@ fn load_once(
         package,
         build_load_options(selection, &summary, limit),
     )
-    .map_err(|error| load_failure(&error, budget, selection))?;
+    .map_err(|error| load_failure(&error, budget))?;
     report_tuning(loaded.tuning());
     // Prompt scratch is allocated with the first sequence and shared by all of them.
     let weights_used = free.saturating_sub(
@@ -142,7 +150,7 @@ fn load_once(
             needed: used,
             available: limit,
         });
-        return Err(load_failure(&error, budget, selection));
+        return Err(load_failure(&error, budget));
     };
     tracing::info!(
         target: "infer::load",
@@ -187,7 +195,7 @@ fn load_once(
             selection.pool_capture
         },
     )
-    .map_err(|error| load_failure(&error, budget, selection))?;
+    .map_err(|error| load_failure(&error, budget))?;
     Ok(SelectedBackend::Cuda(Box::new(backend)))
 }
 
@@ -254,7 +262,7 @@ fn preflight_and_report(
         limit,
         selection,
     )
-    .map_err(|error| load_failure(&error, budget, selection))?;
+    .map_err(|error| load_failure(&error, budget))?;
     tracing::info!(
         target: "infer::load",
         phase = "package",
@@ -370,25 +378,29 @@ struct LoadBudget {
     free: u64,
     /// Total device memory.
     total: u64,
+    /// Fraction of the total this load may use.
+    utilization: f64,
 }
 
-/// Fraction of the device this load may use.
-fn memory_utilization(selection: &Selection) -> f64 {
-    selection
-        .gpu_memory_utilization
-        .unwrap_or(DEFAULT_GPU_MEMORY_UTILIZATION)
+/// Fraction of the device this load may use, given whether the host computes in the same memory.
+fn memory_utilization(selection: &Selection, unified: bool) -> f64 {
+    selection.gpu_memory_utilization.unwrap_or(if unified {
+        DEFAULT_UNIFIED_MEMORY_UTILIZATION
+    } else {
+        DEFAULT_GPU_MEMORY_UTILIZATION
+    })
 }
 
 /// Attach the load budget to a failure more device memory could fix, so its report shows what
 /// the plan had to work with; other failures pass through unchanged.
-fn load_failure(error: &Error, budget: LoadBudget, selection: &Selection) -> Error {
+fn load_failure(error: &Error, budget: LoadBudget) -> Error {
     if !may_be_device_shortage(error) {
         return error.clone();
     }
     error.clone().with_context(format!(
         "load within {} (--gpu-memory-utilization {}) of {} total, {} free before the load",
         human_bytes(budget.limit),
-        memory_utilization(selection),
+        budget.utilization,
         human_bytes(budget.total),
         human_bytes(budget.free)
     ))
@@ -437,7 +449,7 @@ fn report_environment(
     );
     tracing::info!(
         target: "infer::load",
-        gpu_memory_utilization = memory_utilization(selection),
+        gpu_memory_utilization = budget.utilization,
         "device budget {} of {} total after {} reservation",
         human_bytes(budget.limit),
         human_bytes(budget.total),

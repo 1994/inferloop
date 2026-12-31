@@ -12,8 +12,9 @@ use std::sync::Arc;
 pub(super) type MemHostRegister = unsafe extern "C" fn(*mut c_void, usize, u32) -> CuResult;
 pub(super) type MemHostUnregister = unsafe extern "C" fn(*mut c_void) -> CuResult;
 
-/// Bytes of a small page, the unit in which memory is locked.
-const PAGE_BYTES: usize = 4096;
+/// Largest page size a supported host is built with (64 KiB on some Arm servers). Memory is
+/// locked in whole pages, so an allocation aligned to this shares none with its neighbours.
+const PAGE_BYTES: usize = 64 * 1024;
 /// `cuMemHostRegister` without flags: memory for copies only.
 const REGISTER_DEFAULT: u32 = 0;
 

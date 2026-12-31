@@ -13,7 +13,7 @@
 | BF16 池化 / prompt 投影 | `tuning/pool_dense.rs`：按实际行数比较 GEMV 与各 tile 的 tensor-core kernel，候选须与基线逐位相同 | `pooled dense choice …` |
 | 融合 SwiGLU tile | `tuning/resident_gemm/swiglu`：完整 codes / scales 逐位校验 | — |
 | attention、递推、norm | `tuning/attention`、`tuning/recurrent`、`tuning/gated_norm` 各自按形状实测 | `preparing hardware attention choices` |
-| 显存预算 | `min(显存总量 × gpu_memory_utilization, 空闲 − 1 GiB)`，比例默认为 1 | `device budget …` |
+| 显存预算 | `min(显存总量 × gpu_memory_utilization, 空闲 − 1 GiB)`，比例默认为 1，与主机共用内存的设备为 0.9 | `device budget …` |
 | 槽位与 KV | 扣除固定开销后按实际请求长度报价；`serve` 启动时按零需求捕获实体池 | `planned pooled CUDA serving storage …` |
 | prompt 宽度 | 按 arena 预算在若干档宽度中选择 | `prompt width rung width=…` |
 

@@ -100,7 +100,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "JSON", value_parser = parse_media_limits)]
     pub(super) limit_mm_per_prompt: Option<MediaLimits>,
     /// Fraction of device memory the engine may use, as in vLLM (0 disables the cap). By default
-    /// it uses the whole GPU except a small reserve, or 0.9 of what a Mac recommends for its GPU.
+    /// it uses a whole GPU except a small reserve, or 0.9 where the GPU shares the host's memory.
     #[arg(long, global = true)]
     pub(super) gpu_memory_utilization: Option<f64>,
     #[command(subcommand)]

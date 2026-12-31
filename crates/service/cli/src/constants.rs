@@ -12,9 +12,9 @@ pub const GIB_U64: u64 = 1024 * MIB_U64;
 /// loader keeps its device reserve free whatever the fraction.
 #[cfg(cuda_backend)]
 pub const DEFAULT_GPU_MEMORY_UTILIZATION: f64 = 1.0;
-/// Fraction of the memory recommended for the GPU that the engine may use on a machine whose
-/// other programs share it, when `--gpu-memory-utilization` is omitted.
-#[cfg(metal_backend)]
+/// Fraction the engine may use, when `--gpu-memory-utilization` is omitted, of GPU memory that
+/// the machine's other programs share.
+#[cfg(any(cuda_backend, metal_backend))]
 pub const DEFAULT_UNIFIED_MEMORY_UTILIZATION: f64 = 0.9;
 /// Host-memory budget used when `--host-memory-mib` is omitted on the CPU test backend.
 /// Native device backends derive their own budget from the device instead.
