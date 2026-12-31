@@ -52,6 +52,7 @@ __device__ __forceinline__ void rec_chunk_normalize_impl(
     }
 }
 
+// Prepares chunk `c_idx` of the `limit` rows at the pointers; heads are `lanes` rows apart.
 template <typename ActT>
 __device__ __forceinline__ void rec_chunk_prepare_impl(
     uint16_t* __restrict__ u,
@@ -69,15 +70,15 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     int key_run,
     int dim,
     int lanes,
-    int chunk) {
+    int chunk,
+    int c_idx, int limit) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int head = static_cast<int>(blockIdx.x);
-    const int c_idx = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP_SIZE;
     const int lane = tid & (WARP_SIZE - 1);
     const int row_beg = c_idx * chunk;
-    if (head >= vh || row_beg >= lanes) {
+    if (head >= vh || row_beg >= limit) {
         return;
     }
     const int base = metadata[0];
@@ -89,7 +90,7 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     const int offset = metadata[2];
     const int key = (head / key_run) % kh;
     const int qkv_stride = 2 * kh + vh;
-    const int c_len = min(chunk, lanes - row_beg);
+    const int c_len = min(chunk, limit - row_beg);
 
     __shared__ float s_b[MAX_CHUNK];
     __shared__ float s_g[MAX_CHUNK];
@@ -271,7 +272,9 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
     int dim,
     int lanes,
     int chunk) {
-    rec_chunk_prepare_impl(u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk);
+    rec_chunk_prepare_impl(
+        u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk,
+        static_cast<int>(blockIdx.y), lanes);
 }
 
 __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare_bf16(
@@ -291,7 +294,9 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare_bf
     int dim,
     int lanes,
     int chunk) {
-    rec_chunk_prepare_impl(u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk);
+    rec_chunk_prepare_impl(
+        u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk,
+        static_cast<int>(blockIdx.y), lanes);
 }
 
 }  // extern "C"

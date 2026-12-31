@@ -13,6 +13,8 @@ mod fatbin_prompt_boundary;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_prompt_experts;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod fatbin_ragged_chunks;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_recurrent;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_replay;

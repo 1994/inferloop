@@ -13,8 +13,8 @@ use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
     DeltaBuffers, DeltaScanBf16Buffers, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers,
-    PreparedDeltaBuffers, RaggedConvBf16Buffers, RaggedConvBuffers, RaggedDeltaBf16Buffers,
-    RaggedDeltaBuffers, Recurrent,
+    PreparedDeltaBuffers, RaggedChunkScratch, RaggedConvBf16Buffers, RaggedConvBuffers,
+    RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent,
 };
 use crate::contract::plan::{
     ConvKernel, DeltaKernel, DeltaStepPlan, RaggedConvPlan, RaggedDeltaPlan, RecurrentShape,
@@ -22,6 +22,8 @@ use crate::contract::plan::{
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::{Arc, OnceLock};
+
+mod ragged_chunks;
 
 const RECURRENT_CONV_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-conv.fatbin"));
@@ -119,13 +121,20 @@ const DELTA_ENTRIES: [&str; 26] = [
     "rec_delta_tree_commit_bf16",
 ];
 
-const CHUNK_ENTRIES: [&str; 6] = [
+const CHUNK_ENTRIES: [&str; 13] = [
     "rec_chunk_normalize",
     "rec_chunk_normalize_bf16",
     "rec_chunk_prepare",
     "rec_chunk_prepare_bf16",
     "rec_chunk_scan",
     "rec_chunk_scan_mma",
+    "rec_ragged_normalize",
+    "rec_ragged_normalize_bf16",
+    "rec_ragged_prepare",
+    "rec_ragged_prepare_bf16",
+    "rec_ragged_scan",
+    "rec_ragged_transpose",
+    "rec_ragged_transpose_bf16",
 ];
 
 fn recurrent_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
@@ -1332,8 +1341,9 @@ impl Recurrent for FatbinRecurrent {
                 header: buffers.header,
                 row_meta: buffers.row_meta,
                 batch_info: buffers.batch_info,
+                chunks: buffers.chunks,
             },
-            "rec_delta_ragged",
+            &ragged_chunks::F32_SYMBOLS,
         )
     }
 
@@ -1359,8 +1369,9 @@ impl Recurrent for FatbinRecurrent {
                 header: buffers.header,
                 row_meta: buffers.row_meta,
                 batch_info: buffers.batch_info,
+                chunks: buffers.chunks,
             },
-            "rec_delta_ragged_bf16",
+            &ragged_chunks::BF16_SYMBOLS,
         )
     }
 }
@@ -2289,7 +2300,7 @@ impl FatbinRecurrent {
             Buffer<'_, T>,
         ),
         aux: RaggedDeltaAux<'_>,
-        symbol: &'static str,
+        symbols: &ragged_chunks::Symbols,
     ) -> Result<()> {
         let RaggedDeltaAux {
             decay,
@@ -2297,6 +2308,7 @@ impl FatbinRecurrent {
             header,
             row_meta,
             batch_info,
+            chunks: _,
         } = aux;
         let RaggedDeltaPlan {
             key_heads: kh,
@@ -2327,7 +2339,15 @@ impl FatbinRecurrent {
         recording.retain(header);
         recording.retain(row_meta);
         recording.retain(batch_info);
-        let func = recurrent_function(self.ordinal, symbol)?;
+        let chunked = self.record_ragged_chunks(
+            recording,
+            plan,
+            (out, qkv, beta, alpha),
+            (state_arg, is_bf16 != 0),
+            &aux,
+            symbols,
+        )?;
+        let func = recurrent_function(self.ordinal, symbols.serial)?;
         let grid_x = u32_of(
             max_segments
                 .checked_add(1)
@@ -2359,6 +2379,7 @@ impl FatbinRecurrent {
                 Argument::I32(idx(slots)?),
                 Argument::I32(idx(max_segments)?),
                 Argument::I32(is_bf16),
+                Argument::I32(idx(chunked)?),
             ],
         )
     }
@@ -2371,6 +2392,7 @@ struct RaggedDeltaAux<'a> {
     header: Buffer<'a, i32>,
     row_meta: Buffer<'a, i32>,
     batch_info: Buffer<'a, i32>,
+    chunks: Option<RaggedChunkScratch<'a>>,
 }
 
 fn validate_ragged_delta_plan(

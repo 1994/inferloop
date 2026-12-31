@@ -1942,6 +1942,7 @@ fn launch_delta_ragged(
                     header: fixture.header.buffer(),
                     row_meta: fixture.row_meta.buffer(),
                     batch_info: fixture.batch_info.buffer(),
+                    chunks: None,
                 },
             )
         })
@@ -1967,6 +1968,7 @@ fn launch_delta_ragged(
                     header: fixture.header.buffer(),
                     row_meta: fixture.row_meta.buffer(),
                     batch_info: fixture.batch_info.buffer(),
+                    chunks: None,
                 },
             )
         })

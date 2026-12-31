@@ -890,6 +890,34 @@ fn lower_verify_pair(
     Ok(plans)
 }
 
+/// Plan the row-independent fused run that opens at `index` of a prompt or ragged graph; returns
+/// its last node.
+fn lower_prompt_fused_run(
+    graph: &DataflowGraph,
+    index: usize,
+    layout: &ArenaLayout,
+    (model, prepared): (&ModelFacts, &PreparedFacts),
+    (mlp, quant, unwritten): (&PureMlpPlan, &QuantPairPlan, &BTreeSet<TensorId>),
+    plans: &mut [NodePlan],
+) -> Option<usize> {
+    if !prompt_fused_run_eligible(graph, index, model, mlp, quant, unwritten) {
+        return None;
+    }
+    let (launch, covered) = lower_fused_run(
+        graph,
+        index,
+        CaptureMode::Batched,
+        RunState::External,
+        layout,
+        model,
+        prepared,
+    )?;
+    plans[index] = NodePlan::Fused(launch);
+    let last = index + covered - 1;
+    mark_covered(plans, index, last);
+    Some(last)
+}
+
 fn prompt_fused_run_eligible(
     graph: &DataflowGraph,
     index: usize,
@@ -1048,20 +1076,15 @@ fn lower_prompt(
             continue;
         }
         if !profiled
-            && prompt_fused_run_eligible(graph, index, model, &mlp, &quant, &unwritten)
-            && let Some((launch, covered)) = lower_fused_run(
+            && let Some(last) = lower_prompt_fused_run(
                 graph,
                 index,
-                CaptureMode::Batched,
-                RunState::External,
                 &layout,
-                model,
-                prepared,
+                (model, prepared),
+                (&mlp, &quant, &unwritten),
+                &mut plans,
             )
         {
-            plans[index] = NodePlan::Fused(launch);
-            let last = index + covered - 1;
-            mark_covered(&mut plans, index, last);
             index = last + 1;
             continue;
         }
@@ -1115,6 +1138,11 @@ fn lower_ragged(
     let layout = ArenaLayout::plan(graph, bucket, graph.logits, model.activation_dtype)?;
     let mlp = PureMlpPlan::plan(graph, &layout, model, prepared, PureMlpMerging::Library);
     let dense = DensePlan::new(graph, graph.logits);
+    let quant = QuantPairPlan::from_contracts(
+        graph,
+        |id| model.is_constant(id),
+        |id| model.projections.get(&id).and_then(|f| f.quant_kind()),
+    );
     let mut unwritten = mlp.unwritten.clone();
     let mut plans = vec![NodePlan::Omitted; graph.nodes.len()];
     let mut index = 0;
@@ -1123,6 +1151,17 @@ fn lower_ragged(
         if let Some(owner) = mlp.absorbed_by(index) {
             plans[index] = NodePlan::Covered { by: owner };
             index += 1;
+            continue;
+        }
+        if let Some(last) = lower_prompt_fused_run(
+            graph,
+            index,
+            &layout,
+            (model, prepared),
+            (&mlp, &quant, &unwritten),
+            &mut plans,
+        ) {
+            index = last + 1;
             continue;
         }
         if let Some((plan, last)) = lower_specialized_prompt_node(

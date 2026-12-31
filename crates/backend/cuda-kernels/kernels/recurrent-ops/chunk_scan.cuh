@@ -3,12 +3,13 @@
 
 #include "chunk_state.cuh"
 
-extern "C" {
+namespace {
 
-// Three blocks fit one SM, so the 384 blocks of a 48-head model run in one wave on current cards.
-// With `boundary`, the state after the first `metadata[3]` tokens is stored there as well; zero
-// stores none.
-__global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Carries the state across the `limit` rows at the pointers; heads are `lanes` rows apart. With
+// `boundary`, the state after the first `boundary_rows` of the `count` tokens is stored there as
+// well; zero stores none.
+__device__ __forceinline__ void rec_chunk_scan_mma_impl(
     void* __restrict__ state,
     float* __restrict__ out,
     const uint16_t* __restrict__ u,
@@ -17,7 +18,6 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     const uint16_t* __restrict__ keys,
     const uint16_t* __restrict__ p,
     const float* __restrict__ cumulative,
-    const int* __restrict__ metadata,
     int kh,
     int vh,
     int key_run,
@@ -25,8 +25,10 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     int lanes,
     int chunk,
     int state_is_bf16,
-    void* __restrict__ boundary) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    void* __restrict__ boundary,
+    int limit,
+    int count,
+    int boundary_rows) {
     constexpr int MMA_DIM = SCAN_MMA_DIM;
     constexpr int V_TILE = 16;
     constexpr int SCAN_THREADS = SCAN_MMA_THREADS;
@@ -42,10 +44,8 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     const int vw = warp & 1;    // 0 -> v in [0, 8),  1 -> v in [8, 16)
     const int group = lane >> 2;
     const int col_pair = (lane & 3) * 2;
-    const int count = metadata[1];
     const int key = (head / key_run) % kh;
     const int64_t head_st_base = static_cast<int64_t>(head) * MMA_DIM * MMA_DIM + v_beg;
-    const int boundary_rows = boundary != nullptr ? metadata[3] : 0;
     const StateTile tile{head_st_base, kw, vw, group, col_pair};
 
     // Warp (kw, vw) holds [64, 8] slice of state S in MMA D-fragment layout:
@@ -63,7 +63,7 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
         s_reg[kb][3] = state_load(state, head_st_base + static_cast<int64_t>(k_hi) * MMA_DIM + vc1, state_is_bf16);
     }
 
-    const int active_chunks = min((count + chunk - 1) / chunk, (lanes + chunk - 1) / chunk);
+    const int active_chunks = min((count + chunk - 1) / chunk, (limit + chunk - 1) / chunk);
     __shared__ float s_g[MAX_CHUNK];
     __shared__ float s_exp_g[MAX_CHUNK];
     __shared__ float s_exp_decay[MAX_CHUNK];
@@ -84,7 +84,7 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     StagedUpdates updates;
     const int u_column = kw == 1 ? v_beg + vw * 8 + col_pair : -1;
     auto rows_of = [&](int c_idx) {
-        return c_idx < active_chunks ? min(chunk, lanes - c_idx * chunk) : 0;
+        return c_idx < active_chunks ? min(chunk, limit - c_idx * chunk) : 0;
     };
     float gate = 0.0f;
     if (tid < rows_of(0)) {
@@ -268,31 +268,43 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
         __syncthreads();
     }
 
-    for (int lane_idx = active_chunks * chunk + tid; lane_idx < lanes; lane_idx += SCAN_THREADS) {
+    for (int lane_idx = active_chunks * chunk + tid; lane_idx < limit; lane_idx += SCAN_THREADS) {
         const int64_t o_base = (static_cast<int64_t>(head) * lanes + lane_idx) * MMA_DIM + v_beg;
         for (int vc = 0; vc < V_TILE; ++vc) {
             out[o_base + vc] = 0.0f;
         }
     }
     tile.store_state(state, s_reg, state_is_bf16);
-#else
-    (void)state;
-    (void)out;
-    (void)u;
-    (void)w;
-    (void)queries;
-    (void)keys;
-    (void)p;
-    (void)cumulative;
-    (void)metadata;
-    (void)kh;
-    (void)vh;
-    (void)key_run;
-    (void)dim;
-    (void)lanes;
-    (void)chunk;
-    (void)state_is_bf16;
-    (void)boundary;
+}
+#endif
+
+}  // namespace
+
+extern "C" {
+
+// Three blocks fit one SM, so the 384 blocks of a 48-head model run in one wave on current cards.
+__global__ void __launch_bounds__(SCAN_MMA_THREADS, 3) rec_chunk_scan_mma(
+    void* __restrict__ state,
+    float* __restrict__ out,
+    const uint16_t* __restrict__ u,
+    const uint16_t* __restrict__ w,
+    const uint16_t* __restrict__ queries,
+    const uint16_t* __restrict__ keys,
+    const uint16_t* __restrict__ p,
+    const float* __restrict__ cumulative,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int lanes,
+    int chunk,
+    int state_is_bf16,
+    void* __restrict__ boundary) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    rec_chunk_scan_mma_impl(
+        state, out, u, w, queries, keys, p, cumulative, kh, vh, key_run, dim, lanes, chunk,
+        state_is_bf16, boundary, lanes, metadata[1], boundary != nullptr ? metadata[3] : 0);
 #endif
 }
 

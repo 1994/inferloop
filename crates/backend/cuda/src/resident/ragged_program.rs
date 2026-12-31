@@ -6,15 +6,18 @@
 use super::arena::ActivationArena;
 use super::attention_decode;
 use super::batch_projection;
-use super::capture::{Capture, CaptureMode};
+use super::capture::{Capture, CaptureMode, FusionWorkspace, RunState};
 use super::dense_attention::{AttentionKind, AttentionNode};
 use super::lowered::facts::{ModelFacts, PreparedFacts};
-use super::lowered::{AttentionPlan, LoweredGraph, LoweringMode, NodePlan, RecurrentPlan};
+use super::lowered::{
+    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, RecurrentPlan,
+};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::nvfp4_gemm::{self, scale_tile_bytes};
 use super::prefill_projection;
 use super::prompt_nodes::{PromptNodeParams, PromptNodes, RaggedReadout};
 use super::prompt_scratch::Partials;
+use super::recurrent_lowering::Recurrence;
 use super::walk::{GraphWalk, MlpMerging, QuantReuse};
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::{
@@ -26,7 +29,7 @@ use crate::device::cublaslt::Support as CublasSupport;
 use crate::device::{
     CudaDevice, DeviceProfile, PinnedUpload, ReadbackSource, Readbacks, device_error as error,
 };
-use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::kernel_source::runtime::{Allocation, Graph, bf16};
 use crate::launch::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
 use crate::launch::attention_mma::{Arithmetic, Support, catalog};
 use crate::launch::greedy::Greedy;
@@ -48,9 +51,10 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
 use infer_cuda_kernels::contract::{
     Arch, Buffer, CONV_HISTORY, EmbeddingBatchPlan, KvBuffers, KvCache, LMHEAD_MAX_BATCH_ROWS,
-    Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, RaggedConvBf16Buffers,
-    RaggedConvBuffers, RaggedConvPlan, RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan,
-    Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan,
+    Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, RaggedChunkScratch,
+    RaggedConvBf16Buffers, RaggedConvBuffers, RaggedConvPlan, RaggedDeltaBf16Buffers,
+    RaggedDeltaBuffers, RaggedDeltaPlan, Recording, RopeBf16Buffers, RopeBuffers, RopeMode,
+    RopePlan,
 };
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp};
 use infer_kernel_api::abi::{AttentionArgs, ConvArgs, DeltaArgs, NodeArgs, RopeArgs};
@@ -402,6 +406,7 @@ pub struct RaggedProgram {
     _delegated: CublasSupport,
     _nvfp4: nvfp4_gemm::Workspace,
     _partials: Partials,
+    _delta_chunks: Option<DeltaChunks>,
     _bucket_arenas: Vec<ActivationArena>,
     _arena: ActivationArena,
     _weights: Vec<Owner>,
@@ -858,6 +863,68 @@ fn stage_descriptors(
 }
 
 /// Shared immutable context while recording one bucket graph.
+/// The widest scratch of the segments whose recurrence runs as chunks, shared by every bucket and
+/// recurrent layer.
+struct DeltaChunks {
+    halves: Allocation<bf16>,
+    floats: Allocation<f32>,
+}
+
+impl DeltaChunks {
+    /// Elements of the two buffers; `None` when no recurrence of `graph` runs as chunks.
+    fn elements(graph: &DataflowGraph, layout: &DescriptorLayout) -> Option<[usize; 2]> {
+        graph
+            .nodes
+            .iter()
+            .filter_map(|node| match Recurrence::of(&node.op) {
+                Ok(Some(Recurrence::Delta(delta))) => RaggedDeltaPlan {
+                    key_heads: delta.key_heads,
+                    value_heads: delta.value_heads,
+                    key_run: delta.key_run,
+                    dim: delta.key_dim,
+                    rows: layout.max_bucket,
+                    slots: layout.max_segments,
+                    max_segments: layout.max_segments,
+                }
+                .chunk_scratch(),
+                _ => None,
+            })
+            .reduce(|[halves, floats], [more, wider]| [halves.max(more), floats.max(wider)])
+    }
+
+    fn allocate(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        layout: &DescriptorLayout,
+    ) -> Result<Option<Self>> {
+        let Some([halves, floats]) = Self::elements(graph, layout) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            halves: device.runtime().zeros(halves)?,
+            floats: device.runtime().zeros(floats)?,
+        }))
+    }
+
+    /// Device bytes of [`Self::allocate`].
+    fn bytes(graph: &DataflowGraph, layout: &DescriptorLayout) -> u64 {
+        Self::elements(graph, layout).map_or(0, |[halves, floats]| {
+            (halves * size_of::<bf16>() + floats * F32_BYTES) as u64
+        })
+    }
+
+    /// The part one bucket's graph uses; `None` when that bucket is too short for chunks.
+    fn scratch(&self, plan: &RaggedDeltaPlan) -> Result<Option<RaggedChunkScratch<'_>>> {
+        let Some([halves, floats]) = plan.chunk_scratch() else {
+            return Ok(None);
+        };
+        Ok(Some(RaggedChunkScratch {
+            halves: buffer(&self.halves)?.slice(0..halves).map_err(error)?,
+            floats: buffer(&self.floats)?.slice(0..floats).map_err(error)?,
+        }))
+    }
+}
+
 struct CaptureContext<'a> {
     device: &'a CudaDevice,
     graph: &'a DataflowGraph,
@@ -868,6 +935,7 @@ struct CaptureContext<'a> {
     delegated: &'a mut CublasSupport,
     attn_bridge: Option<&'a AttentionBridge>,
     partials: &'a Partials,
+    delta_chunks: Option<&'a DeltaChunks>,
     readout_hidden: &'a Allocation<f32>,
     external_dummy: &'a Allocation<f32>,
     table_dummy: &'a Allocation<i32>,
@@ -1261,6 +1329,10 @@ impl CaptureContext<'_> {
             slots: self.binding.slots,
             max_segments: self.descriptors.layout.max_segments,
         };
+        let chunks = match self.delta_chunks {
+            Some(chunks) => chunks.scratch(&plan)?,
+            None => None,
+        };
         let header = self.descriptors.slice(self.descriptors.layout.header)?;
         let row_meta = self.descriptors.row_meta(self.bucket)?;
         let batch_info = self.descriptors.slice(self.descriptors.layout.batch_info)?;
@@ -1284,6 +1356,7 @@ impl CaptureContext<'_> {
                         header,
                         row_meta,
                         batch_info,
+                        chunks,
                     },
                 )
                 .map_err(error)
@@ -1305,10 +1378,36 @@ impl CaptureContext<'_> {
                         header,
                         row_meta,
                         batch_info,
+                        chunks,
                     },
                 )
                 .map_err(error)
         }
+    }
+
+    /// Records nodes whose rows are independent, all of the bucket at once.
+    fn batched_capture<'b>(
+        &'b mut self,
+        scope: &'b Recording<'b>,
+        arena: &'b mut ActivationArena,
+        fusion: &'b mut Option<FusionWorkspace>,
+    ) -> Result<Capture<'b>> {
+        Ok(Capture {
+            device: self.device,
+            scope,
+            arena,
+            weights: self.weights,
+            nvfp4: self.nvfp4,
+            attention: self.placeholder_attention,
+            states: self.placeholder_states,
+            fp8_states: self.placeholder_fp8,
+            metadata: self.descriptors.row_meta(self.bucket)?,
+            table: buffer(self.table_dummy)?,
+            external: buffer(self.external_dummy)?,
+            capacity: self.binding.capacity,
+            fusion,
+            mode: CaptureMode::Batched,
+        })
     }
 
     fn emit_node(
@@ -1320,16 +1419,37 @@ impl CaptureContext<'_> {
         params: PromptNodeParams<'_>,
     ) -> Result<()> {
         match plan {
-            NodePlan::Fused(launch) => PromptNodes {
-                device: self.device,
-                graph: self.graph,
-                weights: self.weights,
-                arena,
-                nvfp4: self.nvfp4,
-                delegated: Some(self.delegated),
-                params,
+            NodePlan::Fused(launch) => {
+                if let Some((kind, expected)) = launch.fused_run()
+                    && !matches!(launch, FusedLaunch::NormRope { .. })
+                {
+                    let graph = self.graph;
+                    let covered = self
+                        .batched_capture(scope, arena, &mut None)?
+                        .record_fused_run(
+                            graph,
+                            index,
+                            walk.all_args(),
+                            kind,
+                            RunState::External,
+                        )?;
+                    if covered != expected {
+                        return Err(error("lowered ragged fused run span mismatch"));
+                    }
+                    self.delegated.clear_narrow_cache();
+                    return walk.cover_through(scope, index + covered - 1);
+                }
+                PromptNodes {
+                    device: self.device,
+                    graph: self.graph,
+                    weights: self.weights,
+                    arena,
+                    nvfp4: self.nvfp4,
+                    delegated: Some(self.delegated),
+                    params,
+                }
+                .emit_fused(scope, walk, index, node, launch)
             }
-            .emit_fused(scope, walk, index, node, launch),
             NodePlan::Projection(proj_plan) => {
                 let handled = PromptNodes {
                     device: self.device,
@@ -1382,26 +1502,9 @@ impl CaptureContext<'_> {
                 match args {
                     NodeArgs::Embedding(_) => self.record_embedding(scope, node, arena),
                     NodeArgs::Rope(rope) => self.record_rope(scope, node, rope, arena),
-                    _ => {
-                        let mut no_fusion = None;
-                        Capture {
-                            device: self.device,
-                            scope,
-                            arena,
-                            weights: self.weights,
-                            nvfp4: self.nvfp4,
-                            attention: self.placeholder_attention,
-                            states: self.placeholder_states,
-                            fp8_states: self.placeholder_fp8,
-                            metadata: self.descriptors.row_meta(self.bucket)?,
-                            table: buffer(self.table_dummy)?,
-                            external: buffer(self.external_dummy)?,
-                            capacity: self.binding.capacity,
-                            fusion: &mut no_fusion,
-                            mode: CaptureMode::Batched,
-                        }
-                        .record(node, args)
-                    }
+                    _ => self
+                        .batched_capture(scope, arena, &mut None)?
+                        .record(node, args),
                 }
             }
             NodePlan::Attention(_) | NodePlan::Recurrent(_) | NodePlan::PerLane => {
@@ -1853,6 +1956,7 @@ impl RaggedProgram {
             bucket_headroom,
             readout_headroom,
             scale_tile_bytes(graph, weights, layout.max_bucket)?,
+            DeltaChunks::bytes(graph, &layout),
             RAGGED_WORKSPACE_RESERVE_BYTES,
         ]
         .into_iter()
@@ -1888,6 +1992,7 @@ impl RaggedProgram {
             allocate_shared_arenas(device, graph, weights, &config.buckets, layout.max_bucket)?;
         let mut nvfp4 = allocate_nvfp4_workspace(device, graph, weights, config, &rungs)?;
         let partials = Partials::allocate(device, graph, weights, layout.max_bucket)?;
+        let delta_chunks = DeltaChunks::allocate(device, graph, &layout)?;
         let (mma, attn_bridge) = allocate_attention_support(device, weights, layout, attn)?;
         let mut delegated = CublasSupport::new(device);
         warm_delegated(&mut delegated, graph, weights, &config.buckets);
@@ -1911,6 +2016,7 @@ impl RaggedProgram {
                 delegated: &mut delegated,
                 attn_bridge: attn_bridge.as_ref(),
                 partials: &partials,
+                delta_chunks: delta_chunks.as_ref(),
                 readout_hidden: &readout_hidden,
                 external_dummy: &external_dummy,
                 table_dummy: &table_dummy,
@@ -1958,6 +2064,7 @@ impl RaggedProgram {
             _delegated: delegated,
             _nvfp4: nvfp4,
             _partials: partials,
+            _delta_chunks: delta_chunks,
             _bucket_arenas: bucket_arenas,
             _arena: widest_arena,
             _weights: weights.owners(),

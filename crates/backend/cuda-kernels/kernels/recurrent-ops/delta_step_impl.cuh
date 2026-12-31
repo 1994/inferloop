@@ -22,7 +22,8 @@ __device__ __forceinline__ void rec_delta_ragged_impl(
     int rows,
     int slots,
     int max_segments,
-    int state_is_bf16) {
+    int state_is_bf16,
+    int chunked_segments) {
     const int sh = static_cast<int>(blockIdx.x);
     const int seg = sh / vh;
     const int head = sh % vh;
@@ -49,6 +50,9 @@ __device__ __forceinline__ void rec_delta_ragged_impl(
     const int q_len = batch_info[static_cast<int64_t>(seg) * 4 + 1];
     const int slot_id = batch_info[static_cast<int64_t>(seg) * 4 + 3];
     if (slot_id < 0 || slot_id >= slots || q_len <= 0 || q_start < 0 || q_start + q_len > rows) {
+        return;
+    }
+    if (ragged_is_chunked(row_meta, batch_info, chunked_segments, seg)) {
         return;
     }
     const int key = (head / key_run) % kh;

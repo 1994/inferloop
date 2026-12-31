@@ -23,3 +23,4 @@ using namespace rec_ops;
 
 #include "chunk_prepare.cuh"
 #include "chunk_scan.cuh"
+#include "chunk_ragged.cuh"
