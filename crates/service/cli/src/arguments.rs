@@ -66,7 +66,8 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "COUNT|auto")]
     pub(super) num_speculative_tokens: Option<backend::SpeculativeTokens>,
     /// Separate `DFlash2` or, on CUDA, `DSpine` draft package to speculate with; replaces the
-    /// MTP head. With a `DSpine` draft, `--num-speculative-tokens N` narrows its served block size to `N + 1`.
+    /// MTP head. With a `DSpine` draft, `--num-speculative-tokens N` narrows its served block
+    /// size to `N + 1`.
     #[arg(long, global = true, value_name = "PATH")]
     pub(super) draft_model: Option<PathBuf>,
     /// Device time measured per step and served raw at `/native/v1/device/timelines`: `graph`
@@ -84,9 +85,8 @@ pub struct Cli {
     pub(super) cuda_attention_profile: Option<backend::CudaAttentionProfile>,
     /// KV cache storage: `f32`, `f16`, `bf16`, `fp8` or `nvfp4`; the last two use the checkpoint's
     /// static scales when it has them. Omitted, CUDA with FP8 tensor cores follows the weights: an
-    /// NVFP4 checkpoint
-    /// stores `nvfp4` and an FP8 one `fp8`. Otherwise it resolves as vLLM's `auto`: the
-    /// checkpoint's declaration, else `bf16`. On Metal the declaration, else `f16`.
+    /// NVFP4 checkpoint stores `nvfp4` and an FP8 one `fp8`. Otherwise it resolves as vLLM's
+    /// `auto`: the checkpoint's declaration, else `bf16`. On Metal the declaration, else `f16`.
     #[arg(long, global = true, value_name = "DTYPE")]
     pub(super) kv_cache_dtype: Option<infer_ir::KvCacheEncoding>,
     /// Re-encode the large projections a checkpoint keeps in floating point while loading (CUDA).
