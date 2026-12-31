@@ -132,7 +132,12 @@ impl Encoding {
             })
             .transpose()?;
         context.check()?;
-        let prefix_boundary = conversation_breakpoint(chat, tokens.len());
+        let prefix_boundary = if chat {
+            let opening = self.assets.generation_prompt_tokens(self.enable_thinking);
+            conversation_breakpoint(tokens.len(), opening)
+        } else {
+            None
+        };
         let on_finish = if chat && (tool_turn || self.session.is_some()) {
             FinishedState::PublishPrefix
         } else {
@@ -161,16 +166,19 @@ impl Encoding {
     }
 }
 
-/// Where a chat prompt should leave a reusable snapshot: at its end, so the next turn of the
-/// conversation (this prompt, the reply, and new input) recomputes only the reply and the new
-/// input. The engine rounds the position down to a page and keeps the snapshot only while the
+/// Where a chat prompt of `tokens` tokens should leave a reusable snapshot: after its last message,
+/// so the next turn of the conversation (these messages, the reply, and new input) recomputes only
+/// the reply and the new input. The `opening` tokens that follow it only open the reply; the next
+/// turn may render them differently. The engine rounds the position down to a page and keeps the snapshot only while the
 /// prefix cache has room, so a conversation that never continues costs one snapshot publish.
 ///
 /// Media prompts qualify too: their prefix keys carry each item's content identity, so a snapshot
 /// never serves a prompt whose media differ.
-fn conversation_breakpoint(chat: bool, tokens: usize) -> Option<usize> {
+fn conversation_breakpoint(tokens: usize, opening: usize) -> Option<usize> {
     // The boundary must fall strictly inside the prompt.
-    (chat && tokens > 1).then(|| tokens - 1)
+    tokens
+        .checked_sub(opening.max(1))
+        .filter(|boundary| *boundary > 0)
 }
 
 /// Parse and validate chat media before an identity is consumed.

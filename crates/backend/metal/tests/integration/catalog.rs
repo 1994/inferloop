@@ -1,9 +1,9 @@
 use infer_backend_metal::MetalKernels;
 use infer_backend_metal::catalog::{
     ATTENTION_GQA_VECTOR, ATTENTION_GQA_WIDE, ATTENTION_PER_ROW, ATTENTION_PREFILL_BLOCKED,
-    ENCODER_ATTENTION_BIDIR, PROJECTION_BLOCKS_MATRIX, PROJECTION_BLOCKS_VECTOR,
-    PROJECTION_DENSE_MATRIX, PROJECTION_DENSE_VECTOR, catalog, compatibility_entries,
-    kernel_selections,
+    ATTENTION_SHARED_HEADS, ENCODER_ATTENTION_BIDIR, PROJECTION_BLOCKS_MATRIX,
+    PROJECTION_BLOCKS_VECTOR, PROJECTION_DENSE_MATRIX, PROJECTION_DENSE_VECTOR, catalog,
+    compatibility_entries, kernel_selections,
 };
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
@@ -76,7 +76,7 @@ fn metal_selections_and_compatibility_reflect_device_features() -> Result<()> {
     );
     assert_eq!(
         by_family("attention_decode"),
-        Some(KernelTierStatus::Active)
+        Some(KernelTierStatus::Fallback)
     );
     assert_eq!(
         by_family("encoder_attention"),
@@ -126,12 +126,12 @@ fn metal_catalog_resolves_attention_scenarios() -> Result<()> {
             )?
             .cell
             .id(),
-        ATTENTION_GQA_VECTOR.id()
+        ATTENTION_SHARED_HEADS.id()
     );
     assert_eq!(
         catalog
             .resolve(
-                &attention_scenario(Phase::Decode, 256, KvCacheEncoding::F32),
+                &attention_scenario(Phase::Decode, 192, KvCacheEncoding::F32),
                 &apple
             )?
             .cell

@@ -104,6 +104,21 @@ pub const ATTENTION_PREFILL_BLOCKED: KernelCell = KernelCell::new(
     ..CellGeometry::ANY
 });
 
+/// Matrix-unit decode attention of the query heads that share a KV head, over compiled widths.
+pub const ATTENTION_SHARED_HEADS: KernelCell = KernelCell::new(
+    CellId::new("attention.decode.shared_heads"),
+    CellFamily::ATTENTION,
+    KernelFramework::Msl,
+    "attention_heads (simdgroup_matrix)",
+    metal(MetalCellRequirements::portable(METAL_SIMD_WIDTH).with_simdgroup_matrix()),
+)
+.serves(DECODE_OR_PREFILL, F32)
+.reads_kv(KV_ENCODINGS)
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(ATTENTION_BLOCK_DIMS),
+    ..CellGeometry::ANY
+});
+
 /// Single-chunk vectorized GQA decode attention (`head_dim <= 128`).
 pub const ATTENTION_GQA_VECTOR: KernelCell = KernelCell::new(
     CellId::new("attention.decode.gqa_vector"),
@@ -191,6 +206,7 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_BLOCKS_MATRIX,
     &PROJECTION_BLOCKS_VECTOR,
     &ATTENTION_PREFILL_BLOCKED,
+    &ATTENTION_SHARED_HEADS,
     &ATTENTION_GQA_VECTOR,
     &ATTENTION_GQA_WIDE,
     &ATTENTION_PER_ROW,
@@ -242,6 +258,7 @@ pub fn compatibility_entries(target: &CellTarget) -> Vec<KernelCompatibilityEntr
             "attention_decode",
             "f32/f16-kv",
             &[
+                &ATTENTION_SHARED_HEADS,
                 &ATTENTION_GQA_VECTOR,
                 &ATTENTION_GQA_WIDE,
                 &ATTENTION_PER_ROW,

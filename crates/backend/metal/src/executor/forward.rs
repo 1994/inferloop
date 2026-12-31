@@ -4,12 +4,12 @@ use super::pass::PassTables;
 use super::{MetalBackend, Sequence};
 use crate::catalog::{
     ATTENTION_GQA_VECTOR, ATTENTION_GQA_WIDE, ATTENTION_PER_ROW, ATTENTION_PREFILL_BLOCKED,
-    ENCODER_ATTENTION_BIDIR, ENCODER_PROJECTION_MATRIX, ENCODER_PROJECTION_VECTOR,
-    PROJECTION_BLOCKS_MATRIX, PROJECTION_BLOCKS_VECTOR, PROJECTION_DENSE_MATRIX,
-    PROJECTION_DENSE_SCALAR, PROJECTION_DENSE_VECTOR, catalog,
+    ATTENTION_SHARED_HEADS, ENCODER_ATTENTION_BIDIR, ENCODER_PROJECTION_MATRIX,
+    ENCODER_PROJECTION_VECTOR, PROJECTION_BLOCKS_MATRIX, PROJECTION_BLOCKS_VECTOR,
+    PROJECTION_DENSE_MATRIX, PROJECTION_DENSE_SCALAR, PROJECTION_DENSE_VECTOR, catalog,
 };
 use crate::constants::{
-    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, BIDIR_ATTENTION_LANE_DIMS,
+    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_PAGE_STEP, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR, K_BLOCK_VALUES,
     LEGACY_BLOCK_VALUES, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, NORM_MAX_THREADS,
     SIMD_LANES, WIDE_BLOCK_VALUES,
@@ -25,20 +25,23 @@ use infer_ir::kernel_catalog::{
     NumericProfile, Phase,
 };
 use infer_ir::{
-    DType, FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry,
-    KvCacheEncoding, OutputReadout, PlanStep, Pooling, PrecisionPlan, TensorLayout, TensorNode,
-    TensorOp,
+    DType, ExecutionTask, FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat,
+    KernelDispatchEntry, KvCacheEncoding, OutputReadout, PlanStep, Pooling, PrecisionPlan,
+    TensorLayout, TensorNode, TensorOp,
 };
 use infer_kernel_api::abi::{
-    AttentionArgs, BinaryFunction, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs,
-    GreedyTokenArgs, INPUT_SLOTS, KvAppendArgs, LinearArgs, NodeArgs, PageGeometry, RowSpan,
-    ScaleConstArgs, StorageEncoding,
+    AttentionArgs, BinaryFunction, DeltaArgs, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT,
+    ExpertLinearArgs, GreedyTokenArgs, INPUT_SLOTS, KvAppendArgs, LinearArgs, NodeArgs,
+    PageGeometry, RowSpan, ScaleConstArgs, StorageEncoding,
 };
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+
+/// Rows left of a prompt below which a snapshot a few rows back serves as well as a new one.
+const MIN_SPLIT_ROWS: usize = 64;
 
 /// Which token row a node of the logits head computes when a pass reads only the last row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,13 +462,11 @@ impl MetalBackend {
             )?,
             NodeArgs::Conv(a) => vec![(Pipeline::Conv, a.words().into(), a.channels, 0)],
             NodeArgs::Delta(a) => {
-                let launch = DeltaLaunch::select(&a)?;
-                vec![(
-                    Pipeline::Delta,
-                    a.words().into(),
-                    launch.groups,
-                    launch.threads,
-                )]
+                let (pipeline, launch) = match self.blocked_delta(&a) {
+                    Some((_, launch)) => (Pipeline::DeltaStep, launch),
+                    None => (Pipeline::Delta, DeltaLaunch::select(&a)?),
+                };
+                vec![(pipeline, a.words().into(), launch.groups, launch.threads)]
             }
             NodeArgs::GatedNorm(a) => {
                 let (groups, threads) = norm_groups(a.width, a.head_dim);
@@ -523,6 +524,15 @@ impl MetalBackend {
         })
     }
 
+    /// [`DeltaLaunch::blocked`] where the device runs its threadgroups.
+    fn blocked_delta(&self, args: &DeltaArgs) -> Option<(Pipeline, DeltaLaunch)> {
+        let device = &self.executor.device;
+        DeltaLaunch::blocked(args).filter(|(pipeline, launch)| {
+            launch.threads <= device.max_threads(*pipeline)
+                && launch.threads <= device.max_threads(Pipeline::DeltaStep)
+        })
+    }
+
     /// Metal launch geometry for a lowered node: per token row, either grid work items or
     /// threadgroups of a chosen width for the cooperative kernels.
     fn dispatches(&self, args: NodeArgs, outputs: &[Buffer]) -> Result<Vec<NodeDispatch>> {
@@ -546,6 +556,10 @@ impl MetalBackend {
                 Some(a.experts),
             ),
             _ => (0, None, None),
+        };
+        let long_runs = match &args {
+            NodeArgs::Delta(a) => self.blocked_delta(a),
+            _ => None,
         };
         let plan = self.dispatch_plan(args)?;
         let mut next_output = outputs.iter();
@@ -583,6 +597,13 @@ impl MetalBackend {
                     (Some(matrix), None) => dispatch.with_matrix(matrix)?,
                     (None, _) => dispatch,
                 };
+                if let Some((long_pipeline, long)) = long_runs {
+                    dispatch = dispatch.with_long_runs(
+                        long_pipeline,
+                        long.groups as usize,
+                        long.threads,
+                    )?;
+                }
                 Ok(NodeDispatch {
                     dispatch,
                     output,
@@ -795,20 +816,41 @@ impl MetalBackend {
         result
     }
 
-    /// The next layer-major chunk of `start..end`. With prefix caching, a chunk ends at the last
-    /// block boundary it reaches that lies strictly before `end`, so it publishes one prefix
-    /// snapshot there: every full chunk and the last boundary before the prompt end stay
-    /// reusable by a longer or identical prompt, while a wide chunk is no longer split at every
-    /// block (each split re-reads every weight).
-    pub(super) fn next_chunk(&self, start: usize, end: usize) -> Range<usize> {
-        let prefix_block = (self.executor.backend.config.prefix_cache_bytes > 0)
-            .then_some(self.executor.backend.config.block_size);
-        infer_executor::next_prefill_chunk(
+    /// The next layer-major chunk of `task`'s tokens `start..end`. With prefix caching, a chunk
+    /// stops at the last block boundary before its end and publishes a snapshot there, which a
+    /// longer or identical prompt can continue from. Every split reads all weights again for a few
+    /// rows, so three chunks stay whole: one inside a prompt that ends on a block already, one
+    /// before a conversation boundary that is still ahead, and a short rest that starts at a
+    /// snapshot.
+    pub(super) fn next_chunk(
+        &self,
+        task: &ExecutionTask,
+        start: usize,
+        end: usize,
+    ) -> Result<Range<usize>> {
+        let config = &self.executor.backend.config;
+        let ends_on_block =
+            task.tokens.readout() == OutputReadout::None && end.is_multiple_of(config.block_size);
+        let splits = config.prefix_budget() > 0
+            && !ends_on_block
+            && task.next_prefix.is_none()
+            && !(end.saturating_sub(start) < MIN_SPLIT_ROWS && self.snapshot_at(task, start)?);
+        let prefix_block = splits.then_some(config.block_size);
+        Ok(infer_executor::next_prefill_chunk(
             start,
             end,
             self.executor.backend.config.prefill_chunk_tokens,
             prefix_block,
-        )
+        ))
+    }
+
+    /// Whether the state of `task`'s sequence after `position` tokens is already cached.
+    fn snapshot_at(&self, task: &ExecutionTask, position: usize) -> Result<bool> {
+        let Some(sequence) = self.executor.arena.sequence(task.state) else {
+            return Ok(false);
+        };
+        let tokens = task.tokens.prefix(&sequence.record.tokens, position)?;
+        Ok(self.executor.arena.holds_prefix(&tokens))
     }
 }
 
@@ -819,13 +861,18 @@ fn attention_dispatch(
     append: KvAppendArgs,
     attention: AttentionArgs,
 ) -> Result<Vec<DispatchStep>> {
-    let (attn_pipeline, attn_groups, attn_threads) = match AttentionRoute::select(&attention)? {
+    let lines = Pipeline::AttentionHeads(kv_element, attention.head_dim);
+    let hosts_lines = ATTENTION_BLOCK_DIMS.contains(&attention.head_dim)
+        && gpu.max_threads(lines) >= u64::from(attention.head_dim);
+    let route = AttentionRoute::select(&attention, hosts_lines)?;
+    let (attn_pipeline, attn_groups, attn_threads) = match route {
         AttentionRoute::GqaVector { groups, threads } => {
             (Pipeline::AttentionGqa(kv_element), groups, threads)
         }
         AttentionRoute::GqaVectorWide { groups, threads } => {
             (Pipeline::AttentionGqaWide(kv_element), groups, threads)
         }
+        AttentionRoute::Heads { groups, threads } => (lines, groups, threads),
         AttentionRoute::PerRow { groups, threads } => {
             (Pipeline::Attention(kv_element), groups, threads)
         }
@@ -847,12 +894,16 @@ fn attention_dispatch(
     ];
     // Prompt rows: blocks of one run go to the blocked kernel, which the per-row
     // kernel then skips; both decide coverage from the same row tables.
-    if ATTENTION_BLOCK_DIMS.contains(&attention.head_dim) {
+    if ATTENTION_BLOCK_DIMS.contains(&attention.head_dim)
+        && attention
+            .page_tokens
+            .is_multiple_of(ATTENTION_BLOCK_PAGE_STEP)
+    {
         steps.push((
             Pipeline::AttentionBlock(kv_element, attention.head_dim),
             attention.words().into(),
             attention.query_heads,
-            ATTENTION_BLOCK_THREADS,
+            u64::from(attention.head_dim),
         ));
     }
     Ok(steps)
@@ -982,6 +1033,7 @@ fn pipeline_variant(pipeline: Pipeline) -> (String, bool, Option<&'static str>) 
     match pipeline {
         Pipeline::AttentionGqa(_) => ("attention_gqa".to_owned(), false, None),
         Pipeline::AttentionGqaWide(_) => ("attention_gqa_wide".to_owned(), false, None),
+        Pipeline::AttentionHeads(..) => ("attention_heads".to_owned(), false, None),
         Pipeline::Attention(_) => (
             "attention_scalar".to_owned(),
             true,
@@ -1070,8 +1122,12 @@ fn dispatch_cell(
     ctx: &DispatchContext<'_>,
 ) -> Option<CellRef> {
     match pipeline {
-        Pipeline::AttentionGqa(_) | Pipeline::AttentionGqaWide(_) | Pipeline::Attention(_) => {
+        Pipeline::AttentionHeads(..)
+        | Pipeline::AttentionGqa(_)
+        | Pipeline::AttentionGqaWide(_)
+        | Pipeline::Attention(_) => {
             let candidate = match pipeline {
+                Pipeline::AttentionHeads(..) => &ATTENTION_SHARED_HEADS,
                 Pipeline::AttentionGqa(_) => &ATTENTION_GQA_VECTOR,
                 Pipeline::AttentionGqaWide(_) => &ATTENTION_GQA_WIDE,
                 _ => &ATTENTION_PER_ROW,

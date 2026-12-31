@@ -192,7 +192,7 @@ kernel void expert_matrix(
     uint2 tile [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float scratch[matrix_scratch<S>(EXPERT_MMA_OUTPUTS)];
+    threadgroup float scratch[matrix_scratch<S>(EXPERT_MMA_OUTPUTS, 2)];
     threadgroup uint tasks[EXPERT_MATRIX_MAX_ROWS];
     threadgroup atomic_uint count;
     uint expert = tile.y;
@@ -225,7 +225,7 @@ kernel void expert_matrix(
             p.routed,
             scale,
         };
-        matrix_tile<S, GROUPED, EXPERT_MMA_OUTPUTS>(
+        matrix_tile<S, GROUPED, EXPERT_MMA_OUTPUTS, 2>(
             v,
             expert * p.outputs,
             tile.x * EXPERT_MMA_OUTPUTS,

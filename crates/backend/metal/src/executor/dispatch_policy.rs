@@ -1,9 +1,12 @@
 //! Typed dispatch selection policies for Metal compute pipelines.
 use crate::constants::{
-    ATTENTION_GQA_MAX, ATTENTION_GQA_MAX_HEAD_DIM, ATTENTION_GQA_WIDE_MAX_HEAD_DIM,
-    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, ATTENTION_VECTOR_WIDTH, DELTA_MAX_KEY_DIM,
-    DELTA_TILE_ELEMS, DELTA_TILE_V_NARROW, DELTA_TILE_V_WIDE, SIMD_LANES,
+    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_PAGE_STEP, ATTENTION_GQA_MAX, ATTENTION_GQA_MAX_HEAD_DIM,
+    ATTENTION_GQA_WIDE_MAX_HEAD_DIM, ATTENTION_HEAD_LINES, ATTENTION_LANE_DIMS,
+    ATTENTION_SIMDGROUPS, ATTENTION_VECTOR_WIDTH, DELTA_BLOCK_COLUMNS, DELTA_BLOCK_KEY_STEP,
+    DELTA_BLOCK_THREADS, DELTA_BLOCK_VALUE_STEP, DELTA_MAX_KEY_DIM, DELTA_TILE_ELEMS,
+    DELTA_TILE_V_NARROW, DELTA_TILE_V_WIDE, SIMD_LANES,
 };
+use crate::device::Pipeline;
 use infer_core::{Error, Result};
 use infer_kernel_api::abi::{AttentionArgs, DeltaArgs, RopeArgs};
 
@@ -14,15 +17,19 @@ pub enum AttentionRoute {
     GqaVector { groups: u32, threads: u64 },
     /// Wide grouped-query vectorized decode (`128 < head_dim <= 256`).
     GqaVectorWide { groups: u32, threads: u64 },
+    /// Every query head of a KV head at once on the matrix units, for compiled head widths.
+    Heads { groups: u32, threads: u64 },
     /// General per-(row, `query_head`) attention covering large head widths and relative bias.
     PerRow { groups: u32, threads: u64 },
 }
 
 impl AttentionRoute {
-    /// Select the decode/tail attention launch geometry for `args`.
+    /// Select the decode/tail attention launch geometry for `args`. `hosts_lines` says whether the
+    /// device runs the shared-heads pipeline of this head width at its full thread count, which it
+    /// needs.
     /// # Errors
     /// Rejects `head_dim` above `ATTENTION_MAX_HEAD_DIM` or zero/indivisible KV head counts.
-    pub fn select(args: &AttentionArgs) -> Result<Self> {
+    pub fn select(args: &AttentionArgs, hosts_lines: bool) -> Result<Self> {
         if u64::from(args.head_dim) > ATTENTION_LANE_DIMS * SIMD_LANES {
             return Err(Error::unsupported("Metal attention head_dim above 256"));
         }
@@ -41,6 +48,16 @@ impl AttentionRoute {
             && args.query_heads.is_multiple_of(args.kv_heads)
         {
             let q_per_kv = args.query_heads / args.kv_heads;
+            if hosts_lines
+                && args.query_heads >= ATTENTION_HEAD_LINES
+                && ATTENTION_BLOCK_DIMS.contains(&args.head_dim)
+                && args.page_tokens.is_multiple_of(ATTENTION_BLOCK_PAGE_STEP)
+            {
+                return Ok(Self::Heads {
+                    groups: args.kv_heads * q_per_kv.div_ceil(ATTENTION_HEAD_LINES),
+                    threads: u64::from(args.head_dim),
+                });
+            }
             let groups = args
                 .kv_heads
                 .checked_mul(q_per_kv.div_ceil(gqa_cap))
@@ -104,6 +121,34 @@ impl DeltaLaunch {
             groups,
             threads: SIMD_LANES,
         })
+    }
+}
+
+impl DeltaLaunch {
+    /// The blocked prompt kernel and the launch it shares with the row-by-row
+    /// [`Pipeline::DeltaStep`], for shapes they load as whole tiles.
+    pub fn blocked(args: &DeltaArgs) -> Option<(Pipeline, Self)> {
+        let tiled = args.key_dim.is_multiple_of(DELTA_BLOCK_KEY_STEP)
+            && args.value_dim.is_multiple_of(DELTA_BLOCK_VALUE_STEP)
+            && args.key_dim > 0
+            && args.value_dim > 0
+            && u64::from(args.key_dim) <= DELTA_MAX_KEY_DIM;
+        let columns = u32::try_from(DELTA_BLOCK_COLUMNS).ok()?;
+        let groups = args
+            .value_heads
+            .checked_mul(args.value_dim.div_ceil(columns))?;
+        let pipeline = if args.key_dim <= columns {
+            Pipeline::DeltaBlock
+        } else {
+            Pipeline::DeltaBlockWide
+        };
+        tiled.then_some((
+            pipeline,
+            Self {
+                groups,
+                threads: DELTA_BLOCK_THREADS,
+            },
+        ))
     }
 }
 

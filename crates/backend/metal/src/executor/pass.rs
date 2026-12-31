@@ -288,11 +288,7 @@ impl MetalBackend {
                         run.task.tokens.readout(),
                         OutputReadout::None | OutputReadout::Pooled(_)
                     )
-                    || self.executor.backend.config.prefix_cache_bytes > 0
-                        && run
-                            .chunk
-                            .end
-                            .is_multiple_of(self.executor.backend.config.block_size)
+                    || self.snapshots_after(run)
             })
     }
 

@@ -162,7 +162,10 @@ fn metal_projection_readouts_match_independent_torch_for_four_workloads() {
         serde_json::from_slice(&read(root().join("../requests.json")).unwrap()).unwrap();
     for chunk in [1, 64] {
         let (engine, _) = load(
-            MetalConfig::default(),
+            MetalConfig {
+                kv_cache: KvCacheEncoding::F32,
+                ..MetalConfig::default()
+            },
             RuntimeConfig {
                 max_num_batched_tokens: chunk,
                 ..Default::default()
@@ -278,7 +281,7 @@ fn metal_physical_admission_failure_leaves_no_logical_or_device_state() {
         MetalConfig {
             memory_bytes: memory,
             prefill_chunk_tokens: 1,
-            prefix_cache_bytes: 0,
+            prefix_cache_bytes: Some(0),
             ..Default::default()
         },
     )
@@ -456,7 +459,7 @@ fn automatic_kv_pool_leaves_one_decode_batch_of_private_state() {
             MetalConfig {
                 memory_bytes,
                 prefill_chunk_tokens: 1,
-                prefix_cache_bytes: 0,
+                prefix_cache_bytes: Some(0),
                 ..Default::default()
             },
         )

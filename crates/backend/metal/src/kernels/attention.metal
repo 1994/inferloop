@@ -119,9 +119,14 @@ inline bool blocked_dim(uint d) {
 }
 
 // Whether the blocked kernel attends `row` of a pass of `rows` rows: the pass launched it (wide
-// enough, supported head width) and the row's block holds rows of one run only.
-inline bool block_covers(uint row, uint rows, uint head_dim, device const RowInfo* row_info) {
-    if (rows < ATTENTION_BLOCK_ROWS || !blocked_dim(head_dim)) {
+// enough, supported head width and page size) and the row's block holds rows of one run only.
+inline bool block_covers(
+    uint row,
+    uint rows,
+    constant AttentionArgs& p,
+    device const RowInfo* row_info) {
+    if (rows < ATTENTION_BLOCK_ROWS || !blocked_dim(p.head_dim)
+        || p.page_tokens % ATTENTION_BLOCK_PAGE_STEP != 0) {
         return false;
     }
     uint first = row / ATTENTION_BLOCK_ROWS * ATTENTION_BLOCK_ROWS;
@@ -181,7 +186,7 @@ kernel void attention(BUFFERS(AttentionArgs), GROUP) {
     uint batch = group / p.query_heads;
     uint head = group % p.query_heads;
     uint kh = head / (p.query_heads / p.kv_heads);
-    if (block_covers(batch, s.rows, p.head_dim, row_info)) {
+    if (block_covers(batch, s.rows, p, row_info)) {
         return;
     }
     RowInfo info = row_info[batch];
@@ -274,7 +279,7 @@ kernel void attention_gqa(BUFFERS(AttentionArgs), GROUP) {
     uint groups_per_kv = (q_per_kv + ATTENTION_GQA_MAX - 1) / ATTENTION_GQA_MAX;
     uint tg_per_row = p.kv_heads * groups_per_kv;
     uint batch = group / tg_per_row;
-    if (block_covers(batch, s.rows, p.head_dim, row_info)) {
+    if (block_covers(batch, s.rows, p, row_info)) {
         return;
     }
     uint rem = group % tg_per_row;

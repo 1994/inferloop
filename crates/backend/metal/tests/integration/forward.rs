@@ -211,7 +211,7 @@ fn sharded_bf16_and_f16_remain_native_and_match_f32_execution() -> TestResult {
             let root = fixture(name, dtype)?;
             let mut package = ModelPackage::open_with(default_registry()?, &root, ModelId::ONE)?;
             let config = MetalConfig {
-                prefix_cache_bytes: 0,
+                prefix_cache_bytes: Some(0),
                 upload_staging_bytes: 12,
                 ..Default::default()
             };
@@ -280,8 +280,9 @@ fn layer_major_chunks_match_official_golden_and_reduce_dispatches() -> TestResul
             let mut backend = MetalBackend::from_package(
                 &mut package,
                 MetalConfig {
-                    prefix_cache_bytes: 0,
+                    prefix_cache_bytes: Some(0),
                     prefill_chunk_tokens: chunk,
+                    kv_cache: KvCacheEncoding::F32,
                     ..Default::default()
                 },
             )?;
@@ -595,7 +596,8 @@ fn hyper_connection_ple_matches_scalar_reference_and_enforces_sparse_budget() ->
             graph.clone(),
             weights.clone(),
             MetalConfig {
-                prefix_cache_bytes: 0,
+                kv_cache: KvCacheEncoding::F32,
+                prefix_cache_bytes: Some(0),
                 prefill_chunk_tokens: chunk,
                 ..Default::default()
             },

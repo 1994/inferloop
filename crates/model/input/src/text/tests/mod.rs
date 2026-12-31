@@ -22,6 +22,10 @@ fn generation_blocks_render_their_body_and_keep_whitespace_control() {
 
 /// A byte-level tokenizer of a few letters whose tags carry the special flag `special`.
 fn assets(special: bool) -> Result<TextAssets> {
+    assets_with(special, "<tool_call><function=")
+}
+
+fn assets_with(special: bool, template: &str) -> Result<TextAssets> {
     let tag = |id: u32, content: &str, special: bool| {
         json!({
             "id": id, "content": content, "special": special,
@@ -46,7 +50,7 @@ fn assets(special: bool) -> Result<TextAssets> {
         tokenizer_json: tokenizer.to_string().as_bytes(),
         tokenizer_config: None,
         chat_template_jinja: None,
-        chat_template: Some("<tool_call><function=".to_owned()),
+        chat_template: Some(template.to_owned()),
         generation: GenerationDefaults::new(
             Sampling::default(),
             GenerationPolicy::default(),
@@ -72,5 +76,22 @@ fn a_reply_keeps_its_tags_whether_or_not_the_tokenizer_calls_them_special() -> R
         assert_eq!(streamed, text);
         assert_eq!(assets.encode(text, false)?, reply[..7]);
     }
+    Ok(())
+}
+
+#[test]
+fn the_reply_opening_is_what_the_template_appends_for_a_generation() -> Result<()> {
+    let template = "{%- for m in messages %}{{ m.content }}{% endfor -%}\
+        {%- if add_generation_prompt %}a\
+        {%- if enable_thinking is defined and not enable_thinking %}<think></think>{% endif %}\
+        {%- endif -%}";
+    let assets = assets_with(false, template)?;
+    assert_eq!(assets.generation_prompt_tokens(None), 1);
+    assert_eq!(assets.generation_prompt_tokens(Some(true)), 1);
+    assert_eq!(assets.generation_prompt_tokens(Some(false)), 3);
+    // A template that rewrites the message for a generation has no plain opening.
+    let rewriting = "{% if add_generation_prompt %}b{% endif %}{{ messages[0].content }}";
+    let assets = assets_with(false, rewriting)?;
+    assert_eq!(assets.generation_prompt_tokens(None), 0);
     Ok(())
 }

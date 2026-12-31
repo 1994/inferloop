@@ -2,7 +2,7 @@ mod device_primitives;
 mod kernel_optimizations;
 use super::*;
 use crate::constants::{
-    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, ATTENTION_SIMDGROUPS, GEMV_OUTPUTS,
+    ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_PAGE_STEP, ATTENTION_SIMDGROUPS, GEMV_OUTPUTS,
     GEMV_SIMDGROUPS, MAX_SIMDGROUPS, SIMD_LANES,
 };
 use half::f16;
@@ -410,10 +410,17 @@ fn matrix_projections_match_the_reference_across_tile_tails() -> Result<()> {
     if Device::system_default().is_none() {
         return Ok(());
     }
+    let gpu = MetalDevice::open()?;
+    // More outputs than one tile; rows for part of the short tile, one tall tile, and a second.
+    for rows in [20, 37, 70] {
+        check_matrix_projections(&gpu, rows)?;
+    }
+    Ok(())
+}
+
+fn check_matrix_projections(gpu: &MetalDevice, rows: usize) -> Result<()> {
     autoreleasepool(|| {
-        let gpu = MetalDevice::open()?;
-        // More outputs and rows than one 64 x 32 tile, so both tails are exercised.
-        let (inputs, outputs, rows) = (512usize, 70usize, 37usize);
+        let (inputs, outputs) = (512usize, 70usize);
         let x = values(rows * inputs, 11)?;
         let input = gpu.upload(&x)?;
         let dense = values(outputs * inputs, 13)?;
@@ -456,7 +463,7 @@ fn matrix_projections_match_the_reference_across_tile_tails() -> Result<()> {
             let dispatch = Dispatch::new(Pipeline::Linear, &args.words(), outputs)?
                 .with_columns(outputs)
                 .with_matrix(Pipeline::LinearMatrix(encoding))?;
-            let actual = grouped_projection(&gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
+            let actual = grouped_projection(gpu, &dispatch, &input, &matrix, outputs, rows, 0)?;
             let weights = tile_weights(encoding, &weights);
             for row in 0..rows {
                 for column in 0..outputs {
@@ -975,12 +982,14 @@ fn device_attention(
         query_heads,
         ATTENTION_SIMDGROUPS * SIMD_LANES,
     )?];
-    if ATTENTION_BLOCK_DIMS.contains(&args.head_dim) {
+    if ATTENTION_BLOCK_DIMS.contains(&args.head_dim)
+        && args.page_tokens.is_multiple_of(ATTENTION_BLOCK_PAGE_STEP)
+    {
         launches.push(Dispatch::grouped(
             Pipeline::AttentionBlock(KvElement::F32, args.head_dim),
             &args.words(),
             query_heads,
-            ATTENTION_BLOCK_THREADS,
+            u64::from(args.head_dim),
         )?);
     }
     let command = gpu.queue.new_command_buffer();

@@ -477,7 +477,7 @@ fn load_block_draft_engine(draft_dir: &Path) -> TestResult<Engine<MetalBackend>>
         MetalConfig {
             memory_bytes: 256 * 1024 * 1024,
             block_size: 2,
-            prefix_cache_bytes: 0,
+            prefix_cache_bytes: Some(0),
             prefill_chunk_tokens: 16,
             explicit_prefill_chunk: true,
             ..Default::default()

@@ -79,7 +79,7 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
     let mut backend = MetalBackend::from_package(
         &mut package,
         MetalConfig {
-            prefix_cache_bytes: 0,
+            prefix_cache_bytes: Some(0),
             block_size: 2,
             probe_bytes: 1 << 20,
             ..Default::default()

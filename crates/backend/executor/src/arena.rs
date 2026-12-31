@@ -46,20 +46,14 @@ pub struct KvAllocation<B: DeviceBuffer> {
     pub block_bytes: u64,
 }
 
-/// Allocate the KV pool described by `config`, reserving `private_reserve` for private state
-/// when choosing an automatic block count.
+/// Bytes one block of the KV pool of `graph` takes over all layers, and each layer's width.
 /// # Errors
-/// Rejects invalid graph shapes, an over-budget pool or device allocation failure.
-pub fn allocate_kv<D: Device>(
-    device: &D,
+/// Rejects invalid graph shapes.
+pub fn kv_block_layout(
     graph: &DataflowGraph,
-    config: &StateArenaConfig,
-    fixed: u64,
-    private_reserve: u64,
-) -> Result<KvAllocation<D::Buffer>> {
-    let element_bytes =
-        u64::try_from(config.kv_element_bytes).map_err(|_| Error::invalid("KV element width"))?;
-    let block = u64::try_from(config.block_size).map_err(|_| Error::invalid("KV block size"))?;
+    block_size: usize,
+    element_bytes: usize,
+) -> Result<(u64, BTreeMap<TensorId, usize>)> {
     let mut block_bytes = 0_u64;
     let mut widths = BTreeMap::new();
     for spec in &graph.tensors {
@@ -77,16 +71,30 @@ pub fn allocate_kv<D: Device>(
             .get(1)
             .ok_or_else(|| Error::invalid("KV shape"))?;
         widths.insert(spec.id, width);
-        let width = u64::try_from(width).map_err(|_| Error::invalid("KV shape"))?;
-        let bytes = block
-            .checked_mul(width)
-            .and_then(|n| n.checked_mul(2))
-            .and_then(|n| n.checked_mul(element_bytes))
+        let bytes = [2, width, element_bytes]
+            .into_iter()
+            .try_fold(block_size, usize::checked_mul)
+            .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| Error::invalid("KV block shape overflow"))?;
         block_bytes = block_bytes
             .checked_add(bytes)
             .ok_or_else(|| Error::invalid("KV block bytes overflow"))?;
     }
+    Ok((block_bytes, widths))
+}
+
+/// Allocate the KV pool described by `config`, reserving `private_reserve` for private state
+/// when choosing an automatic block count.
+/// # Errors
+/// Rejects invalid graph shapes, an over-budget pool or device allocation failure.
+pub fn allocate_kv<D: Device>(
+    device: &D,
+    graph: &DataflowGraph,
+    config: &StateArenaConfig,
+    fixed: u64,
+    private_reserve: u64,
+) -> Result<KvAllocation<D::Buffer>> {
+    let (block_bytes, widths) = kv_block_layout(graph, config.block_size, config.kv_element_bytes)?;
     if block_bytes == 0 {
         return Ok(KvAllocation {
             blocks: 0,
@@ -324,6 +332,12 @@ impl<D: Device> StateArena<D> {
     #[must_use]
     pub fn kv_buffer(&self, id: TensorId) -> Option<&D::Buffer> {
         self.kv_buffers.get(&id)
+    }
+
+    /// Whether a snapshot of the state after exactly `tokens` is published.
+    #[must_use]
+    pub fn holds_prefix(&self, tokens: &[u32]) -> bool {
+        self.kv.contains_prefix(tokens)
     }
 
     #[must_use]
@@ -974,7 +988,8 @@ impl<D: IdleBufferIo> StateArena<D> {
         Ok(())
     }
 
-    /// Snapshot a block-aligned prefix into new buffers and emit its copy.
+    /// Snapshot a block-aligned prefix into new buffers and emit its copy. Its size counts those
+    /// buffers; its pages stay part of the KV pool, which takes them back when it runs short.
     /// # Errors
     /// Rejects an invalid configuration, allocation failure, overflow or emit failure.
     pub fn cache_boundary<F>(
@@ -1013,9 +1028,6 @@ impl<D: IdleBufferIo> StateArena<D> {
                 .checked_add(buffer.byte_len())
                 .ok_or_else(|| Error::invalid("prefix snapshot overflow"))?;
         }
-        size = size
-            .checked_add(self.kv_block_bytes * (tokens.len() / self.config.block_size) as u64)
-            .ok_or_else(|| Error::invalid("prefix snapshot overflow"))?;
         if size > remaining_bytes {
             return Ok(None);
         }

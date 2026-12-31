@@ -201,7 +201,8 @@ BLOCK_FORMATS(GROUPED_FORMAT)
 
 // Matrix-unit projection for prefill: C[token][output] = sum_k X[token][k] * W[output][k].
 // A 128-thread threadgroup computes MMA_OUTPUTS outputs x MMA_TOKENS tokens per MMA_DEPTH-wide K
-// step; each SIMD group owns a 32-output x 16-token quadrant as 4 x 2 accumulators of 8 x 8.
+// step; each SIMD group owns a 32-output x 16-token quadrant as 4 x 2 accumulators of 8 x 8, or,
+// for more rows than one such tile, 32 x 32 as 4 x 4.
 // Weights decode into threadgroup memory as the stage's `Tile` type (dense element-wise, grouped
 // one 32-value chunk per thread): F32 weights stay F32, every other format rounds to half, as
 // llama.cpp's matrix kernels do. Activations stage as F32 and accumulation stays F32.
@@ -280,8 +281,10 @@ struct GroupedStage {
         device const uchar* base =
             reinterpret_cast<device const uchar*>(w) + row * (inputs / Q::values()) * Q::bytes();
         Q::decode(base, k / 32, values);
-        for (uint i = 0; i < 32; i++) {
-            out[i] = Tile(values[i]);
+        threadgroup half4* staged = reinterpret_cast<threadgroup half4*>(out);
+#pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; i++) {
+            staged[i] = half4(reinterpret_cast<thread const packed_float4*>(values)[i]);
         }
     }
 };
@@ -290,8 +293,8 @@ struct GroupedStage {
 // type) followed by the F32 activation tile while multiplying, then the F32 result tile when
 // storing. Sharing the space keeps enough threadgroups resident per core to hide latency.
 template <typename S>
-constexpr uint matrix_scratch(uint outs) {
-    uint tokens = MMA_THREADS / SIMD_LANES / (outs / 32) * 16;
+constexpr uint matrix_scratch(uint outs, uint blocks) {
+    uint tokens = MMA_THREADS / SIMD_LANES / (outs / 32) * 8 * blocks;
     uint tiles = outs * MMA_DEPTH * sizeof(typename S::Tile) / sizeof(float) + tokens * MMA_DEPTH;
     uint result = tokens * outs;
     return tiles > result ? tiles : result;
@@ -299,9 +302,10 @@ constexpr uint matrix_scratch(uint outs) {
 
 // The shared matrix-unit tile: OUTS weight rows `bank_row + output0 ..` (up to `outputs`) times
 // the token rows `R` supplies, MMA_DEPTH inputs per step. The four SIMD groups each own 32 outputs
-// x 16 tokens, so OUTS = 64 covers 32 tokens and OUTS = 128 covers 16. `R::input(i)` is token
+// x 8 BLOCKS tokens: with BLOCKS = 2, OUTS = 64 covers 32 tokens and OUTS = 128 covers 16. More
+// tokens share each decoded weight. `R::input(i)` is token
 // `i`'s activation row or null past the tile, and `R::store(i, output, value)` writes one result.
-template <typename S, bool GROUPED, uint OUTS, typename R>
+template <typename S, bool GROUPED, uint OUTS, uint BLOCKS, typename R>
 inline void matrix_tile(
     device const float* w,
     uint bank_row,
@@ -313,16 +317,18 @@ inline void matrix_tile(
     uint tid,
     uint sg) {
     constexpr uint COLUMNS = OUTS / 32;
-    constexpr uint TOKS = MMA_THREADS / SIMD_LANES / COLUMNS * 16;
+    constexpr uint TOKS = MMA_THREADS / SIMD_LANES / COLUMNS * 8 * BLOCKS;
     constexpr uint ROW_THREADS = MMA_THREADS / OUTS;
     constexpr uint ROW_VALUES = MMA_DEPTH / ROW_THREADS;
     constexpr uint TOKEN_THREADS = MMA_THREADS / TOKS;
     constexpr uint TOKEN_VALUES = MMA_DEPTH / TOKEN_THREADS;
     uint quadrant_outputs = (sg % COLUMNS) * 32;
-    uint quadrant_tokens = (sg / COLUMNS) * 16;
-    simdgroup_float8x8 acc[4][2];
+    uint quadrant_tokens = (sg / COLUMNS) * 8 * BLOCKS;
+    simdgroup_float8x8 acc[4][BLOCKS];
+#pragma clang loop unroll(full)
     for (uint i = 0; i < 4; i++) {
-        for (uint j = 0; j < 2; j++) {
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < BLOCKS; j++) {
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
@@ -357,24 +363,31 @@ inline void matrix_tile(
             }
         }
         uint part = (tid % TOKEN_THREADS) * TOKEN_VALUES;
-        for (uint i = 0; i < TOKEN_VALUES; i++) {
-            uint idx = (tid / TOKEN_THREADS) * MMA_DEPTH + part + i;
-            staged[idx] = source ? source[k0 + part + i] : 0.0f;
+        threadgroup float4* own =
+            reinterpret_cast<threadgroup float4*>(staged + tid / TOKEN_THREADS * MMA_DEPTH + part);
+        for (uint i = 0; i < TOKEN_VALUES / 4; i++) {
+            own[i] = source
+                ? reinterpret_cast<device const float4*>(source + k0 + part)[i]
+                : float4(0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Unrolled, with one activation matrix live at a time: the compiler then keeps every
+        // accumulator in registers.
+#pragma clang loop unroll(full)
         for (uint k = 0; k < MMA_DEPTH; k += 8) {
             simdgroup_matrix<T, 8, 8> a[4];
-            simdgroup_float8x8 b[2];
+#pragma clang loop unroll(full)
             for (uint i = 0; i < 4; i++) {
                 simdgroup_load(a[i], tile + (quadrant_outputs + 8 * i) * MMA_DEPTH + k, MMA_DEPTH);
             }
-            for (uint j = 0; j < 2; j++) {
+#pragma clang loop unroll(full)
+            for (uint j = 0; j < BLOCKS; j++) {
+                simdgroup_float8x8 b;
                 threadgroup float* b_ptr = staged + (quadrant_tokens + 8 * j) * MMA_DEPTH + k;
-                simdgroup_load(b[j], b_ptr, MMA_DEPTH, ulong2(0, 0), true);
-            }
-            for (uint i = 0; i < 4; i++) {
-                for (uint j = 0; j < 2; j++) {
-                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                simdgroup_load(b, b_ptr, MMA_DEPTH, ulong2(0, 0), true);
+#pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; i++) {
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b, acc[i][j]);
                 }
             }
         }
@@ -383,7 +396,7 @@ inline void matrix_tile(
     // Stage C^T through the weight tile, then write the in-bounds part.
     threadgroup float* result = scratch;
     for (uint i = 0; i < 4; i++) {
-        for (uint j = 0; j < 2; j++) {
+        for (uint j = 0; j < BLOCKS; j++) {
             threadgroup float* dst =
                 result + (quadrant_tokens + 8 * j) * OUTS + quadrant_outputs + 8 * i;
             simdgroup_store(acc[i][j], dst, OUTS, ulong2(0, 0), true);
@@ -419,15 +432,15 @@ struct PassRows {
     }
 };
 
-template <typename S, bool GROUPED>
+template <typename S, bool GROUPED, uint BLOCKS>
 kernel void linear_matrix(
     BUFFERS(LinearArgs),
     uint2 tile [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float scratch[matrix_scratch<S>(MMA_OUTPUTS)];
-    PassRows rows{x, out, tile.y * MMA_TOKENS, s.rows, s.first_row, p.inputs, p.outputs};
-    matrix_tile<S, GROUPED, MMA_OUTPUTS>(
+    threadgroup float scratch[matrix_scratch<S>(MMA_OUTPUTS, BLOCKS)];
+    PassRows rows{x, out, tile.y * 16 * BLOCKS, s.rows, s.first_row, p.inputs, p.outputs};
+    matrix_tile<S, GROUPED, MMA_OUTPUTS, BLOCKS>(
         w,
         0,
         tile.x * MMA_OUTPUTS,
@@ -441,7 +454,11 @@ kernel void linear_matrix(
 
 #define MATRIX(NAME, STAGE, GROUPED_FLAG) \
     template [[host_name("linear_matrix_" NAME)]] \
-    kernel void linear_matrix<STAGE, GROUPED_FLAG>(BUFFERS(LinearArgs), uint2, uint, uint);
+    kernel void linear_matrix<STAGE, GROUPED_FLAG, MMA_TOKENS / 16>( \
+        BUFFERS(LinearArgs), uint2, uint, uint); \
+    template [[host_name("linear_matrix_tall_" NAME)]] \
+    kernel void linear_matrix<STAGE, GROUPED_FLAG, MMA_TALL_TOKENS / 16>( \
+        BUFFERS(LinearArgs), uint2, uint, uint);
 MATRIX("f32", DenseF32, false)
 MATRIX("bf16", DenseBf16, false)
 MATRIX("f16", DenseF16, false)

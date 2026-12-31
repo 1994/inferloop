@@ -4,7 +4,12 @@ use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use infer_core::{Error, Result};
 use infer_executor::select_batched_decode_indices;
-use infer_ir::{BackboneKind, ExecutionProgram, ExecutionTask, StepPlan};
+use infer_ir::{BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, StepPlan};
+use std::ops::Range;
+use std::slice;
+
+/// Tokens between the prefix snapshots kept inside a long prompt or answer.
+const SNAPSHOT_STRIDE: usize = 2048;
 
 pub(super) struct EncodedBatch {
     pub starts: Vec<usize>,
@@ -103,7 +108,7 @@ impl MetalBackend {
                 .collect();
             dispatches += self.encode_pass(command, program, step, &runs)?;
             for run in &runs {
-                self.cache_after(command, run.task, run.chunk.end, &mut pending)?;
+                self.cache_after(command, run, &mut pending)?;
             }
         }
         for (index, task) in tasks.iter().enumerate() {
@@ -113,20 +118,16 @@ impl MetalBackend {
             self.prepare_task_media(task)?;
             let mut position = starts[index];
             while position < task.tokens.len() {
-                let chunk = self.next_chunk(position, task.tokens.len());
+                let chunk = self.next_chunk(task, position, task.tokens.len())?;
                 let end = chunk.end;
-                dispatches += self.encode_pass(
-                    command,
-                    program,
-                    step,
-                    &[PassRun {
-                        task,
-                        slot: index,
-                        chunk,
-                    }],
-                )?;
+                let run = PassRun {
+                    task,
+                    slot: index,
+                    chunk,
+                };
+                dispatches += self.encode_pass(command, program, step, slice::from_ref(&run))?;
                 self.finish_task_media_chunk(task.state, end);
-                self.cache_after(command, task, end, &mut pending)?;
+                self.cache_after(command, &run, &mut pending)?;
                 position = end;
             }
         }
@@ -168,15 +169,35 @@ impl MetalBackend {
         }
     }
 
-    /// Publishes a prefix snapshot of `task`'s sequence when its first `end` tokens end on a block
-    /// boundary and the step's snapshot budget allows.
+    /// Whether the sequence's state after `run` is worth a prefix snapshot: it ends on a block
+    /// boundary that the runtime asked for, that lies right before the end of a prompt, that ends
+    /// a step inside a prompt with no such boundary ahead, or that is the first one past another
+    /// [`SNAPSHOT_STRIDE`] tokens. Snapshots copy the whole recurrent state, so more of them
+    /// would only push useful ones out of the cache.
+    pub(super) fn snapshots_after(&self, run: &PassRun<'_>) -> bool {
+        let Range { start, end } = run.chunk;
+        let config = &self.executor.backend.config;
+        let in_prompt = if run.task.tokens.readout() == OutputReadout::None {
+            run.task.next_prefix.is_none()
+        } else {
+            end < run.task.tokens.len()
+        };
+        config.prefix_budget() > 0
+            && end.is_multiple_of(config.block_size)
+            && (in_prompt
+                || run.task.publish_prefix == Some(end)
+                || start / SNAPSHOT_STRIDE < end / SNAPSHOT_STRIDE)
+    }
+
+    /// Publishes a prefix snapshot of the sequence `run` advanced when the state is worth one and
+    /// the step's snapshot budget allows.
     fn cache_after(
         &self,
         command: &metal::CommandBufferRef,
-        task: &ExecutionTask,
-        end: usize,
+        run: &PassRun<'_>,
         pending: &mut PendingCache,
     ) -> Result<()> {
+        let (task, end) = (run.task, run.chunk.end);
         let s = self
             .executor
             .arena
@@ -185,14 +206,14 @@ impl MetalBackend {
         let is_media = self.executor.backend.media_states.contains_key(&task.state)
             || self.executor.backend.media_rotary.contains_key(&task.state);
         if !is_media
-            && end.is_multiple_of(self.executor.backend.config.block_size)
-            && pending.bytes < self.executor.backend.config.prefix_cache_bytes
+            && self.snapshots_after(run)
+            && pending.bytes < self.executor.backend.config.prefix_budget()
             && pending.entries.len() < MAX_PREFIX_ENTRIES
             && let Some(cached) = self.cache_boundary(
                 command,
                 s,
                 &task.tokens.prefix(&s.record.tokens, end)?,
-                self.executor.backend.config.prefix_cache_bytes - pending.bytes,
+                self.executor.backend.config.prefix_budget() - pending.bytes,
             )?
         {
             pending.bytes += cached.bytes;

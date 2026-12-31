@@ -263,7 +263,7 @@ fn bounded_pool_reclaims_cache_and_preempts_recomputably_without_losing_tokens()
         MetalConfig {
             block_size: 2,
             kv_cache_blocks: Some(5),
-            prefix_cache_bytes: 0,
+            prefix_cache_bytes: Some(0),
             ..Default::default()
         },
         runtime,
@@ -341,7 +341,7 @@ fn device_copy_on_write_preserves_a_forked_partial_tail_and_recurrent_state() {
             MetalConfig {
                 block_size: 2,
                 kv_cache_blocks: Some(16),
-                prefix_cache_bytes: 0,
+                prefix_cache_bytes: Some(0),
                 kv_cache,
                 ..Default::default()
             },
@@ -475,7 +475,7 @@ fn checkpoint_during_recompute_preemption_preserves_progress_and_sampling() {
     let config = MetalConfig {
         block_size: 2,
         kv_cache_blocks: Some(5),
-        prefix_cache_bytes: 0,
+        prefix_cache_bytes: Some(0),
         ..Default::default()
     };
     let runtime = RuntimeConfig {
@@ -527,7 +527,7 @@ fn a_decode_batch_matches_each_sequence_decoded_alone() {
     let config = MetalConfig {
         block_size: 2,
         kv_cache_blocks: Some(16),
-        prefix_cache_bytes: 0,
+        prefix_cache_bytes: Some(0),
         ..Default::default()
     };
     let prompts: [(u64, Vec<u32>); 3] =
@@ -580,7 +580,7 @@ fn half_kv_halves_page_bytes_and_tracks_f32_attention() {
             MetalConfig {
                 block_size: 2,
                 kv_cache_blocks: Some(16),
-                prefix_cache_bytes: 0,
+                prefix_cache_bytes: Some(0),
                 kv_cache,
                 ..Default::default()
             },

@@ -16,13 +16,15 @@ use crate::constants::TILED_PREFILL_THREADGROUP;
 use crate::constants::TILED_PREFILL_TILE_COLUMNS;
 use crate::constants::TILED_PREFILL_TILE_ROWS;
 use crate::constants::{
-    ATTENTION_BLOCK_DIM_STEP, ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_ROWS, ATTENTION_BLOCK_THREADS,
-    ATTENTION_GQA_MAX, ATTENTION_GQA_MAX_HEAD_DIM, ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS,
-    ATTENTION_TILE_VALUES, BIDIR_ATTENTION_LANE_DIMS, BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS,
-    DELTA_MAX_KEY_DIM, DELTA_TILE_ELEMS, DELTA_TILE_V_NARROW, DELTA_TILE_V_WIDE,
-    EXPERT_MATRIX_MAX_ROWS, EXPERT_MMA_OUTPUTS, EXPERT_MMA_TOKENS, GEMV_OUTPUTS, GEMV_ROWS,
-    MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH, MMA_MIN_ROWS, MMA_OUTPUTS, MMA_THREADS,
-    MMA_TOKENS, NORM_CACHE_VEC4, SIMD_LANES,
+    ATTENTION_BLOCK_DIM_STEP, ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_PAGE_STEP,
+    ATTENTION_BLOCK_ROWS, ATTENTION_GQA_MAX, ATTENTION_GQA_MAX_HEAD_DIM, ATTENTION_HEAD_LINES,
+    ATTENTION_LANE_DIMS, ATTENTION_SIMDGROUPS, BIDIR_ATTENTION_LANE_DIMS,
+    BIDIR_ATTENTION_SIMDGROUPS, BLOCK_PASS, DELTA_BLOCK_COLUMNS, DELTA_BLOCK_ELEMS,
+    DELTA_BLOCK_MIN_ROWS, DELTA_BLOCK_ROWS, DELTA_MAX_KEY_DIM, DELTA_TILE_ELEMS,
+    DELTA_TILE_V_NARROW, DELTA_TILE_V_WIDE, EXPERT_MATRIX_MAX_ROWS, EXPERT_MMA_OUTPUTS,
+    EXPERT_MMA_TOKENS, GEMV_OUTPUTS, GEMV_ROWS, MAX_DEPTH_SOURCES, MAX_SIMDGROUPS, MMA_DEPTH,
+    MMA_MIN_ROWS, MMA_OUTPUTS, MMA_TALL_TOKENS, MMA_THREADS, MMA_TOKENS, NORM_CACHE_VEC4,
+    SIMD_LANES,
 };
 use crate::executor::MetalBackend;
 use crate::shaders::SOURCES;
@@ -89,6 +91,9 @@ pub enum Pipeline {
     Mrope,
     Conv,
     Delta,
+    DeltaStep,
+    DeltaBlock,
+    DeltaBlockWide,
     GatedNorm,
     Unary,
     Binary,
@@ -162,6 +167,9 @@ pub enum Pipeline {
     /// Blocked prompt attention over a KV pool of this precision, compiled per head width
     /// (one of [`ATTENTION_BLOCK_DIMS`]); it shares the output of the node's [`Self::Attention`].
     AttentionBlock(KvElement, u32),
+    /// Decode attention of all query heads that share a KV head, on the matrix units; compiled per
+    /// head width like [`Self::AttentionBlock`].
+    AttentionHeads(KvElement, u32),
     /// Routed expert projection over an expert bank, by bank storage.
     ExpertLinear(StorageEncoding),
     /// Block-quantized (GGML grouped or MLX affine) projection over one token row per
@@ -171,6 +179,8 @@ pub enum Pipeline {
     LinearBlocksRows(StorageEncoding),
     /// Matrix-unit projection tile for multi-row dispatches, by weight storage.
     LinearMatrix(StorageEncoding),
+    /// [`Self::LinearMatrix`] over `MMA_TALL_TOKENS` rows a tile.
+    LinearMatrixTall(StorageEncoding),
     /// Matrix-unit routed expert projection for multi-row dispatches: one threadgroup per
     /// (output tile, expert) gathers the tasks routed to its expert, by bank storage.
     ExpertMatrix(StorageEncoding),
@@ -228,6 +238,9 @@ impl Pipeline {
         Self::Mrope,
         Self::Conv,
         Self::Delta,
+        Self::DeltaStep,
+        Self::DeltaBlock,
+        Self::DeltaBlockWide,
         Self::GatedNorm,
         Self::Unary,
         Self::Binary,
@@ -305,7 +318,12 @@ impl Pipeline {
                 ]
             }))
             .chain(KvElement::ALL.into_iter().flat_map(|element| {
-                ATTENTION_BLOCK_DIMS.map(|dim| Self::AttentionBlock(element, dim))
+                ATTENTION_BLOCK_DIMS.into_iter().flat_map(move |dim| {
+                    [
+                        Self::AttentionBlock(element, dim),
+                        Self::AttentionHeads(element, dim),
+                    ]
+                })
             }))
             .chain(block_encodings().flat_map(|encoding| {
                 [
@@ -317,7 +335,12 @@ impl Pipeline {
                 MATRIX_DENSE
                     .into_iter()
                     .chain(block_encodings())
-                    .map(Self::LinearMatrix),
+                    .flat_map(|encoding| {
+                        [
+                            Self::LinearMatrix(encoding),
+                            Self::LinearMatrixTall(encoding),
+                        ]
+                    }),
             )
             .chain(
                 MATRIX_DENSE
@@ -349,7 +372,9 @@ impl Pipeline {
             | Self::DraftSelectWalk
             | Self::CausalConv1d
             | Self::CausalConvTranspose1d => (Repeat::Run, Item::Thread),
-            Self::Delta => (Repeat::Run, Item::Threadgroup),
+            Self::Delta | Self::DeltaStep | Self::DeltaBlock | Self::DeltaBlockWide => {
+                (Repeat::Run, Item::Threadgroup)
+            }
             Self::AttentionBlock(..) => (Repeat::Block, Item::Threadgroup),
             Self::LinearVectorF32
             | Self::LinearVectorBf16
@@ -371,6 +396,7 @@ impl Pipeline {
             | Self::Attention(_)
             | Self::AttentionGqa(_)
             | Self::AttentionGqaWide(_)
+            | Self::AttentionHeads(..)
             | Self::BidirectionalAttention
             | Self::DepthMix
             | Self::HeadClip
@@ -392,6 +418,7 @@ impl Pipeline {
             | Self::Linear
             | Self::LinearPrefill
             | Self::LinearMatrix(_)
+            | Self::LinearMatrixTall(_)
             | Self::ExpertMatrix(_)
             | Self::Split
             | Self::Bias
@@ -479,6 +506,9 @@ impl Pipeline {
             Self::LinearMatrix(encoding) => {
                 return Cow::Owned(format!("linear_matrix_{}", storage_label(encoding)));
             }
+            Self::LinearMatrixTall(encoding) => {
+                return Cow::Owned(format!("linear_matrix_tall_{}", storage_label(encoding)));
+            }
             Self::ExpertLinear(encoding) => {
                 return Cow::Owned(format!("expert_{}", storage_label(encoding)));
             }
@@ -496,6 +526,9 @@ impl Pipeline {
             }
             Self::AttentionGqaWide(element) => {
                 return Cow::Owned(format!("attention_gqa_wide_{}", element.label()));
+            }
+            Self::AttentionHeads(element, dim) => {
+                return Cow::Owned(format!("attention_heads_{}_{dim}", element.label()));
             }
             Self::AttentionBlock(element, dim) => {
                 return Cow::Owned(format!("attention_block_{}_{dim}", element.label()));
@@ -541,6 +574,9 @@ impl Pipeline {
             Self::Mrope => "mrope",
             Self::Conv => "conv",
             Self::Delta => "delta",
+            Self::DeltaStep => "delta_step",
+            Self::DeltaBlock => "delta_block",
+            Self::DeltaBlockWide => "delta_block_wide",
             Self::GatedNorm => "gated_norm",
             Self::Unary => "unary",
             Self::Binary => "binary",
@@ -612,6 +648,17 @@ pub struct Dispatch {
     /// Threadgroup rows of the matrix launch when they do not follow the token rows: one per
     /// expert for routed expert projections.
     matrix_experts: Option<u64>,
+    /// The matrix-unit projection for more rows than one `MMA_TOKENS` tile.
+    tall_matrix: Option<usize>,
+    /// The kernel a sequential launch runs instead when each run has enough rows.
+    long_run: Option<LongRun>,
+}
+/// See [`Dispatch::with_long_runs`].
+#[derive(Debug, Clone, Copy)]
+struct LongRun {
+    slot: usize,
+    groups: usize,
+    threads: u64,
 }
 impl Dispatch {
     /// A launch of `items` work items per row.
@@ -654,6 +701,8 @@ impl Dispatch {
             columns: 0,
             matrix: None,
             matrix_experts: None,
+            tall_matrix: None,
+            long_run: None,
         })
     }
     /// Kernel pipeline launched by this dispatch.
@@ -676,6 +725,28 @@ impl Dispatch {
     /// Rejects a pipeline missing from the compiled table.
     pub fn with_matrix(mut self, matrix: Pipeline) -> Result<Self> {
         self.matrix = Some(matrix.slot()?);
+        self.tall_matrix = match matrix {
+            Pipeline::LinearMatrix(encoding) => Some(Pipeline::LinearMatrixTall(encoding).slot()?),
+            _ => None,
+        };
+        Ok(self)
+    }
+    /// Records the kernel that serves runs of at least `DELTA_BLOCK_MIN_ROWS` rows, launched as
+    /// `groups` threadgroups of `threads` threads per run.
+    ///
+    /// # Errors
+    /// Rejects a pipeline missing from the compiled table.
+    pub fn with_long_runs(
+        mut self,
+        pipeline: Pipeline,
+        groups: usize,
+        threads: u64,
+    ) -> Result<Self> {
+        self.long_run = Some(LongRun {
+            slot: pipeline.slot()?,
+            groups,
+            threads,
+        });
         Ok(self)
     }
     /// Records the matrix-unit expert projection that serves multi-row dispatches of a routed
@@ -1111,6 +1182,18 @@ impl MetalDevice {
         {
             return self.encode_matrix(encoder, matrix, dispatch, bindings, span);
         }
+        if let Some(long) = dispatch
+            .long_run
+            .filter(|_| span.rows >= span.runs.saturating_mul(DELTA_BLOCK_MIN_ROWS))
+        {
+            encoder.set_compute_pipeline_state(&self.pipelines[long.slot]);
+            Self::bind(encoder, dispatch, bindings, span)?;
+            encoder.dispatch_thread_groups(
+                MTLSize::new(long.groups as u64 * u64::from(span.runs), 1, 1),
+                MTLSize::new(long.threads, 1, 1),
+            );
+            return Ok(());
+        }
         let multi_row = dispatch.multi_row.filter(|(pipeline, ..)| {
             rows > 1 && (*pipeline != Pipeline::LinearPrefill || self.tiled_prefill)
         });
@@ -1233,7 +1316,12 @@ impl MetalDevice {
         bindings: &Bindings<'_>,
         span: RowSpan,
     ) -> Result<()> {
-        encoder.set_compute_pipeline_state(&self.pipelines[matrix]);
+        let rows = u64::from(span.rows);
+        let (slot, tokens) = dispatch
+            .tall_matrix
+            .filter(|_| rows > MMA_TOKENS)
+            .map_or((matrix, MMA_TOKENS), |tall| (tall, MMA_TALL_TOKENS));
+        encoder.set_compute_pipeline_state(&self.pipelines[slot]);
         Self::bind(encoder, dispatch, bindings, span)?;
         encoder.dispatch_thread_groups(
             MTLSize::new(
@@ -1244,7 +1332,7 @@ impl MetalDevice {
                 }),
                 dispatch
                     .matrix_experts
-                    .unwrap_or_else(|| u64::from(span.rows).div_ceil(MMA_TOKENS)),
+                    .unwrap_or_else(|| rows.div_ceil(tokens)),
                 1,
             ),
             MTLSize::new(MMA_THREADS, 1, 1),
@@ -1429,8 +1517,11 @@ fn shader_source() -> String {
         ("ATTENTION_GQA_MAX_HEAD_DIM", ATTENTION_GQA_MAX_HEAD_DIM),
         ("ATTENTION_SIMDGROUPS", ATTENTION_SIMDGROUPS),
         ("ATTENTION_BLOCK_ROWS", ATTENTION_BLOCK_ROWS),
-        ("ATTENTION_BLOCK_THREADS", ATTENTION_BLOCK_THREADS),
-        ("ATTENTION_TILE_VALUES", ATTENTION_TILE_VALUES),
+        ("ATTENTION_HEAD_LINES", u64::from(ATTENTION_HEAD_LINES)),
+        (
+            "ATTENTION_BLOCK_PAGE_STEP",
+            u64::from(ATTENTION_BLOCK_PAGE_STEP),
+        ),
         (
             "ATTENTION_BLOCK_DIM_STEP",
             u64::from(ATTENTION_BLOCK_DIM_STEP),
@@ -1449,6 +1540,9 @@ fn shader_source() -> String {
             BIDIR_ATTENTION_LANE_DIMS * SIMD_LANES,
         ),
         ("DELTA_MAX_KEY_DIM", DELTA_MAX_KEY_DIM),
+        ("DELTA_BLOCK_ROWS", DELTA_BLOCK_ROWS),
+        ("DELTA_BLOCK_COLUMNS", DELTA_BLOCK_COLUMNS),
+        ("DELTA_BLOCK_ELEMS", DELTA_BLOCK_ELEMS),
         ("DELTA_TILE_ELEMS", DELTA_TILE_ELEMS),
         ("DELTA_TILE_V_WIDE", DELTA_TILE_V_WIDE),
         ("DELTA_TILE_V_NARROW", DELTA_TILE_V_NARROW),
@@ -1458,6 +1552,7 @@ fn shader_source() -> String {
         ("BLOCK_PASS", BLOCK_PASS),
         ("MMA_OUTPUTS", MMA_OUTPUTS),
         ("MMA_TOKENS", MMA_TOKENS),
+        ("MMA_TALL_TOKENS", MMA_TALL_TOKENS),
         ("MMA_DEPTH", MMA_DEPTH),
         ("MMA_THREADS", MMA_THREADS),
         ("EXPERT_MATRIX_MAX_ROWS", u64::from(EXPERT_MATRIX_MAX_ROWS)),

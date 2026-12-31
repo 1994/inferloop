@@ -297,7 +297,7 @@ impl MetalMtpDraft {
         let draft_config = MetalConfig {
             prefill_chunk_tokens: 1,
             explicit_prefill_chunk: true,
-            prefix_cache_bytes: 0,
+            prefix_cache_bytes: Some(0),
             probe_bytes: 0,
             kv_cache_blocks: Some(draft_blocks),
             mtp_depth: 0,
@@ -1387,7 +1387,7 @@ impl MetalBackend {
             let chunk = if all_heads {
                 position..end
             } else {
-                let mut next = self.next_chunk(position, end);
+                let mut next = self.next_chunk(task, position, end)?;
                 if feature_action == FeatureAction::Ingest
                     && let Some(draft) = self.executor.backend.block_draft.as_deref()
                 {
