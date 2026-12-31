@@ -7,7 +7,7 @@ use super::{
 use crate::resident::lowered::facts::{ModelFacts, PreparedFacts, StateBacking};
 use crate::resident::lowered::{
     FusedLaunch, LoweredGraph, LoweringMode, MlpDownKind, MlpGateUpKind, NodePlan, NormFusionKind,
-    ProjectionPlan,
+    ProjectionPlan, VerifySection,
 };
 use infer_core::Result;
 use infer_cuda_kernels::contract::CONV_HISTORY;
@@ -457,6 +457,56 @@ fn prompt_quantized_norm_folds_preceding_residual_add_via_norm_consumer() -> Res
             }),
             NodePlan::Covered { by: 1 },
             NodePlan::Projection(ProjectionPlan::Prompt { bf16_input: false }),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn verification_groups_projections_of_one_input_without_target_features() -> Result<()> {
+    let mut fixture = GraphFixture::new();
+    let input = fixture.input_activation(HIDDEN)?;
+    let weights = [
+        fixture.constant(&[NARROW_OUT, HIDDEN])?,
+        fixture.constant(&[NARROW_OUT, HIDDEN])?,
+    ];
+    let outputs = [
+        fixture.activation(NARROW_OUT)?,
+        fixture.activation(NARROW_OUT)?,
+    ];
+    for (weight, output) in weights.into_iter().zip(outputs) {
+        fixture.node(TensorOp::Linear, &[input, weight], &[output], &[])?;
+    }
+    let sum = fixture.activation(NARROW_OUT)?;
+    fixture.node(TensorOp::Add, &outputs, &[sum], &[])?;
+    let graph = fixture.finish(Some(sum), None);
+    assert!(graph.features.is_none());
+    let mut model = default_model();
+    for weight in weights {
+        model.constants.insert(weight);
+        model
+            .projections
+            .insert(weight, dense_fact(NARROW_OUT, HIDDEN));
+    }
+    let verify = LoweredGraph::lower(
+        &graph,
+        &model,
+        &default_prepared(),
+        &LoweringMode::SlotVerify {
+            slots: 4,
+            verify: 2,
+            full_pool_slots: 4,
+            include_logits: false,
+            section: VerifySection::all(graph.nodes.len()),
+            fused_recurrent: true,
+        },
+    )?;
+    assert_eq!(
+        verify.nodes(),
+        &[
+            NodePlan::Fused(FusedLaunch::DenseGroup { nodes: 2 }),
+            NodePlan::Covered { by: 0 },
+            NodePlan::Batched,
         ]
     );
     Ok(())

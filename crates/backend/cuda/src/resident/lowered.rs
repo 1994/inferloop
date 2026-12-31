@@ -794,11 +794,9 @@ fn lower_slot_verify(
     let layout = ArenaLayout::plan(graph, lanes, None, model.activation_dtype)?;
     let mlp = PureMlpPlan::plan(graph, &layout, model, prepared, PureMlpMerging::Library);
     let mut unwritten = mlp.unwritten.clone();
-    let mode = graph
-        .features
-        .map_or(CaptureMode::Batched, |_| CaptureMode::Verification {
-            slots: full_pool_slots,
-        });
+    let mode = CaptureMode::Verification {
+        slots: full_pool_slots,
+    };
     let mut plans = vec![NodePlan::Omitted; graph.nodes.len()];
     let mut index = 0;
     while index < graph.nodes.len() {
