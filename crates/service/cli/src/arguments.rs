@@ -85,8 +85,7 @@ pub struct Cli {
     /// KV cache storage: `f32`, `f16`, `bf16`, `fp8` or `nvfp4`; the last two use the checkpoint's
     /// static scales when it has them. Omitted, CUDA follows the weights: an NVFP4 checkpoint
     /// stores `nvfp4` and an FP8 one `fp8`. Otherwise it resolves as vLLM's `auto`: the
-    /// checkpoint's declaration (GGUF packages declare `f16`), else the model's dtype on CUDA
-    /// (`f16` for an F16 checkpoint, else `bf16`) and `f32` on Metal.
+    /// checkpoint's declaration, else `bf16`. Metal defaults to `f16`.
     #[arg(long, global = true, value_name = "DTYPE")]
     pub(super) kv_cache_dtype: Option<infer_ir::KvCacheEncoding>,
     /// Re-encode the large projections a checkpoint keeps in floating point while loading (CUDA).
