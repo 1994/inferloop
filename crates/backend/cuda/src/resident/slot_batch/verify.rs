@@ -223,7 +223,11 @@ impl RecurrentCapture {
         fused: bool,
         shared: Option<&Self>,
     ) -> Result<Self> {
-        let replays = fused && replay::replays(&builder.graph.nodes, verify);
+        // A shorter round logs into the pool's rings, so the pool's own width decides.
+        let replays = shared.map_or_else(
+            || fused && replay::replays(&builder.graph.nodes, verify),
+            |full| full.replay.is_some(),
+        );
         let staging = if fused {
             recurrent::allocate_staging(
                 builder.device,
@@ -869,7 +873,7 @@ impl BatchBuilder<'_> {
     fn capture_slot_verify(
         &mut self,
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
-        geometry: (usize, &[Allocation<i32>], &states::VerifyBatch<'_>),
+        geometry: (usize, bool, &[Allocation<i32>], &states::VerifyBatch<'_>),
         arena: &mut ActivationArena,
         (checkpoints, staging, rings): (
             &mut [Vec<States>],
@@ -879,8 +883,7 @@ impl BatchBuilder<'_> {
         profile: &mut Option<profile::SlotProfile>,
         (logits_capture, section): (LogitsCapture, Section),
     ) -> Result<Graph> {
-        let (verify, metadata, batch) = geometry;
-        let fused = fused_recurrent(self.graph, verify);
+        let (verify, fused, metadata, batch) = geometry;
         let hardware = ValueDevice::new(self.device)?;
         let mode = self.verification_mode();
         let logits = logits_capture == LogitsCapture::Include;
@@ -942,6 +945,9 @@ impl BatchBuilder<'_> {
         lane_fp8: &mut [NarrowCaches],
         verify: usize,
     ) -> Result<SlotVerifyGraph> {
+        if verify < 2 {
+            return Err(Error::invalid("slot verify pool without candidate lanes"));
+        }
         self.build_slot_verify_parts(lane_states.parts(), lane_fp8, verify, None)
     }
 
@@ -956,7 +962,7 @@ impl BatchBuilder<'_> {
             .checked_mul(verify)
             .ok_or_else(|| Error::invalid("slot verify width overflow"))?;
         let geometry =
-            (1..=MAX_POOL_SLOTS).contains(&slots) && (2..=MAX_VERIFICATION_WIDTH).contains(&verify);
+            (1..=MAX_POOL_SLOTS).contains(&slots) && (1..=MAX_VERIFICATION_WIDTH).contains(&verify);
         let owners =
             caches == slots && self.lane_external.len() >= lanes && self.lane_fusion.len() >= lanes;
         if !geometry || !owners {
@@ -1087,8 +1093,8 @@ impl BatchBuilder<'_> {
 
     /// [`Self::build_slot_verify`] over the pool's first `lane_states.len()` slots, whose
     /// contiguous state families `roots` cover exactly those slots. A narrower graph over the
-    /// low slots of a pool replays fewer lanes when only those slots are busy, and stages its
-    /// commit inputs in `full`'s leading rows when given the pool-wide graph.
+    /// low slots of a pool, or one of shorter rounds, replays fewer lanes when a step needs no
+    /// more, and stages its commit inputs in `full`'s leading rows when given the pool-wide graph.
     /// # Errors
     /// As [`Self::build_slot_verify`], with one slot allowed.
     pub(in crate::resident) fn build_slot_verify_parts(
@@ -1100,7 +1106,8 @@ impl BatchBuilder<'_> {
     ) -> Result<SlotVerifyGraph> {
         let slots = lane_states.len();
         let lanes = self.verify_lanes(slots, verify, lane_fp8.len())?;
-        let fused = fused_recurrent(self.graph, verify);
+        // A shorter round of a pool commits as the pool's full rounds do.
+        let fused = fused_recurrent(self.graph, full.map_or(verify, |graph| graph.verify));
         let checkpoint_ids = checkpoint_state_ids(self.graph, fused);
         let mut checkpoints = if checkpoint_ids.is_empty() {
             Vec::from_fn(slots, |_| Vec::new())
@@ -1129,7 +1136,7 @@ impl BatchBuilder<'_> {
         let mut capture = |builder: &mut Self, logits, section| {
             builder.capture_slot_verify(
                 (lane_states, lane_fp8),
-                (verify, &metadata, &batch),
+                (verify, fused, &metadata, &batch),
                 &mut arena,
                 (&mut checkpoints, &mut recurrent.staging, rings),
                 &mut profile,

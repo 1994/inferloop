@@ -30,6 +30,7 @@ use prompt_cut::PassedBoundary;
 mod provider;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::registry::CudaKernels;
+use execution::Pace;
 pub use pool::PoolInspection;
 mod state;
 mod validation;
@@ -47,7 +48,6 @@ use infer_ir::{
     ModelOutput, PrecisionPlan, Shared,
 };
 use infer_kernel_api::KernelRegistry;
-use infer_speculation::StepTimingCalibrator;
 use std::collections::BTreeMap;
 use std::mem::{forget, replace, take};
 use std::sync::{Arc, Mutex};
@@ -92,7 +92,7 @@ pub(super) struct CudaExecutor {
     /// The loaded draft and, once a pool exists, its pooled storage or proposal.
     drafter: drafter::Drafter,
     /// Measured speculative vs. plain step timing calibrator for adaptive break-even updates.
-    step_timings: StepTimingCalibrator,
+    pace: Pace,
     /// Unified ragged CUDA Graph program over shared pool KV and recurrent state.
     /// Declared before `slots` so its graphs drop before the pool storage they reference.
     ragged: Option<RaggedProgram>,
@@ -500,7 +500,7 @@ impl CudaExecutor {
             worker: None,
             homes: Vec::new(),
             drafter,
-            step_timings: StepTimingCalibrator::default(),
+            pace: Pace::default(),
             ragged: None,
             ragged_packed: PackedRaggedBuffers::default(),
             slots: None,

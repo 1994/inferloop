@@ -19,7 +19,8 @@ use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutp
 use infer_kernel_api::abi::SampleRow;
 use infer_sampling::{DraftLanes, DraftTable};
 use infer_speculation::{
-    DraftTree, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices, TargetDecisions,
+    DraftTree, ProposalGate, RoundPlanner, SequenceSampler, StepTimingCalibrator, TargetChoices,
+    TargetDecisions,
 };
 use std::collections::BTreeMap;
 use std::mem::take;
@@ -182,19 +183,26 @@ fn stage_verify_rows(
 
 /// Batch compatible drafts, then verify all candidate chains in one target replay.
 pub(super) async fn slot_speculate(
-    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
+    (pool, drafter, pace): (&mut SlotPool, &mut Drafter, &mut Pace),
     states: &mut BTreeMap<StateId, Sequence>,
     loaded: &LoadedModel,
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
     outputs: &mut [Option<TaskOutput>],
-    width: usize,
+    widest: usize,
 ) -> Result<()> {
     let step_start = Instant::now();
     let device = loaded.device();
+    // A head proposes token by token, so the pool can choose how many a round is worth.
+    let planned = drafter.proposes_serially().then(|| {
+        let slots = pool.round_shape(slots_of(participants), 1).slots;
+        (slots, pace.rounds.plan(slots, widest - 1))
+    });
+    let limit = planned.map_or(widest, |(_, depth)| depth + 1);
+    let depth_choice = planned.map_or(DepthChoice::Sequence, |_| DepthChoice::Pool);
     let proposal = profiling::phase_async(
         ExecutionPhase::DraftPropose,
-        drafter.propose(states, device, tasks, participants, width),
+        drafter.propose(states, device, tasks, participants, limit),
     )
     .await?;
     let settles_after = proposal
@@ -206,12 +214,16 @@ pub(super) async fn slot_speculate(
         restore_device_hidden_for_serial(drafter, states, device, tasks, participants).await?;
         let chains = profiling::phase_async(
             ExecutionPhase::DraftPropose,
-            serial_candidates(states, tasks, participants, width),
+            serial_candidates(states, tasks, participants, limit, depth_choice),
         )
         .await?;
         (chains, DraftTable::default())
     };
-    let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
+    let proposed: Vec<_> = candidates.iter().map(|chain| chain.len() - 1).collect();
+    let deepest = proposed.iter().copied().max().unwrap_or(0);
+    let any_proposed = deepest > 0;
+    // The round's rows follow the graph it replays, which may hold fewer lanes per slot.
+    let width = pool.round_shape(slots_of(participants), deepest + 1).lanes;
     let (lanes, plain_greedy, sample_rows) = prepare_verify_inputs(
         loaded,
         pool,
@@ -256,16 +268,23 @@ pub(super) async fn slot_speculate(
         VerifyStepBatch {
             tasks,
             participants,
-            outputs,
+            outputs: &mut *outputs,
         },
         (candidates, &drafts),
         &mut readout,
         (width, settles_after, any_proposed),
     )
     .await?;
-    if let &[(index, _)] = participants {
+    if let Some(plan) = planned {
+        let accepted = participants.iter().map(|&(index, _)| {
+            outputs[index]
+                .as_ref()
+                .map_or(0, |output| output.output.tokens.len())
+        });
+        pace.record_round(plan, proposed.into_iter().zip(accepted), step_start);
+    } else if let &[(index, _)] = participants {
         record_speculative_timing(
-            timings,
+            &mut pace.steps,
             states,
             tasks[index].state,
             any_proposed,
@@ -273,6 +292,57 @@ pub(super) async fn slot_speculate(
         );
     }
     Ok(())
+}
+
+/// Who decides how many candidates a sequence proposes.
+#[derive(Clone, Copy)]
+enum DepthChoice {
+    /// The sequence, from its own acceptance.
+    Sequence,
+    /// The pool, for every sequence of the round.
+    Pool,
+}
+
+/// What the executor measures to decide how much to propose.
+#[derive(Default)]
+pub(in crate::executor) struct Pace {
+    /// Rounds of a head that drafts token by token.
+    rounds: RoundPlanner,
+    /// Steps of one sequence whose draft proposes a whole block.
+    steps: StepTimingCalibrator,
+}
+
+impl Pace {
+    /// Record a round planned over `slots` slots at `depth`, with each sequence's proposed and
+    /// accepted candidates. One without room for the planned depth does not price it.
+    fn record_round(
+        &mut self,
+        (slots, depth): (usize, usize),
+        outcomes: impl Iterator<Item = (usize, usize)>,
+        started: Instant,
+    ) {
+        let mut deepest = 0;
+        for (proposed, accepted) in outcomes {
+            self.rounds.observe(proposed, accepted);
+            deepest = deepest.max(proposed);
+        }
+        if depth == deepest {
+            let elapsed = started.elapsed().as_secs_f64() * MICROSECONDS;
+            self.rounds.record(slots, depth, elapsed);
+        }
+    }
+
+    /// Record a plain step of one sequence.
+    pub(super) fn record_plain(&mut self, elapsed_us: u64) {
+        self.steps.record_plain(elapsed_us);
+    }
+}
+
+/// Unit of the planner's round durations.
+const MICROSECONDS: f64 = 1e6;
+
+fn slots_of(participants: &[(usize, usize)]) -> impl Iterator<Item = usize> + '_ {
+    participants.iter().map(|&(_, slot)| slot)
 }
 
 struct VerifyStepBatch<'a> {
@@ -488,13 +558,14 @@ async fn serial_candidates(
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
     width: usize,
+    choice: DepthChoice,
 ) -> Result<Vec<Vec<u32>>> {
     let mut candidates = Vec::with_capacity(participants.len());
     for &(index, _) in participants {
         let state = states
             .get_mut(&tasks[index].state)
             .ok_or_else(|| Error::invariant("slot speculation state"))?;
-        candidates.push(state.slot_candidates(&tasks[index], width).await?);
+        candidates.push(state.slot_candidates(&tasks[index], width, choice).await?);
     }
     Ok(candidates)
 }
@@ -528,7 +599,12 @@ impl Sequence {
     }
 
     /// Keep the draft cursor aligned even on non-greedy or capacity-limited steps.
-    async fn slot_candidates(&mut self, task: &ExecutionTask, width: usize) -> Result<Vec<u32>> {
+    async fn slot_candidates(
+        &mut self,
+        task: &ExecutionTask,
+        width: usize,
+        choice: DepthChoice,
+    ) -> Result<Vec<u32>> {
         let ExecutionInput::Decode { position, token } = task.tokens else {
             return Err(Error::invariant("slot speculation decode"));
         };
@@ -536,13 +612,15 @@ impl Sequence {
         let Some(spec) = self.speculation.as_mut() else {
             return Ok(chain);
         };
-        let count = spec.session.draft_candidates_for_lanes(
-            task,
-            position,
-            self.record.capacity,
-            width,
-            true,
-        );
+        let capacity = self.record.capacity;
+        let count = match choice {
+            DepthChoice::Sequence => spec
+                .session
+                .draft_candidates_for_lanes(task, position, capacity, width, true),
+            DepthChoice::Pool => spec
+                .session
+                .planned_candidates(task, position, capacity, width),
+        };
         if let Some(sampling) = task.sampling.as_ref().filter(|_| count > 0) {
             let mut pending = Vec::with_capacity(count + 1);
             pending.push(token);
@@ -928,7 +1006,7 @@ impl Sequence {
         // forward here repeats the rejected work and defeats weight sharing.
         let chain = profiling::phase_async(
             ExecutionPhase::DraftPropose,
-            self.slot_candidates(task, width),
+            self.slot_candidates(task, width, DepthChoice::Sequence),
         )
         .await?;
         let mut readout = profiling::phase_async(

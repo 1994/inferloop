@@ -23,6 +23,7 @@ pub(super) use snapshot::{
     export_draft_ring, reusable_prefix, should_skip_intermediate_snapshot_for, slot_prefix,
     slot_prefix_observed,
 };
+pub(super) use speculation::Pace;
 #[cfg(test)]
 pub(super) use speculation::{chunk_needs_draft_features, prompt_chunk_hidden_readout};
 

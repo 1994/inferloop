@@ -10,7 +10,7 @@ pub(super) use crate::resident::planning::state_recipe::{
     compile_state_recipe, empty_state_recipe, recurrent_state_bytes,
 };
 use crate::resident::prompt_scratch;
-use crate::resident::slot_batch::{PoolStorage, SlotPool, narrow_widths};
+use crate::resident::slot_batch::{PoolStorage, SlotPool, narrow_widths, pool_rungs};
 use crate::resident::{DeviceProgram, ProgramGeometry, ProgramWeights};
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, OutputReadout, StateRecipe};
@@ -483,7 +483,7 @@ pub(super) fn pooled_serving_quote_for(
     )?;
     let (draft_pool_bytes, draft_homes_bytes, draft_worker_bytes) =
         draft_quote_bytes_for(model, (width, capacity, kv_tokens), prompt_width, profile)?;
-    let narrow_count = narrow_widths(model.graph, width, model.verify).len();
+    let narrow_count = pool_rungs(model.graph, width, model.verify).len();
     let worker = ProgramGeometry::worker(model.weights, prompt_width);
     let graph_headroom_bytes = GraphHeadroom::pooled_for_worker(
         profile,
