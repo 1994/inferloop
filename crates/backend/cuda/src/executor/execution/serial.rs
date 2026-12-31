@@ -286,7 +286,7 @@ impl Sequence {
     ) -> Result<ModelOutput> {
         self.passed = None;
         if let Some(plan) = task.media.as_ref() {
-            return self.run_media(task, plan, loaded).await;
+            return self.run_media(task, plan, loaded, engine).await;
         }
         let tokens = task.tokens.delta(self.record.tokens.len())?;
         let readout = task.tokens.readout();
@@ -305,7 +305,8 @@ impl Sequence {
         // A block-draft ring follows a prompt only through the prompt graph's feature rows, so every
         // prompt chunk of a drafting sequence replays the prompt graph. A serial decode step
         // leaves a gap instead: the sequence then decodes without proposals.
-        let ingest = self.should_ingest_draft(engine.is_some(), task);
+        // Text after media also steps one token at a time: only that path takes its positions.
+        let ingest = self.should_ingest_draft(engine.is_some(), task) && !self.shifted_positions();
         // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
         let primes = speculate && self.home.is_some() && self.record.readout != OutputReadout::Full;
         let publish = task.publish_prefix.filter(|_| ingest || primes);
@@ -659,8 +660,13 @@ impl Sequence {
         }
     }
 
+    /// Whether media before the cursor moved the rotary positions away from the token positions.
+    const fn shifted_positions(&self) -> bool {
+        self.media_prompt_len != 0 && self.rotary_base != self.media_prompt_len
+    }
+
     fn chunk_len(&self, remaining: usize) -> usize {
-        if self.media_prompt_len != 0 && self.rotary_base != self.media_prompt_len {
+        if self.shifted_positions() {
             return 1;
         }
         let width = self.program.prefill_width();

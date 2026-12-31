@@ -26,6 +26,12 @@ const MIX_SHIFTS: [u32; 3] = [30, 27, 31];
 /// Domain tag separating chained segment keys from single-item keys.
 const SEGMENT_CHAIN_DOMAIN: &[u8] = b"inferloop-media-segment-chain-v1\0";
 
+/// Whether a sequence history entry is a media position's key rather than a token id.
+#[must_use]
+pub const fn is_media_key(entry: u32) -> bool {
+    entry & MEDIA_KEY_TAG != 0
+}
+
 /// Copy the prompt's token ids as the keys of its text positions.
 pub(super) fn text_keys(prompt: &TokenBuffer) -> Result<Vec<u32>> {
     if prompt.iter().any(|&token| token >= MEDIA_KEY_TAG) {

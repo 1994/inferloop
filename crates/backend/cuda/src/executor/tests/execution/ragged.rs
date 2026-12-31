@@ -229,7 +229,7 @@ fn executor_ragged_mixed_prefill_and_decode_matches_serial() -> Result<()> {
 
 #[test]
 #[ignore = "cuda-model: requires CUDA device and INFER_TEST_MODEL"]
-fn a_finished_media_prompt_offers_prefixes_after_its_last_item() -> Result<()> {
+fn a_finished_media_prompt_offers_prefixes_inside_and_after_its_items() -> Result<()> {
     let mut backend = fixture()?;
     let tokens = TokenBuffer::from(prompt(0, 2 * KV_BLOCK_TOKENS));
     let id = state(0)?;
@@ -265,7 +265,10 @@ fn a_finished_media_prompt_offers_prefixes_after_its_last_item() -> Result<()> {
 
     // The boundary falls inside the item.
     sequence.anchor_rotary(KV_BLOCK_TOKENS + 1, tokens.len(), next_rotary)?;
-    assert_eq!(reusable_prefix(sequence, &task, true), None);
+    assert_eq!(
+        reusable_prefix(sequence, &task, true),
+        Some(KV_BLOCK_TOKENS)
+    );
     backend.release_state(id)?;
     Ok(())
 }

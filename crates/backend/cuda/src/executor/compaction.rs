@@ -133,7 +133,7 @@ impl CudaExecutor {
                 state: id,
                 poisoned: sequence.poisoned,
                 home: sequence.home.is_some(),
-                draft: sequence.speculation.is_some(),
+                draft: sequence.speculation.is_some() || sequence.parked_draft.is_some(),
             };
             if live.insert(slot, occupant).is_some() {
                 return Err(Error::invariant("duplicate live slot"));
@@ -228,7 +228,7 @@ impl CudaExecutor {
         Ok(())
     }
 
-    /// A free home at `slot` whose draft program matches the sequence's speculation.
+    /// A free home at `slot` that has a draft program exactly when the sequence holds one.
     fn home_matches(&self, slot: usize, draft: bool) -> bool {
         self.homes
             .get(slot)
@@ -281,7 +281,9 @@ impl CudaExecutor {
                 speculation.program.set_position(position);
                 Some(old)
             }
-            (None, None) => None,
+            (None, program) if program.is_some() == state.parked_draft.is_some() => {
+                replace(&mut state.parked_draft, program)
+            }
             _ => return Err(Error::invariant("slot move home draft mismatch")),
         };
         let source_home = self

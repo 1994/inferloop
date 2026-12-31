@@ -1,10 +1,13 @@
 //! Multimodal prompt embedding preparation, chunked media prefill, and rotary anchoring.
-use super::super::{CachedMedia, ModelOutput, Sequence};
+use super::super::drafter::DraftModelEngine;
+use super::super::{CachedMedia, ModelOutput, Sequence, prefix};
+use super::speculation::{chunk_needs_draft_features, prompt_chunk_hidden_readout};
 use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower};
-use crate::resident::MediaRows;
+use crate::resident::{BatchOutput, HiddenReadout, MediaRows};
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout};
+use infer_executor::{draft_window_end, window_boundary};
+use infer_ir::{ExecutionTask, MediaItem, MediaPlan, OutputReadout};
 use infer_spi::media::media_plan_layout;
 use std::ops::Range;
 
@@ -31,18 +34,22 @@ fn upload_rows(loaded: &LoadedModel, mut rows: Vec<f32>) -> Result<Allocation<f3
 }
 
 impl Sequence {
-    /// Prefill one media prompt chunk with embeddings cached for the whole prompt.
+    /// Prefill one media prompt chunk with embeddings cached for the whole prompt. A block
+    /// draft's ring follows from the target's feature rows, which hold media positions like any
+    /// other.
     pub(in crate::executor) async fn run_media(
         &mut self,
         task: &ExecutionTask,
         plan: &MediaPlan,
         loaded: &LoadedModel,
+        mut engine: Option<&mut DraftModelEngine>,
     ) -> Result<ModelOutput> {
         if self.speculation.is_some() {
-            return Err(Error::unsupported(
-                "multimodal prefill with MTP speculation is not supported",
+            return Err(Error::invariant(
+                "a media sequence was reserved with a draft head",
             ));
         }
+        let ingest = self.should_ingest_draft(engine.is_some(), task);
         let tokens = task.tokens.delta(self.record.tokens.len())?;
         let readout = task.tokens.readout();
         if readout == OutputReadout::Full {
@@ -64,55 +71,46 @@ impl Sequence {
         if self.media.is_none() {
             self.prepare_media(plan, loaded).await?;
         }
-        // On error, keep the source with the sequence until the submission fences or is isolated.
-        let media = self
-            .media
-            .as_ref()
-            .ok_or_else(|| Error::invariant("media prefill has no prepared media"))?;
-        if media.bases.len() != plan.items().len() {
-            return Err(Error::invariant("cached media does not match its plan"));
-        }
-        let width = self.program.prefill_width();
-        if width == 0 {
+        if self.program.prefill_width() == 0 {
             return Err(Error::unsupported(
                 "multimodal prefill requires a prompt graph",
             ));
         }
-        let hidden = loaded.model().hidden_size;
-        tracing::debug!(target: "infer::executor", prompt_len, tokens = tokens.len(), width,
-            bases = ?media.bases, spans = ?plan.items().iter().map(|item| item.span.clone()).collect::<Vec<_>>(),
-            "running CUDA media prefill");
         let mut offset = 0usize;
         let mut logits = Vec::new();
         while offset < tokens.len() {
             let count = self.program.optimal_chunk_len(tokens.len() - offset);
             let position = self.record.tokens.len() + offset;
-            let chunk = &tokens[offset..offset + count];
-            let last = self.record.tokens.len() + offset + count == prompt_len;
-            let read_logits = last && readout != OutputReadout::None;
-            let rows = chunk_rows(plan.items(), &media.bases, position..position + count);
-            let rotary = media
-                .layout
-                .positions
-                .as_ref()
-                .map(|positions| &positions[position..position + count]);
+            let read_logits = position + count == prompt_len && readout != OutputReadout::None;
+            let window_end = draft_window_end(
+                window_boundary(task.publish_prefix, task.next_prefix, position + count),
+                position + count,
+                prompt_len,
+                Some(prefix::PREFIX_GRANULARITY),
+            );
+            let ring = engine.as_deref().map_or(0, DraftModelEngine::ring_capacity);
+            let features =
+                chunk_needs_draft_features(ingest, ring, (position, count), (0, window_end));
             let output = self
-                .program
-                .prefill_media_chunk_async(
-                    chunk,
-                    position,
-                    MediaRows {
-                        embeddings: &media.tensor,
-                        features: media.features.as_ref(),
-                        rows: &rows,
-                        hidden,
-                    },
-                    rotary,
-                    read_logits,
+                .replay_media_chunk(
+                    (&tokens[offset..offset + count], position),
+                    plan,
+                    loaded.model().hidden_size,
+                    (
+                        read_logits,
+                        prompt_chunk_hidden_readout(false, false, features),
+                    ),
                 )
                 .await?;
-            tracing::debug!(target: "infer::executor", last, read_logits, position, count, rows = output.len(),
-                last_logits = output.last().map(|(_, row)| row.len()), "media chunk output");
+            if ingest {
+                self.ingest_chunk(
+                    engine.as_deref_mut(),
+                    loaded.device(),
+                    (position, count),
+                    (0, window_end),
+                    None,
+                )?;
+            }
             if read_logits {
                 logits = output
                     .into_iter()
@@ -123,7 +121,11 @@ impl Sequence {
             offset += count;
         }
         if self.record.tokens.len() + tokens.len() == prompt_len {
-            let next_rotary = media.layout.next_rotary;
+            let next_rotary = self
+                .media
+                .as_ref()
+                .map(|media| media.layout.next_rotary)
+                .ok_or_else(|| Error::invariant("media prefill has no prepared media"))?;
             let items_end = plan.items().iter().map(|item| item.span.end).max();
             self.anchor_rotary(items_end.unwrap_or(prompt_len), prompt_len, next_rotary)?;
             self.media = None;
@@ -139,7 +141,53 @@ impl Sequence {
         Ok(self.output(readout, None, logits))
     }
 
+    /// Replay one chunk of the prompt with the prepared rows of the media inside it.
+    async fn replay_media_chunk(
+        &mut self,
+        (chunk, position): (&[u32], usize),
+        plan: &MediaPlan,
+        hidden: usize,
+        readout: (bool, HiddenReadout),
+    ) -> Result<BatchOutput> {
+        // On error, keep the source with the sequence until the submission fences or is isolated.
+        let media = self
+            .media
+            .as_ref()
+            .ok_or_else(|| Error::invariant("media prefill has no prepared media"))?;
+        if media.bases.len() != plan.items().len() {
+            return Err(Error::invariant("cached media does not match its plan"));
+        }
+        let end = position + chunk.len();
+        let rows = chunk_rows(plan.items(), &media.bases, position..end);
+        let rotary = media
+            .layout
+            .positions
+            .as_ref()
+            .map(|positions| &positions[position..end]);
+        self.program
+            .prefill_media_chunk_async(
+                chunk,
+                position,
+                MediaRows {
+                    embeddings: &media.tensor,
+                    features: media.features.as_ref(),
+                    rows: &rows,
+                    hidden,
+                },
+                rotary,
+                readout,
+            )
+            .await
+    }
+
+    /// Encode the prompt's media and keep its rows with the sequence.
     async fn prepare_media(&mut self, plan: &MediaPlan, loaded: &LoadedModel) -> Result<()> {
+        self.encode_media(plan, loaded).await?;
+        self.media_pending = 0;
+        Ok(())
+    }
+
+    async fn encode_media(&mut self, plan: &MediaPlan, loaded: &LoadedModel) -> Result<()> {
         if let Some(tower) = loaded.tower(plan.modality()) {
             return self.prepare_tower_media(plan, loaded, tower);
         }
@@ -161,26 +209,11 @@ impl Sequence {
             if image.span.end <= from {
                 continue;
             }
-            let encoded = match &image.pixels {
-                MediaPixels::Patches(pixels) => {
-                    tower.encode_pixels(loaded.device(), image.grid, pixels)?
-                }
-                MediaPixels::Image(input) => {
-                    tower
-                        .encode_image(loaded.device(), image.grid, input)
-                        .await?
-                }
-                MediaPixels::EncodedImage(input) => {
-                    tower
-                        .encode_encoded_image(loaded.device(), image.grid, input)
-                        .await?
-                }
-                MediaPixels::Segments(_) => {
-                    return Err(Error::unsupported(
-                        "segmented media is not supported by the vision tower",
-                    ));
-                }
-            };
+            let keys = plan
+                .identity()
+                .get(image.span.clone())
+                .ok_or_else(|| Error::invariant("media identity is shorter than its prompt"))?;
+            let encoded = tower.encode_item(loaded.device(), image, keys).await?;
             if encoded.features.len() != levels
                 || encoded
                     .features
@@ -191,9 +224,9 @@ impl Sequence {
                     "vision deepstack features do not match the text graph",
                 ));
             }
-            data.extend(encoded.embeddings);
-            for (level, rows) in features.iter_mut().zip(encoded.features) {
-                level.extend(rows);
+            data.extend_from_slice(&encoded.embeddings);
+            for (level, rows) in features.iter_mut().zip(&encoded.features) {
+                level.extend_from_slice(rows);
             }
         }
         let rows = data.len() / hidden;

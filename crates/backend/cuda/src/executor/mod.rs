@@ -134,6 +134,8 @@ struct Sequence {
     home: Option<usize>,
     program: DeviceProgram,
     speculation: Option<Speculation>,
+    /// The home's draft program while this sequence does not draft; the home takes it back.
+    parked_draft: Option<DeviceProgram>,
     record: SequenceRecord,
     hidden: Vec<Vec<f32>>,
     media: Option<CachedMedia>,
@@ -144,6 +146,8 @@ struct Sequence {
     budget: u64,
     /// Request-owned vision working set, released after the device drains.
     media_budget: u64,
+    /// The part of `media_budget` not allocated yet: all of it until the media is encoded.
+    media_pending: u64,
     poisoned: bool,
     slot: Option<SlotLease>,
     /// Whether `budget` included private verification storage; a slot-lease credit and a
@@ -417,9 +421,8 @@ impl CudaExecutor {
         capabilities.speculation = infer_ir::SpeculationCapability {
             draft_depth: loaded.draft_depth(),
             greedy_only: false,
-            // `run_media` rejects a media plan while a draft is bound: admission has to refuse
-            // that request before it is submitted instead of quarantining the engine.
-            media_prefill: false,
+            // A sequence with media does not draft; it shares the verify steps of those that do.
+            media_prefill: true,
         };
         let hosted_embedding::StateFunding {
             budget: state_budget,

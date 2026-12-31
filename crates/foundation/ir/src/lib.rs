@@ -69,7 +69,7 @@ pub use model::{
 };
 pub use multimodal::{
     MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaSegment, MediaStage, Modality,
-    MultimodalGraph,
+    MultimodalGraph, is_media_key,
 };
 pub use pipeline::{Link, Pipeline, Stage, StageKind, Tap, VocoderSpec};
 pub use ple::{MAX_PLE_NGRAM, PleNgram};

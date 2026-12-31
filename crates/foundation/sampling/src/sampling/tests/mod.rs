@@ -483,6 +483,25 @@ fn changing_prefix_masks_do_not_leak_candidates_or_grow_warmed_storage() -> Resu
 }
 
 #[test]
+fn media_keys_in_the_prompt_are_not_penalized() -> Result<()> {
+    let parameters = Sampling {
+        temperature: 0.0,
+        repetition_penalty: 2.0,
+        ..Sampling::default()
+    };
+    let mut scratch = SamplingWorkspace::default();
+    let history = SamplingHistory {
+        prompt: &[1 << 31 | 1, 0],
+        generated: &[],
+        pending: &[],
+    };
+    // Token 0 leads until its own penalty; the media key between must not reach token 1.
+    let token = sample_with_history(&[2.0, 1.5], &parameters, 1, 0, history, &mut scratch)?;
+    assert_eq!(token, 1);
+    Ok(())
+}
+
+#[test]
 fn pending_tokens_are_penalized_like_the_output_they_extend() -> Result<()> {
     // Splitting the output into committed and pending tokens must sample exactly what the
     // concatenated output does, for every seed position and every split point.

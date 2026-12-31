@@ -650,7 +650,7 @@ fn failed_media_chunk_retains_its_device_source_until_the_fence() -> Result<(), 
     });
     // The first row can be submitted, but the deliberately short source makes the
     // second row fail. Keep this extra owner so the failing reproduction is safe.
-    let result = block_on(sequence.run_media(&task, &plan, &executor.loaded));
+    let result = block_on(sequence.run_media(&task, &plan, &executor.loaded, None));
     let retained = sequence
         .media
         .as_ref()

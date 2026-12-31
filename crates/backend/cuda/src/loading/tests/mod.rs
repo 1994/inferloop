@@ -63,6 +63,7 @@ mod attention_prefill_model;
 mod budget;
 mod concurrency;
 mod decode_path;
+mod encoded_media;
 mod grouped_int_tiled;
 mod head_padding;
 mod kv_policy;

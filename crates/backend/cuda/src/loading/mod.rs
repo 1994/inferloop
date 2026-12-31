@@ -54,7 +54,9 @@ mod budget;
 mod tower;
 mod vision;
 pub(crate) use budget::PooledServingQuote;
+use encoded_media::EncodedMedia;
 use vision::GraphVisionTower;
+mod encoded_media;
 mod experts;
 mod head_padding;
 mod hosted_embedding;
@@ -77,7 +79,7 @@ use crate::{
 use infer_core::{Error, ModelId, Result, enter_step};
 use infer_ir::{
     BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
-    Mixer, ModelIr, PrecisionPlan, StateRecipe, Topology,
+    MediaItem, MediaPixels, Mixer, ModelIr, PrecisionPlan, StateRecipe, Topology,
 };
 use infer_models::{ModelRegistry, QuantizedPackage};
 use infer_speculation::DraftPooling;
@@ -268,6 +270,7 @@ pub struct LoadedModel {
 pub struct LoadedVision {
     tower: GraphVisionTower,
     image_preprocessor: Option<ImageProcessor>,
+    encoded: EncodedMedia,
 }
 
 impl LoadedVision {
@@ -289,6 +292,7 @@ impl LoadedVision {
         Ok(Some(Self {
             tower,
             image_preprocessor,
+            encoded: EncodedMedia::for_host(),
         }))
     }
 
@@ -353,7 +357,37 @@ impl LoadedVision {
         self.tower.encode_pixels(device, grid, pixels)
     }
 
-    pub(crate) async fn encode_image(
+    /// Encode one prompt item, or reuse the rows of an earlier item with the same identity
+    /// `keys`.
+    /// # Errors
+    /// Rejects a payload the tower cannot read, or failed CUDA execution.
+    pub(crate) async fn encode_item(
+        &self,
+        device: &CudaDevice,
+        item: &MediaItem,
+        keys: &[u32],
+    ) -> Result<Arc<MediaEncoding>> {
+        if let Some(encoded) = self.encoded.get(keys) {
+            return Ok(encoded);
+        }
+        let encoded = match &item.pixels {
+            MediaPixels::Patches(pixels) => self.encode_pixels(device, item.grid, pixels)?,
+            MediaPixels::Image(input) => self.encode_image(device, item.grid, input).await?,
+            MediaPixels::EncodedImage(input) => {
+                self.encode_encoded_image(device, item.grid, input).await?
+            }
+            MediaPixels::Segments(_) => {
+                return Err(Error::unsupported(
+                    "segmented media is not supported by the vision tower",
+                ));
+            }
+        };
+        let encoded = Arc::new(encoded);
+        self.encoded.keep(keys, &encoded);
+        Ok(encoded)
+    }
+
+    async fn encode_image(
         &self,
         device: &CudaDevice,
         grid: (usize, usize, usize),
@@ -367,7 +401,7 @@ impl LoadedVision {
         self.encode_image_patches(device, grid, patches, &input)
     }
 
-    pub(crate) async fn encode_encoded_image(
+    async fn encode_encoded_image(
         &self,
         device: &CudaDevice,
         grid: (usize, usize, usize),
@@ -429,6 +463,17 @@ impl LoadedVision {
 pub struct MediaEncoding {
     pub embeddings: Vec<f32>,
     pub features: Vec<Vec<f32>>,
+}
+
+impl MediaEncoding {
+    /// Host bytes of its rows.
+    fn retained_bytes(&self) -> usize {
+        self.features
+            .iter()
+            .map(Vec::len)
+            .fold(self.embeddings.len(), usize::saturating_add)
+            .saturating_mul(size_of::<f32>())
+    }
 }
 
 impl LoadedModel {
