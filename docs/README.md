@@ -53,6 +53,7 @@
 27. [性能测量方法](performance/methodology.md)：放行原则、配置对齐、计时统计与质量非劣检验
 28. [CUDA 性能与调优](performance/cuda-tuning.md)：自动调优、推导项、新硬件与新模型检查表
 29. [已验证的结论与否决方案](performance/findings.md)：瓶颈规律、有效手段与否决档案
+30. [版本性能](performance/results.md)：0.1.0 的实测数据与其他引擎对照
 
 **附录**
 

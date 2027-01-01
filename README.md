@@ -3,34 +3,36 @@
 [![Quality](https://github.com/1994/inferloop/actions/workflows/ci.yml/badge.svg)](https://github.com/1994/inferloop/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**A high-performance GPU inference engine written in Rust that serves Safetensors and GGUF models from one native binary, behind an OpenAI-compatible API.**
+**A GPU inference server written in Rust. One native binary serves Safetensors and GGUF models behind an OpenAI-compatible API, on NVIDIA GPUs and Apple silicon.**
 
-Point `infer` at a Hugging Face model directory or a `.gguf` file and it starts an HTTP/SSE server immediately. There is no Python in the serving path, no offline weight conversion step, and no required config file. Memory budgets, paged KV capacity, batch widths, and kernel selections are derived from the hardware and model automatically.
-
-> **Status:** active development. CUDA (Linux) and Metal (macOS) are the execution backends; there is no CPU execution backend. Supported families cover Qwen4 / Qwen4-MoE, Qwen3.x / Qwen3.5 / Qwen3-VL, Inkling 2, EmbeddingGemma 2, and dense Llama / Mistral. See [limits](#limits).
+Point `infer` at a Hugging Face model directory or a `.gguf` file and it serves. There is no Python in the serving path, no conversion step and no config file. Memory budget, KV capacity, batch widths, KV precision, speculation depth and kernel choice follow from the device and the checkpoint, so the defaults are meant to be the fast settings.
 
 ## Quick start
+
+Download `infer` for Linux and CUDA from the [releases](https://github.com/1994/inferloop/releases), or build it for this host's GPU:
 
 ```sh
 git clone https://github.com/1994/inferloop.git
 cd inferloop
-make local-build                                     # release CLI for this host's GPU backend
-
-target/release/infer /models/Qwen4-35B-A3B-NVFP4     # a Safetensors folder
-target/release/infer /models/Qwen4-35B-A3B.gguf      # or a GGUF file (CUDA)
+make local-build
 ```
 
-Serve with `DFlash2` block speculative decoding on CUDA:
+Serve a Safetensors directory or a GGUF file:
 
 ```sh
-target/release/infer --backend cuda serve \
-  --package /models/Qwen4-35B-A3B-NVFP4 \
+target/release/infer /models/Qwen3.5-2B
+target/release/infer /models/Qwen3.5-35B-A3B-Q4_K_M.gguf
+```
+
+Add a `DFlash2` draft model for block speculative decoding (CUDA):
+
+```sh
+target/release/infer /models/Qwen4-35B-A3B-NVFP4 \
   --draft-model /models/Qwen4-35B-A3B-Dflash2 \
-  --kv-cache-dtype f16 \
   --served-model-name qwen4
 ```
 
-Send a request to `http://127.0.0.1:8080`:
+Send a request:
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -38,30 +40,51 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
-The `model` field must match the ID returned by `GET /v1/models` (customizable via `--served-model-name`).
+`model` must match the ID that `GET /v1/models` returns; `--served-model-name` sets it.
+
+## Performance
+
+Output tokens per second on one RTX 5090, version 0.1.0, greedy:
+
+| Model and workload | Users | inferloop | Compared with |
+|---|---:|---:|---:|
+| Qwen3.8-27B NVFP4, `DFlash2` on both (A) | 16 | 708 | SGLang 496 |
+| Qwen4-35B-A3B NVFP4, `DFlash2` on both (A) | 1 | 524 | SGLang 419 |
+| Qwen4-35B-A3B NVFP4, `DFlash2` on both (A) | 16 | 1554 | SGLang 1554 |
+| Qwen3.5-2B BF16 (A) | 32 | 3856 | SGLang 3954 to 4197 |
+| Qwen3.5-35B-A3B fine-tune, Q4_K_M (B) | 16 | 818 | llama.cpp 667 |
+| Qwen3.5-2B Q4_K_M, with its MTP head (B) | 8 | 1922 | llama.cpp without MTP 1768 |
+| Qwen3.5-2B Q4_K_M, with its MTP head (B) | 16 | 2355 | llama.cpp without MTP 2044 |
+| Qwen3-VL-2B, photos, two questions each | 8 | 1578 | SGLang 1101 |
+
+A: one prompt of about 1.8K tokens, 256 tokens out. B: chats of two turns about a 1.4K-token article, 128 tokens an answer. The two are not comparable with each other.
+
+[All results](docs/performance/results.md) cover long chats, images, embeddings and Apple silicon, with latencies and the cases where inferloop is behind. How they are measured is in the [methodology](docs/performance/methodology.md).
 
 ## Models and formats
 
-| Architecture | Safetensors | GGUF | Speculation |
+| Model family | Safetensors | GGUF | Speculation |
 |---|---|---|---|
-| **Qwen4 / Qwen4-MoE** (hybrid Gated-DeltaNet + attention, hyper-connections, Engram/PLE host-mmap offload) | ✓ (CUDA: BF16, FP8, NVFP4) | ✓ (CUDA: `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`) | `DFlash2` (`--draft-model`) |
-| **Qwen3, Qwen3-MoE** | ✓ (CUDA & Metal) | — | MTP (when shipped) |
-| **Qwen3-Next, Qwen3.5 / Qwen3.5-MoE** (hybrid attention, incl. vision) | ✓ (CUDA) | — | MTP (`--num-speculative-tokens auto`) |
-| **Qwen3-VL** | ✓ (CUDA) | ✓ (CUDA, with sibling `mmproj-*.gguf` for vision) | — |
-| **Inkling 2** (looped block-residual MoE; text) | ✓ (CUDA: BF16, modelopt NVFP4 / MXFP8) | ✓ (CUDA) | — |
-| **EmbeddingGemma 2** (bidirectional encoder; text & image+text embeddings) | ✓ (text; image+text on CUDA) | ✓ (text on CUDA & Metal; image+text on CUDA with sibling `mmproj-*.gguf`) | — |
-| **Llama, Mistral** (dense) | ✓ (CUDA & Metal) | — | — |
+| **Qwen4, Qwen4-MoE** (Gated DeltaNet + attention, per-layer embeddings) | yes | yes | `DFlash2` draft model |
+| **Qwen3.5, Qwen3.5-MoE** (Gated DeltaNet + attention; images and video), including Qwen3.8 | yes | yes | built-in MTP head of dense models, `DFlash2` |
+| **Qwen3-Next** | yes | no | no |
+| **Qwen3, Qwen3-MoE** | yes | no | built-in MTP head of dense models |
+| **Qwen3-VL** (images and video) | yes | yes, with the sibling `mmproj-*.gguf` | no |
+| **Inkling 2** (looped block-residual MoE; text) | yes | yes | no |
+| **EmbeddingGemma 2** (text and image embeddings; images on CUDA) | yes | yes | no |
 
-| Weight storage | CUDA | Metal |
+| Weights | CUDA | Metal |
 |---|---|---|
-| Safetensors F32 / BF16 / F16 | ✓ | ✓ |
-| Safetensors FP8 (per-channel & block), NVFP4, MXFP8 | ✓ | — |
-| GGUF `F32`/`F16`/`BF16`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, `Q4_K`/`Q5_K`/`Q6_K`, `IQ4_NL`/`IQ4_XS` (MoE banks) | ✓ | ✓ (EmbeddingGemma 2 text) |
-| Engram / Per-Layer Embeddings (PLE) | Host-mmap offload with async pinned H2D staging (0 VRAM for PLE tables) | — |
+| Safetensors F32, F16, BF16 | yes | yes |
+| Safetensors FP8, NVFP4 | yes | no |
+| Safetensors MXFP8 | experts only | no |
+| GGUF `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K` to `Q6_K`, `IQ4_NL`, `IQ4_XS` | yes | yes |
+| GGUF `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `Q2_0`, MXFP4, NVFP4 | no | yes |
+| MLX quantized (Qwen3, Qwen3-MoE, Qwen3.5) | no | yes |
 
-- **Safetensors:** weights are memory-mapped and loaded directly. Tokenizer and chat template are read from the same directory.
-- **GGUF:** decoder quantized weights remain quantized in VRAM and execute on custom grouped-integer and fused MoE CUDA kernels; encoder GGUF weights bind into resident BF16 storage at load. Tokenizer and chat template are reconstructed from GGUF metadata.
-- **KV cache:** `f32`, `f16`, `bf16`, `fp8`, or `nvfp4` via `--kv-cache-dtype`. On CUDA the default follows the weights: NVFP4 checkpoints store NVFP4 (4-bit) KV, FP8 checkpoints store FP8 KV, GGUF models store `f16`, and the rest store what the checkpoint declares or `bf16`.
+- Quantized weights stay quantized in device memory. Tokenizer and chat template come from the model directory or the GGUF metadata.
+- **KV cache precision follows the weights** on CUDA devices with FP8 tensor cores (Ada and newer): NVFP4 checkpoints keep 4-bit KV and FP8 checkpoints FP8 KV. Everything else uses what the checkpoint declares, or BF16 on CUDA and F16 on Metal. `--kv-cache-dtype` overrides it.
+- Per-layer embedding tables that do not fit the device stay memory-mapped on the host, and only the rows of active tokens are sent over, so Qwen4-35B-A3B with its 20B-parameter tables and a draft model fits a 32 GB card.
 
 Unsupported architectures fail explicitly at load. Validate a checkpoint before serving with `infer inspect-package --package <path>`.
 
@@ -69,9 +92,9 @@ Unsupported architectures fail explicitly at load. Validate a checkpoint before 
 
 | Route | Capabilities |
 |---|---|
-| `POST /v1/chat/completions` | Chat completions with SSE streaming, tool calls, strict JSON schema structured outputs, reasoning parsing, images and video (CUDA) |
+| `POST /v1/chat/completions` | Chat completions with SSE streaming, tool calls (with `strict` JSON schemas), reasoning parsing and the `chat_template_kwargs.enable_thinking` switch, images and video |
 | `POST /v1/completions` | Text completion |
-| `POST /v1/responses` | OpenAI Responses text and function-tool subset; optional persistence with `--storage responses=memory`, `sqlite:PATH`, or `postgres://...` |
+| `POST /v1/responses` | OpenAI Responses text and function-tool subset; optional persistence with `--storage responses=memory`, `responses=sqlite:PATH` or `responses=postgres://...` |
 | `POST /v1/embeddings` | Single/batched text & token embeddings and multimodal `messages` (`image_url` + `text`) with Matryoshka `dimensions` and `float`/`base64` encoding |
 | `POST /v1/decisions` | Predicate / choice / score decisions answered by the served model |
 | `GET /v1/models` | Served model identity |
@@ -79,21 +102,17 @@ Unsupported architectures fail explicitly at load. Validate a checkpoint before 
 
 Unsupported request fields are rejected with typed errors rather than silently ignored. See the [OpenAI API guide](docs/serving/openai-api.md) and [vision guide](docs/models/multimodal.md).
 
-## Engine highlights
+## How it works
 
-- **Continuous batching & paged KV.** Requests share a slot pool with paged KV caches and block-level copy-on-write prefix reuse.
-- **CUDA Graph execution & dual-arch PTX.** Steady-state decode, speculative verification, and `DFlash2` draft proposals execute as captured CUDA graphs over portable `sm_80` (Ampere/Ada) and `sm_90+` (Hopper/Blackwell with Programmatic Dependent Launch) PTX kernels.
-- **Fused MoE & exact output-head pruning.** Packed NVFP4 and GGUF MoE layers use fused SwiGLU, fused down+combine, and expert-grouped FP16 Tensor Core kernels with deterministic reduction order. Large BF16 output heads build a load-time INT8 Cauchy-Schwarz pruning index (`~25 ms`) that delivers **100% bit-exact BF16 greedy argmax** at half the output-head bandwidth and accelerates `DFlash2` top-k candidate selection without materializing full logits.
-- **Speculative decoding.** Supports checkpoint-native MTP heads (`--num-speculative-tokens auto`) and standalone `DFlash2` block drafts (`--draft-model`) with per-slot recurrent state rollback for hybrid attention + Gated-DeltaNet models.
-- **Zero-VRAM PLE offload.** Massive Per-Layer Embedding (Engram/PLE) tables (e.g., 20.5B parameters in Qwen4-35B-A3B) stay memory-mapped in host RAM and stream only active token rows per step, allowing 35B MoE + 20B PLE checkpoints + `DFlash2` to run comfortably inside 32 GiB VRAM.
-- **Load-time autotuning.** Kernel tiling and operator variants are measured on the actual GPU at load and cached per hardware, driver, and model—never configured through environment variables.
-- **Bounded & observable.** Bounded admission, queues, and host memory with cancellation, backpressure, structured tracing, Chrome Trace / Perfetto, OTLP, and per-step device timing.
-
-## Performance
-
-Performance is an acceptance criterion for every change. The [performance tuning part](docs/performance/README.md) of the documentation covers the measurement contract, load-time autotuning, checklists for new hardware and models, and the findings and rejected approaches from past tuning work. Reproducible benchmark evidence lives under [`benchmarks/`](benchmarks/baselines/README.md).
+- **Continuous batching over paged KV.** Requests share a pool of slots; common prefixes, including those with images, are reused through copy-on-write pages.
+- **Captured GPU graphs.** Decode steps, prompt chunks, verification and drafts replay as CUDA graphs, so the host launches whole steps rather than single kernels.
+- **Kernels chosen by measurement.** Where several kernels fit an operator, loading measures them on the actual GPU and caches the winner per device, driver and model. There are no tuning environment variables.
+- **Speculation that has to pay.** Draft depth is chosen from the measured cost and acceptance of each depth; when drafting does not help, it stops.
+- **Bounded and observable.** Admission, queues and host memory are bounded, cancellation reaches the device, and traces, OTLP and per-step device timings are built in.
 
 ## Common options
+
+None of these is needed for good performance.
 
 | Option | Effect |
 |---|---|
@@ -101,12 +120,12 @@ Performance is an acceptance criterion for every change. The [performance tuning
 | `--listen HOST:PORT` | Bind address (default `127.0.0.1:8080`) |
 | `--max-model-len TOKENS` | Context per sequence (prompt + output); defaults to the model limit |
 | `--max-num-seqs N` | Cap on concurrent sequences |
-| `--gpu-memory-utilization F` | Fraction of device memory the engine may use |
+| `--gpu-memory-utilization F` | Fraction of device memory the engine may use; by default all of a discrete GPU except a small reserve, and 0.9 of shared memory |
 | `--kv-cache-dtype f32\|f16\|bf16\|fp8\|nvfp4` | KV cache storage dtype |
 | `--quantize-projections off\|fp8\|nvfp4` | Re-encode large floating-point projections as FP8 or NVFP4 while loading: faster, lossy, off by default (CUDA) |
-| `--num-speculative-tokens N\|auto` | MTP draft depth; `0` disables MTP |
-| `--draft-model PATH` | Separate `DFlash2` draft package (CUDA) |
-| `--limit-mm-per-prompt JSON` | Media items per prompt, e.g. `{"image":1}`; all zero skips loading the vision tower |
+| `--num-speculative-tokens N\|auto` | Longest MTP draft; `0` disables MTP. Automatic on CUDA, off by default on Metal |
+| `--draft-model PATH` | Separate `DFlash2` draft package, or `DSpine` on CUDA |
+| `--limit-mm-per-prompt JSON` | Media items per prompt, e.g. `{"image":4}`; by default any number of images and one video. All zero skips loading the vision tower (CUDA) |
 | `--backend auto\|cuda\|metal` | Backend selection; `auto` fails explicitly if no supported GPU is present |
 
 Run `infer --help` for the full CLI reference and `infer doctor` to inspect detected GPUs and toolchains.
@@ -115,17 +134,17 @@ Run `infer --help` for the full CLI reference and `infer doctor` to inspect dete
 
 | Component | Requirement |
 |---|---|
-| Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver to run; CUDA Toolkit and a C++ compiler to build |
+| Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver to run; CUDA Toolkit 12.4+, CMake 3.20+, Ninja or Make, a C++ compiler and Python 3 to build |
 | macOS / Metal | Metal-capable Apple Silicon / Apple GPU |
 | Rust | `1.101.0`, pinned by `rust-toolchain.toml` (MSRV `1.101`) |
-| Build helper | `make local-build` / `make check-env` require only Rust and the host GPU SDK (no Python or Zig); Python 3.12+ is only needed for `make check*` and packaging archives |
+| Checks and packaging | Python 3.12+, and Zig for release archives |
 | Video input | `ffmpeg` and `ffprobe` on the host |
 
 Hosts without a supported GPU can still build, lint, and run host reference tests, but cannot execute models.
 
 ## Release packages
 
-`make build-linux-cuda` and `make build-macos-metal` build self-contained release archives for Linux CUDA (`x86_64`, `AArch64`) and macOS Metal (`x86_64`, Apple Silicon) containing `bin/infer`, run instructions, `SHA256SUMS`, and a verification manifest:
+`make package-linux-cuda` and `make package-macos-metal` build self-contained release archives for Linux CUDA (`x86_64`, `AArch64`) and macOS Metal (`x86_64`, Apple Silicon) containing `bin/infer`, run instructions, `SHA256SUMS`, and a verification manifest:
 
 ```sh
 ./bin/infer --backend cuda serve --package /path/to/model
@@ -146,10 +165,11 @@ Model providers own topology, weight semantics, and draft graphs. The compiler l
 
 ## Limits
 
-- Model coverage is limited to the architectures listed above.
-- Decoder GGUF runs on CUDA only (Qwen4-MoE, Qwen3-VL, Inkling 2); EmbeddingGemma 2 GGUF text runs on both CUDA and Metal (and CUDA image+text with a sibling `mmproj-*.gguf`). `Q2_K`, `Q3_K`, most `IQ` variants beyond `IQ4_NL`/`IQ4_XS` expert banks, and quantized (`Q8_0`/`Q4_0`) KV caches are not supported.
-- Inkling 2 serves text on CUDA only; its vision tower and MTP draft are not wired yet, and its custom operator PTX currently targets `sm_120`.
-- Media requests do not use prefix reuse or speculative decoding, and each prompt carries one media modality.
+- Only the model families above, and an early Qwen3-Omni pipeline, load; anything else is refused with an error.
+- Images and speculative decoding on Metal are tested on small synthetic checkpoints only.
+- No structured output through `response_format`, no `stop`, no authentication.
+- Inkling 2 serves text only.
+- One GPU per model. NVIDIA Hopper (`sm_90`) kernels are built and tested by CI for compilation, but the published measurements are from Blackwell.
 - No CPU execution backend.
 
 ## Documentation

@@ -35,4 +35,4 @@ GPU profile 记录 command buffer 时间，OpTrace 记录 CPU encoding；`--devi
 
 ## 13.5 与 CUDA 的差距
 
-Metal 尚未提供：多模态、推测解码与 decode 末快照（`finish_state` 按释放处理并在能力中声明）、roofline 并发建议、部分算子（由 `tools/check/coverage.py` 列出）。缺口按 kernel ABI 补齐，执行器层面的共性逻辑向平台层收敛，见[演进方向](../appendix/roadmap.md)。
+图像输入、MTP 与 DFlash2 推测解码已经实现，但只有小型合成 checkpoint 的测试覆盖，推测解码默认关闭。Metal 尚未提供：decode 末快照（`finish_state` 按释放处理并在能力中声明）、roofline 并发建议、部分算子（由 `tools/check/coverage.py` 列出）。缺口按 kernel ABI 补齐，执行器层面的共性逻辑向平台层收敛，见[演进方向](../appendix/roadmap.md)。
