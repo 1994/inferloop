@@ -55,7 +55,7 @@ make check-attention  # 自研 Attention 对 Candle 基线：数值与性能不�
 make check-linux      # Linux 原生放置测试
 make check-linux-numa # Linux NUMA 硬件验收，见 Linux 指南
 
-# Windows，在 Git Bash 中运行，不需要 Make
+# Windows，在 Git Bash 中运行，不需要 Make；workspace 测试会建符号链接，需开发者模式或管理员
 ./tools/check/gate.sh test-windows   # workspace 测试与打包测试
 ./tools/check/gate.sh cuda-windows   # CUDA 编译、lint 与 CPU 侧测试：需 MSVC 与 Toolkit，不需 GPU
 ```

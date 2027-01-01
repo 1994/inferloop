@@ -22,7 +22,7 @@ def run(command, **kwargs):
 
 
 def output(command):
-    return subprocess.check_output(command, cwd=ROOT, text=True).strip()
+    return subprocess.check_output(command, cwd=ROOT, text=True, encoding="utf-8").strip()
 
 
 def rust_host():
@@ -38,7 +38,7 @@ def planner():
         + (ROOT / "tools/build/backend_cfg.rs").read_bytes()
         + output(["rustc", "-vV"]).encode()
     ).hexdigest()[:16]
-    suffix = ".exe" if platform.system() == "Windows" else ""
+    suffix = ".exe" if os.name == "nt" else ""
     binary = ROOT / "target/package" / f"build-contract-{key}{suffix}"
     if not binary.exists():
         binary.parent.mkdir(parents=True, exist_ok=True)
@@ -171,6 +171,7 @@ def build(plan):
         [*cargo("zigbuild", plan), "--release", "--bin", "infer", "--message-format=json"],
         stdout=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=build_env(plan),
     )
     rows = [json.loads(line) for line in result.stdout.splitlines()]

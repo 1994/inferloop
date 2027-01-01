@@ -49,6 +49,9 @@ def extract(archive, destination):
 
 
 def install(destination):
+    """Unpack every component beside `destination`, then put the complete toolkit in place."""
+    staged = destination.with_name(f"{destination.name}.partial")
+    shutil.rmtree(staged, ignore_errors=True)
     with tempfile.TemporaryDirectory() as temporary:
         for component, version, expected in COMPONENTS:
             archive = Path(temporary) / f"{component}.zip"
@@ -62,8 +65,9 @@ def install(destination):
                 actual = hashlib.file_digest(stream, "sha256").hexdigest()
             if actual != expected:
                 raise ValueError(f"{url}: SHA-256 {actual}, expected {expected}")
-            extract(archive, destination)
+            extract(archive, staged)
             print(f"{component} {version}", flush=True)
+    staged.rename(destination)
 
 
 def main():
@@ -73,6 +77,11 @@ def main():
     if (arguments.destination / "bin/nvcc.exe").is_file():
         print(f"{arguments.destination} already holds a toolkit")
         return 0
+    if arguments.destination.exists():
+        raise SystemExit(
+            f"{arguments.destination} exists and is not a toolkit; name a new directory"
+        )
+    arguments.destination.parent.mkdir(parents=True, exist_ok=True)
     install(arguments.destination)
     return 0
 

@@ -138,6 +138,8 @@ pub trait Probe {
     fn read_dir_names(&self, path: &Path) -> Vec<String>;
     /// Canonicalizes a filesystem path, returning `None` on failure.
     fn canonicalize(&self, path: &Path) -> Option<PathBuf>;
+    /// What ends the file name of an executable on this host: `.exe` on Windows, else empty.
+    fn exe_suffix(&self) -> &'static str;
 }
 
 /// Production [`Probe`] backed by the real operating system.
@@ -188,7 +190,15 @@ impl Probe for SystemProbe {
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        // Compilers reject the verbatim paths Windows returns, and toolkits are not symlinked there.
+        if cfg!(windows) {
+            return None;
+        }
         fs::canonicalize(path).ok()
+    }
+
+    fn exe_suffix(&self) -> &'static str {
+        env::consts::EXE_SUFFIX
     }
 }
 
@@ -594,7 +604,7 @@ fn discover_nvcc(toolkit: Option<&Path>, probe: &dyn Probe, report: &mut NativeR
 
     let found = candidates
         .into_iter()
-        .flat_map(|path| [path.with_extension("exe"), path])
+        .map(|path| path.with_file_name(format!("nvcc{}", probe.exe_suffix())))
         .find(|path| probe.is_file(path));
     if let Some(found) = found {
         let on_path = find_on_path("nvcc", probe).as_deref() == Some(found.as_path());
@@ -777,7 +787,13 @@ fn discover_cxx_compiler(probe: &dyn Probe, report: &mut NativeReport) {
 }
 
 fn discover_python(probe: &dyn Probe, report: &mut NativeReport) {
-    if let Some(path) = find_on_path("python3", probe).or_else(|| find_on_path("python", probe)) {
+    // On Windows `python3` is usually the Store's placeholder, which only opens the Store.
+    let names = if probe.exe_suffix().is_empty() {
+        ["python3", "python"]
+    } else {
+        ["python", "python3"]
+    };
+    if let Some(path) = names.iter().find_map(|name| find_on_path(name, probe)) {
         report.checks.push(CheckEntry {
             severity: CheckSeverity::Ok,
             component: "python3",
@@ -1073,10 +1089,9 @@ fn find_cargo_zigbuild(probe: &dyn Probe) -> Option<PathBuf> {
 
 fn find_on_path(binary: &str, probe: &dyn Probe) -> Option<PathBuf> {
     let path_var = probe.path_var()?;
-    // Only Windows hosts have files of the second name.
-    let names = [binary.to_owned(), format!("{binary}.exe")];
+    let file = format!("{binary}{}", probe.exe_suffix());
     env::split_paths(&path_var)
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .map(|dir| dir.join(&file))
         .find(|candidate| probe.is_file(candidate))
 }
 

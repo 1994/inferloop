@@ -7,6 +7,11 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 # caches; callers can still opt back in with `CARGO_INCREMENTAL=1`.
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
+# Python installs on Windows have no `python3`; the name there is usually the Store's placeholder.
+case "$(uname -s)" in
+    MINGW* | MSYS*) python3() { python "$@"; } ;;
+esac
+
 # `check-rust` in one run; CI runs the three parts as parallel jobs.
 rust_checks() {
     rust_lint_checks

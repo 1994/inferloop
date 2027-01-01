@@ -1,6 +1,9 @@
 //! Native CUDA execution with precompiled multi-architecture fatbin GPU kernels.
 #![cfg(cuda_backend)]
 
+#[cfg(all(feature = "cuda-tile", not(target_os = "linux")))]
+compile_error!("the `cuda-tile` feature needs Linux: cuTile has no toolchain for other systems");
+
 mod attention_profile;
 pub use attention_profile::AttentionProfile;
 mod recurrent_profile;

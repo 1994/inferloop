@@ -147,6 +147,10 @@ impl Probe for DriverProbe {
     fn canonicalize(&self, _path: &Path) -> Option<PathBuf> {
         None
     }
+
+    fn exe_suffix(&self) -> &'static str {
+        ""
+    }
 }
 
 #[test]

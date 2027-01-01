@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct FakeProbe {
+    exe_suffix: &'static str,
     envs: BTreeMap<String, String>,
     path_entries: Vec<PathBuf>,
     files: BTreeMap<PathBuf, String>,
@@ -111,6 +112,10 @@ impl Probe for FakeProbe {
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
         self.canonical.get(path).cloned()
+    }
+
+    fn exe_suffix(&self) -> &'static str {
+        self.exe_suffix
     }
 }
 
@@ -512,7 +517,10 @@ fn zig_toolchain_reports_clear_fix_hints_when_absent() {
 
 #[test]
 fn prepare_native_windows_finds_exe_tools_and_needs_msvc_but_no_bindgen_or_zig() {
-    let mut probe = FakeProbe::default();
+    let mut probe = FakeProbe {
+        exe_suffix: ".exe",
+        ..FakeProbe::default()
+    };
     probe
         .envs
         .insert("CUDA_PATH".to_owned(), "/cuda".to_owned());
@@ -537,4 +545,18 @@ fn prepare_native_windows_finds_exe_tools_and_needs_msvc_but_no_bindgen_or_zig()
         Some(Path::new("/cuda").join("bin/nvcc.exe"))
     );
     assert!(!envs.contains_key("LIBCLANG_PATH"));
+}
+
+#[test]
+fn windows_executables_on_a_linux_path_are_not_tools() {
+    let mut probe = FakeProbe::default();
+    for tool in ["cmake.exe", "ninja.exe", "python.exe", "nvcc.exe"] {
+        probe.add_file(Path::new("/mnt/c/tools").join(tool), "");
+    }
+    probe.path_entries.push(PathBuf::from("/mnt/c/tools"));
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let errors = prepare_native(&plan, &probe).format_errors();
+    for tool in ["cmake", "python3", "nvcc"] {
+        assert!(errors.contains(tool), "{errors}");
+    }
 }

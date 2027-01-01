@@ -24,4 +24,5 @@ runs:
       shell: bash
       run: |
         python tools/cuda/windows_toolkit.py "$HOME/cuda"
+        echo "CUDA_TOOLKIT_CACHE_KEY=${{ hashFiles('tools/cuda/windows_toolkit.py') }}" >> "$GITHUB_ENV"
         echo "CUDA_PATH=$(cygpath -m "$HOME/cuda")" >> "$GITHUB_ENV"

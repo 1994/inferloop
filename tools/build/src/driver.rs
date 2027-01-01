@@ -1,7 +1,6 @@
 //! High-level build driver for `local-build`, `build`, `check-env`, and `plan`.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -725,6 +724,11 @@ fn expected_binary_path(
     let base = probe
         .env("CARGO_TARGET_DIR")
         .map_or_else(|| PathBuf::from("target"), PathBuf::from);
+    let suffix = match target {
+        Some(triple) if triple.contains("-windows-") => ".exe",
+        Some(_) => "",
+        None => probe.exe_suffix(),
+    };
     let mut path = base;
     if let Some(triple) = target {
         path.push(triple);
@@ -732,19 +736,10 @@ fn expected_binary_path(
     path.push(profile.target_subdir());
     if let Some(example_name) = example {
         path.push("examples");
-        let file = if env::consts::OS == "windows" {
-            format!("{example_name}.exe")
-        } else {
-            example_name.to_owned()
-        };
-        path.push(file);
+        path.push(format!("{example_name}{suffix}"));
         return path;
     }
-    path.push(if env::consts::OS == "windows" {
-        "infer.exe"
-    } else {
-        "infer"
-    });
+    path.push(format!("infer{suffix}"));
     path
 }
 

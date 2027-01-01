@@ -269,7 +269,7 @@ jobs:
         with:
           shared-key: windows-${{ matrix.part }}
           cache-workspace-crates: true
-          env-vars: CUDA_PATH
+          env-vars: CUDA_PATH CUDA_TOOLKIT_CACHE_KEY
       - name: Cache FFmpeg
         if: matrix.part == 'test-windows'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -374,13 +374,13 @@ jobs:
           # Salt the cache with the installed toolkit package versions, so an apt update at the
           # same path cannot reuse fatbins compiled by an older toolkit.
           echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-cuda
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: ${{ matrix.target }}
           cache-workspace-crates: true
           env-vars: CUDA_HOME CUDA_TOOLKIT_PATH CUDA_TOOLKIT_TARGET_DIR CUDA_TOOLKIT_CACHE_KEY
-      - if: runner.os == 'Windows'
-        uses: ./.github/actions/windows-cuda
       - name: Select macOS SDK
         if: runner.os == 'macOS'
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"

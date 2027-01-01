@@ -131,6 +131,7 @@ def fetch(configuration):
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
 
 
@@ -142,13 +143,21 @@ def cargo_tree(configuration):
     when that fails. Warm runs stay offline and instant.
     """
     completed = subprocess.run(
-        tree_command(configuration, offline=True), cwd=ROOT, capture_output=True, text=True
+        tree_command(configuration, offline=True),
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
     )
     if completed.returncode != 0:
         print(f"{configuration['name']}: fetching sources for a cold cache", file=sys.stderr)
         fetch(configuration)
         completed = subprocess.run(
-            tree_command(configuration, offline=True), cwd=ROOT, capture_output=True, text=True
+            tree_command(configuration, offline=True),
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
         )
     if completed.returncode != 0:
         raise SystemExit(f"{configuration['name']}: cargo tree failed\n{completed.stderr.strip()}")
