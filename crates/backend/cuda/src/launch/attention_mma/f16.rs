@@ -28,8 +28,7 @@ pub fn eligible_on(
     lanes: usize,
     window: usize,
 ) -> bool {
-    if !cfg!(target_os = "linux")
-        || i32::try_from(lanes).is_err()
+    if i32::try_from(lanes).is_err()
         || i32::try_from(window).is_err()
         || lanes
             .checked_mul(heads)

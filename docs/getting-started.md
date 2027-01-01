@@ -8,7 +8,7 @@
 
 ```sh
 cargo build --locked --release -p infer-cli                    # macOS / Metal
-cargo build --locked --release -p infer-cli --features cuda    # Linux / CUDA
+cargo build --locked --release -p infer-cli --features cuda    # Linux 或 Windows / CUDA
 ```
 
 Linux CUDA 还需要 [CUDA 环境](../crates/backend/cuda/README.md)。希望按本机平台自动选择后端并探测宿主环境时，使用仓库入口：
@@ -22,6 +22,26 @@ make check-hopper                    # 编译并运行 sm_90a 的 attention 与�
 ```
 
 这两个入口由零依赖的 Rust 构建工具 [infer-build](../tools/build/Cargo.toml) 驱动：在 Linux 上启用 CUDA（要求 CUDA Toolkit 12.4+、CMake 3.20+、Ninja 或 Make、宿主 C++ 编译器与 Python 3，Blackwell 与可选 `cuda-tile` 需要 CUDA 13.2+），自动探测 `CUDA_HOME`、`CUDA_NVCC`、`CONDA_PREFIX`、bindgen 所需的 C 标准头与 `LIBCLANG_PATH`（非标准路径只需指定 `CUDA_HOME=/path/to/cuda`，构建脚本会同步探测 `include/` 与 `targets/*/include/`）；直接调用 Cargo 时也可通过 `INFER_CUDA_ARCH=native cargo build --release -p infer-cli --features cuda` 启用单架构构建。需要生成跨发行版可移植二进制（固定 glibc 基线或 Linux `x86_64`→`aarch64` 交叉编译）时，使用 `make build TARGET=x86_64-unknown-linux-gnu.2.28 CUDA_ARCH=sm_90a` 联合 `cargo-zigbuild`。在 macOS 上使用 Metal 并通过 `xcrun` 校验 `SDKROOT`。Cargo 本身不会按运行时 GPU 自动启用 feature；`auto` 只在已编译且可用的 GPU 中选择，不回退到 CPU。没有 GPU 的协议、单元与数值参考检查由 `make test` 运行。跨平台打包见[构建与打包](engineering/build-and-packaging.md)。
+
+### Windows
+
+原生 Windows 只支持 `x86_64-pc-windows-msvc` 与 CUDA，不需要 WSL。构建需要 Visual Studio 2022 的 C++ 工具、CUDA Toolkit 12.4+、CMake、Ninja 与 Python 3。`nvcc` 在 Windows 上只接受 `cl.exe` 作宿主编译器，并从 `PATH` 查找它，因此在「x64 Native Tools Command Prompt」中运行仓库入口的等价命令：
+
+```bat
+cargo run --locked -p infer-build -- check-env
+cargo run --locked -p infer-build -- build --cuda-arch native
+target\release\infer.exe C:\models\Qwen3.5-2B
+```
+
+没有安装完整 Toolkit 时，`python tools/cuda/windows_toolkit.py <目录>` 下载固定版本的编译器与头文件，再把 `CUDA_PATH` 设为该目录。可执行文件静态链接 C 运行时，不需要 Visual C++ 可再发行组件。
+
+运行限制：
+
+- 显卡驱动须处于 WDDM 或 MCDM 模式。引擎依赖按 stream 排序的显存池，TCC 模式不提供，启动时明确报错。
+- cuBLAS 从 `CUDA_PATH`、激活的 Python 环境或 `PATH` 查找，`pip install nvidia-cublas` 提供 Windows 版本。
+- 不支持 CPU 放置与 NUMA、权重映射预读和 cuTile 源码构建。
+- 调优缓存位于 `%LOCALAPPDATA%`；设置了 `XDG_CACHE_HOME` 时以它为准。
+- 托管 CI 在 Windows 上编译 kernel 与后端并运行不需要 GPU 的测试，这不证明 Windows 上的 GPU 执行正确性或性能。
 
 ## 2.2 默认启动
 

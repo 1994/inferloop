@@ -43,11 +43,16 @@ def load_package_tools():
 
 
 # The production graphs the plan names. Each runner checks the one it can resolve from a warm
-# cache; `--all` checks both, which is what a record refresh and a local run use.
-PRODUCTION_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
+# cache; `--all` checks every one, which is what a record refresh and a local run use.
+PRODUCTION_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+)
 HOST_TARGET = {
     "linux": "x86_64-unknown-linux-gnu",
     "darwin": "aarch64-apple-darwin",
+    "win32": "x86_64-pc-windows-msvc",
 }
 
 
@@ -126,6 +131,7 @@ def fetch(configuration):
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
 
 
@@ -137,13 +143,21 @@ def cargo_tree(configuration):
     when that fails. Warm runs stay offline and instant.
     """
     completed = subprocess.run(
-        tree_command(configuration, offline=True), cwd=ROOT, capture_output=True, text=True
+        tree_command(configuration, offline=True),
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
     )
     if completed.returncode != 0:
         print(f"{configuration['name']}: fetching sources for a cold cache", file=sys.stderr)
         fetch(configuration)
         completed = subprocess.run(
-            tree_command(configuration, offline=True), cwd=ROOT, capture_output=True, text=True
+            tree_command(configuration, offline=True),
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
         )
     if completed.returncode != 0:
         raise SystemExit(f"{configuration['name']}: cargo tree failed\n{completed.stderr.strip()}")

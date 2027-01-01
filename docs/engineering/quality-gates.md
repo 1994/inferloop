@@ -34,6 +34,7 @@
 | CUDA 静态检查 | 禁止未标注 FP64 与无原因诊断抑制；CMake fatbin 目标与 Rust 嵌入清单一致；`kernels/common/` 守卫与命名空间完整；只降不升基线约束共享辅助函数覆盖、跨文件重复 `__device__` 辅助函数、文件 ≤ 600 行、函数 ≤ 150 行 |
 | Metal 静态检查 | `shaders.rs`/`registry.rs` 与 `.metal` 文件列表及共享头顺序一致；禁止 `double` 与无原因诊断抑制；禁止覆盖共享辅助函数、跨文件重复定义或绕过 `common.metal` 解码 BF16；文件 ≤ 600 行、函数 ≤ 150 行、行宽 ≤ 100 列且每行至多一条语句 |
 | Linux | 原生 affinity / cpuset / 失败恢复与 owner 启动；Mac 上交叉编译检查 |
+| Windows | workspace 测试；MSVC 与 `nvcc` 编译 kernel，CUDA 后端与 CLI 的 Clippy 与 CPU 侧测试，不含设备执行 |
 | Metal | 真实 CLI / Agent / HTTP / SSE、golden、页压力、checkpoint、固定到达负载与资源排空 |
 
 ## 26.2 执行入口
@@ -53,6 +54,10 @@ make test-cuda        # CUDA 实机 kernel 验收（需 Toolkit 与 GPU，别名
 make check-attention  # 自研 Attention 对 Candle 基线：数值与性能不达标均非零退出
 make check-linux      # Linux 原生放置测试
 make check-linux-numa # Linux NUMA 硬件验收，见 Linux 指南
+
+# Windows，在 Git Bash 中运行，不需要 Make；workspace 测试会建符号链接，需开发者模式或管理员
+./tools/check/gate.sh test-windows   # workspace 测试与打包测试
+./tools/check/gate.sh cuda-windows   # CUDA 编译、lint 与 CPU 侧测试：需 MSVC 与 Toolkit，不需 GPU
 ```
 
 `check-rust` 对无 feature 的 CUDA crate 只检查编译隔离，报告 `compiled`，不声称执行了 CUDA 测试。

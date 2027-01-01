@@ -1,9 +1,11 @@
-//! Thin Cargo build script orchestrating the `CMake` + Ninja CUDA fatbin build on Linux.
+//! Thin Cargo build script orchestrating the `CMake` + Ninja CUDA fatbin build.
 //!
 //! All compiler flags, multi-architecture targets (`sm_75`..`sm_121`, `sm_90a`/`sm_100a`/`sm_120a`),
 //! header depfiles, and `ptxas` zero-spill verification live in `CMakeLists.txt` and
-//! `tools/cuda/nvcc_compile.py`. Non-Linux and non-`fatbin` (`aot`) builds require no CUDA toolkit.
+//! `tools/cuda/nvcc_compile.py`. Builds for other systems than Linux and Windows, and non-`fatbin`
+//! (`aot`) builds, require no CUDA toolkit.
 
+use std::borrow::Cow;
 use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -47,9 +49,12 @@ fn main() -> BuildResult<()> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
 
     let wants_fatbins = env::var_os("CARGO_FEATURE_FATBIN").is_some();
-    if env::var("CARGO_CFG_TARGET_OS")? != "linux" || !wants_fatbins {
+    let target_os = env::var("CARGO_CFG_TARGET_OS")?;
+    println!("cargo:rustc-check-cfg=cfg(fatbin_kernels)");
+    if !wants_fatbins || !matches!(target_os.as_str(), "linux" | "windows") {
         return Ok(());
     }
+    println!("cargo:rustc-cfg=fatbin_kernels");
 
     for var in [
         "CUDA_NVCC",
@@ -206,6 +211,16 @@ fn reset_if_generator_changed(build_dir: &Path, generator: &str) -> BuildResult<
     Ok(())
 }
 
+/// `path` as `CMake` wants it on every host: a backslash in a cache value is an escape.
+fn cmake_path(path: &Path) -> Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        Cow::Owned(text.replace('\\', "/"))
+    } else {
+        text
+    }
+}
+
 struct CmakeBuild<'a> {
     cmake: &'a Path,
     generator: &'a str,
@@ -223,7 +238,7 @@ fn configure_cmake(cfg: &CmakeBuild<'_>) -> BuildResult<()> {
     let host_compiler = env::var("INFER_CUDA_HOST_COMPILER").unwrap_or_default();
     let cuda_include = cfg
         .cuda_include
-        .map_or_else(String::new, |path| path.display().to_string());
+        .map_or_else(String::new, |path| cmake_path(path).into_owned());
     let mut cmd = Command::new(cfg.cmake);
     cmd.arg("-S")
         .arg(cfg.source_dir)
@@ -233,12 +248,15 @@ fn configure_cmake(cfg: &CmakeBuild<'_>) -> BuildResult<()> {
         .arg(cfg.generator)
         .arg(format!(
             "-DCMAKE_MAKE_PROGRAM={}",
-            cfg.make_program.display()
+            cmake_path(cfg.make_program)
         ))
-        .arg(format!("-DINFER_NVCC={}", cfg.nvcc.display()))
+        .arg(format!("-DINFER_NVCC={}", cmake_path(cfg.nvcc)))
         .arg(format!("-DINFER_CUDA_INCLUDE_DIR={cuda_include}"))
-        .arg(format!("-DINFER_PYTHON={}", cfg.python.display()))
-        .arg(format!("-DINFER_FATBIN_OUT_DIR={}", cfg.out_dir.display()))
+        .arg(format!("-DINFER_PYTHON={}", cmake_path(cfg.python)))
+        .arg(format!(
+            "-DINFER_FATBIN_OUT_DIR={}",
+            cmake_path(cfg.out_dir)
+        ))
         .arg(format!("-DINFER_CUDA_ARCH_MODE={arch_mode}"))
         // Always pass cache strings so switching back to native/release clears stale entries.
         .arg(format!("-DINFER_CUDA_ARCH={arch}"))
@@ -247,7 +265,7 @@ fn configure_cmake(cfg: &CmakeBuild<'_>) -> BuildResult<()> {
     if let Some(launcher) = env::var_os("INFER_NVCC_LAUNCHER") {
         cmd.arg(format!(
             "-DINFER_NVCC_LAUNCHER={}",
-            PathBuf::from(launcher).display()
+            cmake_path(Path::new(&launcher))
         ));
     }
     run_checked(&mut cmd, "CMake configure for infer-cuda-kernels")
@@ -260,7 +278,9 @@ fn find_cuda_include_dir(nvcc: &Path) -> Option<PathBuf> {
             push_unique(&mut roots, PathBuf::from(root));
         }
     }
-    if let Ok(real) = fs::canonicalize(nvcc)
+    // Toolkits are not symlinked on Windows, and compilers reject the verbatim paths it returns.
+    if cfg!(not(windows))
+        && let Ok(real) = fs::canonicalize(nvcc)
         && let Some(root) = real.parent().and_then(Path::parent)
     {
         push_unique(&mut roots, root.to_path_buf());
@@ -380,18 +400,28 @@ fn find_tool(bin: &str, hint: &str) -> BuildResult<PathBuf> {
 
 fn find_python(manifest_dir: &Path) -> BuildResult<PathBuf> {
     let _ = manifest_dir;
-    find_in_path(PYTHON_BIN)
-        .or_else(|| find_in_path("python"))
-        .ok_or_else(|| {
-            "required build tool `python3` was not found in PATH to run `tools/cuda/nvcc_compile.py`"
-                .into()
-        })
+    // On Windows `python3` is usually the Store's placeholder, which only opens the Store.
+    let names = if cfg!(windows) {
+        ["python", PYTHON_BIN]
+    } else {
+        [PYTHON_BIN, "python"]
+    };
+    names.into_iter().find_map(find_in_path).ok_or_else(|| {
+        "required build tool `python3` was not found in PATH to run `tools/cuda/nvcc_compile.py`"
+            .into()
+    })
+}
+
+/// File name of the host executable `bin`.
+fn executable(bin: &str) -> String {
+    format!("{bin}{}", env::consts::EXE_SUFFIX)
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
     let path_env = env::var_os("PATH")?;
+    let file = executable(bin);
     env::split_paths(&path_env)
-        .map(|dir| dir.join(bin))
+        .map(|dir| dir.join(&file))
         .find(|candidate| is_file(candidate))
 }
 
@@ -404,6 +434,7 @@ fn find_nvcc() -> BuildResult<PathBuf> {
         return Err(format!("CUDA_NVCC points to missing file {}", path.display()).into());
     }
     let mut candidates = Vec::new();
+    let nvcc_file = executable(NVCC_BIN);
     for var in [
         "CUDA_TOOLKIT_PATH",
         "CUDA_HOME",
@@ -413,13 +444,13 @@ fn find_nvcc() -> BuildResult<PathBuf> {
         if let Some(root) = env::var_os(var) {
             push_unique(
                 &mut candidates,
-                PathBuf::from(root).join("bin").join(NVCC_BIN),
+                PathBuf::from(root).join("bin").join(&nvcc_file),
             );
         }
     }
     if let Some(path_env) = env::var_os("PATH") {
         for dir in env::split_paths(&path_env) {
-            push_unique(&mut candidates, dir.join(NVCC_BIN));
+            push_unique(&mut candidates, dir.join(&nvcc_file));
         }
     }
     for root in ["/usr/local/cuda", "/opt/cuda", "/usr/lib/cuda"] {

@@ -245,9 +245,7 @@ pub fn supported(
     lanes: usize,
     window: usize,
 ) -> bool {
-    cfg!(target_os = "linux")
-        && !Variant::candidates(architecture).is_empty()
-        && geometry(heads, kv_heads, dim, lanes, window)
+    !Variant::candidates(architecture).is_empty() && geometry(heads, kv_heads, dim, lanes, window)
 }
 
 #[must_use]

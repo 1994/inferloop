@@ -1,5 +1,6 @@
 use super::super::toolkit_paths::{
-    LibraryProbeStatus, open_toolkit_library, open_toolkit_library_in_dirs, versioned_cuda_roots,
+    LibraryProbeStatus, VERSIONED_DIR_PREFIX, open_toolkit_library, open_toolkit_library_in_dirs,
+    versioned_cuda_roots,
 };
 use std::collections::BTreeSet;
 use std::env::temp_dir;
@@ -34,16 +35,17 @@ impl Drop for TempDir {
 #[test]
 fn versioned_cuda_roots_sort_descending_by_numeric_version() {
     let tmp = TempDir::new("versions");
-    let _ = create_dir_all(tmp.0.join("cuda-12.4"));
-    let _ = create_dir_all(tmp.0.join("cuda-12.10"));
-    let _ = create_dir_all(tmp.0.join("cuda-13.0"));
+    for version in ["12.4", "12.10", "13.0"] {
+        let _ = create_dir_all(tmp.0.join(format!("{VERSIONED_DIR_PREFIX}{version}")));
+    }
     let _ = create_dir_all(tmp.0.join("other-dir"));
 
     let ordered: Vec<String> = versioned_cuda_roots(&tmp.0)
         .into_iter()
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .collect();
-    assert_eq!(ordered, vec!["cuda-13.0", "cuda-12.10", "cuda-12.4"]);
+    let expected = ["13.0", "12.10", "12.4"].map(|v| format!("{VERSIONED_DIR_PREFIX}{v}"));
+    assert_eq!(ordered, expected);
 }
 
 #[test]

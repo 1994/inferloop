@@ -1,4 +1,4 @@
-"""Cargo/Apple-linker and cargo-zigbuild archive driver; target policy belongs to build.rs."""
+"""Cargo native-linker and cargo-zigbuild archive driver; target policy belongs to build.rs."""
 
 import argparse
 import hashlib
@@ -7,6 +7,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -21,7 +22,7 @@ def run(command, **kwargs):
 
 
 def output(command):
-    return subprocess.check_output(command, cwd=ROOT, text=True).strip()
+    return subprocess.check_output(command, cwd=ROOT, text=True, encoding="utf-8").strip()
 
 
 def rust_host():
@@ -37,11 +38,12 @@ def planner():
         + (ROOT / "tools/build/backend_cfg.rs").read_bytes()
         + output(["rustc", "-vV"]).encode()
     ).hexdigest()[:16]
-    binary = ROOT / "target/package" / f"build-contract-{key}"
+    suffix = ".exe" if os.name == "nt" else ""
+    binary = ROOT / "target/package" / f"build-contract-{key}{suffix}"
     if not binary.exists():
         binary.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=binary.parent) as temporary:
-            staged = Path(temporary) / "contract"
+            staged = Path(temporary) / f"contract{suffix}"
             run(["rustc", "--edition", "2024", str(source), "-o", str(staged)])
             staged.replace(binary)
     return binary
@@ -51,8 +53,20 @@ def resolve(name="auto", target=None):
     return json.loads(output([str(planner()), "--plan", target or rust_host(), name]))
 
 
+def is_windows(plan):
+    return plan["target"].endswith("-windows-msvc")
+
+
+def binary_name(plan):
+    return "infer.exe" if is_windows(plan) else "infer"
+
+
 def needs_zig(plan):
-    return not (plan["target"].endswith("-apple-darwin") and platform.system() == "Darwin")
+    # Windows builds only on Windows, with MSVC.
+    return not (
+        is_windows(plan)
+        or (plan["target"].endswith("-apple-darwin") and platform.system() == "Darwin")
+    )
 
 
 def zigbuild_version():
@@ -101,11 +115,7 @@ def digest(path):
 def cargo(action, plan):
     # Apple clang supports both macOS architectures. Use its native linker for cdylib
     # dependencies: Zig loses rustc's exported-symbols-list argument on this path.
-    if (
-        action == "zigbuild"
-        and plan["target"].endswith("-apple-darwin")
-        and platform.system() == "Darwin"
-    ):
+    if action == "zigbuild" and not needs_zig(plan):
         action = "build"
     command = [
         "cargo",
@@ -144,9 +154,9 @@ def native():
 
 def test(plan):
     """`make test`: run the host checks and suites, plus a target test compile for cross targets."""
-    run(["python3", "tools/check/layout.py"])
-    run(["python3", "tools/check/policy.py"])
-    run(["python3", "-m", "unittest", "discover", "-s", "tools/package", "-p", "test_*.py"])
+    run([sys.executable, "tools/check/layout.py"])
+    run([sys.executable, "tools/check/policy.py"])
+    run([sys.executable, "-m", "unittest", "discover", "-s", "tools/package", "-p", "test_*.py"])
     run(["cargo", "fmt", "--all", "--check"])
     if plan["target"] == rust_host():
         run([*cargo("clippy", plan), "--all-targets", "--", "-D", "warnings"], env=build_env(plan))
@@ -161,6 +171,7 @@ def build(plan):
         [*cargo("zigbuild", plan), "--release", "--bin", "infer", "--message-format=json"],
         stdout=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=build_env(plan),
     )
     rows = [json.loads(line) for line in result.stdout.splitlines()]
@@ -188,8 +199,17 @@ def build(plan):
 
 def check_binary(binary, plan):
     with binary.open("rb") as stream:
-        header = stream.read(32)
-    if plan["backend"] == "cuda":
+        header = stream.read(64)
+        if is_windows(plan):
+            # The DOS header ends with the offset of the PE signature, which the machine follows.
+            stream.seek(int.from_bytes(header[60:64], "little"))
+            signature = stream.read(6)
+    if is_windows(plan):
+        if header[:2] != b"MZ" or signature[:4] != b"PE\0\0" or len(signature) < 6:
+            raise ValueError("expected a PE executable")
+        machine = int.from_bytes(signature[4:6], "little")
+        expected = {"x86_64": 0x8664}[plan["arch"]]
+    elif plan["backend"] == "cuda":
         if header[:6] != b"\x7fELF\x02\x01" or len(header) < 20:
             raise ValueError("expected a 64-bit little-endian ELF executable")
         machine = int.from_bytes(header[18:20], "little")
@@ -222,7 +242,7 @@ def inspect_archive(archive, destination):
     if manifest.get("schema") != 2:
         raise ValueError("unsupported package manifest schema")
     expected = manifest["files"]
-    actual = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
     if set(expected) | {"manifest.json"} != actual:
         raise ValueError("archive file inventory differs from manifest")
     for name, checksum in expected.items():
@@ -231,15 +251,16 @@ def inspect_archive(archive, destination):
     plan = resolve(manifest["platform"], manifest["zig_target"])
     if any(manifest[key] != value for key, value in plan.items()):
         raise ValueError("archive build contract mismatch")
-    if "bin/infer" not in expected or not os.access(root / "bin/infer", os.X_OK):
-        raise ValueError("missing executable bin/infer")
-    check_binary(root / "bin/infer", plan)
+    executable = f"bin/{binary_name(plan)}"
+    if executable not in expected or not os.access(root / executable, os.X_OK):
+        raise ValueError(f"missing executable {executable}")
+    check_binary(root / executable, plan)
     return root, manifest
 
 
-def smoke(root):
+def smoke(root, plan):
     # Run outside the checkout: the installed CLI cannot rely on repository-relative assets.
-    binary = root / "bin/infer"
+    binary = root / "bin" / binary_name(plan)
     for argument in ("--version", "--help"):
         subprocess.run([binary, argument], cwd=root, check=True, stdout=subprocess.PIPE)
 
@@ -251,7 +272,7 @@ def verify(archive, model=None, golden=None):
         root, manifest = inspect_archive(Path(archive), Path(temporary))
         native = manifest["target"] == rust_host()
         if native:
-            smoke(root)
+            smoke(root, manifest)
         else:
             print("Cross-target archive: integrity/architecture verified; execution not attempted.")
         if model is not None:
@@ -260,7 +281,7 @@ def verify(archive, model=None, golden=None):
             if not model or not golden or not Path(model).is_dir() or not Path(golden).is_file():
                 raise ValueError("GPU acceptance requires MODEL directory and GOLDEN file")
             command = [
-                str(root / "bin/infer"),
+                str(root / "bin" / binary_name(manifest)),
                 "--backend",
                 manifest["backend"],
                 "verify",
@@ -288,13 +309,15 @@ def package(plan, out):
     with tempfile.TemporaryDirectory(prefix=".package-", dir=out) as temporary:
         stage = Path(temporary) / label
         (stage / "bin").mkdir(parents=True)
-        shutil.copy2(binary, stage / "bin/infer")
+        shutil.copy2(binary, stage / "bin" / binary_name(plan))
         for source in ("LICENSE", "Cargo.lock"):
             shutil.copy2(ROOT / source, stage / Path(source).name)
         backend = plan["backend"]
+        system = "64-bit Windows 10 or newer" if is_windows(plan) else "Linux with compatible libc"
+        executable = f"bin/{binary_name(plan)}"
         requirements = (
             (
-                "Linux with compatible libc, an NVIDIA GPU and driver, and the cuBLAS library "
+                f"{system}, an NVIDIA GPU and driver, and the cuBLAS library "
                 "from a CUDA Toolkit or the active Python environment (`pip install "
                 "nvidia-cublas`, or `nvidia-cublas-cu12` for a CUDA 12 driver). Without it chat "
                 "models run slower, and models with encoders or speech output do not load."
@@ -306,8 +329,8 @@ def package(plan, out):
             f"# infer {version} ({plan['zig_target']}, {backend})\n\n"
             f"Requirements: {requirements}\n"
             "Models, drivers and toolchains are not bundled.\n\n"
-            "```sh\n./bin/infer --help\n"
-            f"./bin/infer --backend {backend} serve --package /path/to/model "
+            f"```sh\n./{executable} --help\n"
+            f"./{executable} --backend {backend} serve --package /path/to/model "
             "--listen 127.0.0.1:8080\n```\n\n"
             "See manifest.json for build provenance and file checksums. "
             "Package smoke tests do not certify GPU inference or performance.\n"
@@ -339,7 +362,7 @@ def package(plan, out):
             "smoke_executed": plan["target"] == rust_host(),
             "gpu_inference_accepted": False,
             "files": {
-                str(p.relative_to(stage)): digest(p)
+                p.relative_to(stage).as_posix(): digest(p)
                 for p in sorted(stage.rglob("*"))
                 if p.is_file()
             },
@@ -351,9 +374,13 @@ def package(plan, out):
         with tarfile.open(archive, "w:gz") as bundle:
             for path in sorted(stage.rglob("*")):
                 if path.is_file():
-                    bundle.add(path, arcname=str(path.relative_to(stage.parent)), recursive=False)
+                    bundle.add(
+                        path, arcname=path.relative_to(stage.parent).as_posix(), recursive=False
+                    )
         verify(archive)
-        (publication / "SHA256SUMS").write_text(f"{digest(archive)}  {archive.name}\n")
+        (publication / "SHA256SUMS").write_text(
+            f"{digest(archive)}  {archive.name}\n", newline="\n"
+        )
         shutil.copy2(stage / "manifest.json", publication / "manifest.json")
         publication.rename(final)
     print(f"Package: {final / archive.name}", flush=True)

@@ -1,52 +1,52 @@
 //! AOT source: a driver-only runtime for precompiled SASS.
 //!
-//! The source builds without a CUDA toolkit: every symbol is resolved from `libcuda.so.1` at
+//! The source builds without a CUDA toolkit: every symbol is resolved from the installed driver at
 //! runtime, so the crate has no headers, no `cudart` and no `tileiras` dependency. Artifacts are
 //! loaded as cubins and launched through the driver.
 pub mod artifact;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod attention;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod block_residual;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod core_module;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod cutlass_fmha;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod draft;
 mod driver;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod encoder;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 pub mod fatbin;
 pub mod identity;
 pub mod jit;
 mod kernels;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod mlp;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod moe;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod norm;
 pub mod ops;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod ple;
 mod projection;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod recurrent;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod recurrent_pool;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod rope;
 pub mod runtime;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod sampling;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod state;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod stream_residual;
 pub mod talker;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 mod vision;
 pub mod vocoder;
 

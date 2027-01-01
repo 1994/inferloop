@@ -135,6 +135,7 @@ Run `infer --help` for the full CLI reference and `infer doctor` to inspect dete
 | Component | Requirement |
 |---|---|
 | Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver + cuBLAS to run; CUDA Toolkit 12.4+, CMake 3.20+, Ninja or Make, a C++ compiler and Python 3 to build |
+| Windows / CUDA (preview) | 64-bit Windows 10 or newer, otherwise as on Linux; Visual Studio 2022 C++ tools to build. CI compiles it and runs the tests that need no GPU; running models on a Windows GPU is not yet verified |
 | macOS / Metal | Metal-capable Apple Silicon / Apple GPU |
 | Rust | `1.101.0`, pinned by `rust-toolchain.toml` (MSRV `1.101`) |
 | Checks and packaging | Python 3.12+, and Zig for release archives |
@@ -151,6 +152,8 @@ Hosts without a supported GPU can still build, lint, and run host reference test
 ```sh
 ./bin/infer --backend cuda serve --package /path/to/model
 ```
+
+On Windows, `python tools/package/package.py package` builds the x86_64 CUDA archive with `bin/infer.exe`.
 
 See the [packaging guide](docs/engineering/build-and-packaging.md).
 
@@ -172,6 +175,7 @@ Model providers own topology, weight semantics, and draft graphs. The compiler l
 - No structured output through `response_format`, no `stop`, no authentication.
 - Inkling 2 serves text only.
 - One GPU per model. NVIDIA Hopper (`sm_90`) kernels are built and tested by CI for compilation, but the published measurements are from Blackwell.
+- Windows has no release download yet and needs a GPU in WDDM or MCDM driver mode, not TCC. CPU placement is Linux only.
 - No CPU execution backend.
 
 ## Documentation

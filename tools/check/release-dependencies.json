@@ -121,8 +121,78 @@
    "features": [],
    "name": "macos-metal",
    "target": "aarch64-apple-darwin"
+  },
+  {
+   "backend": "cuda",
+   "crates": 316,
+   "duplicates": {
+    "base64": [
+     "0.13.1",
+     "0.22.1",
+     "0.23.1"
+    ],
+    "block-buffer": [
+     "0.10.4",
+     "0.12.3"
+    ],
+    "const-oid": [
+     "0.10.3",
+     "0.9.6"
+    ],
+    "cpufeatures": [
+     "0.2.17",
+     "0.3.2"
+    ],
+    "crypto-common": [
+     "0.1.7",
+     "0.2.2"
+    ],
+    "digest": [
+     "0.10.7",
+     "0.11.3"
+    ],
+    "fallible-iterator": [
+     "0.2.0",
+     "0.3.0"
+    ],
+    "getrandom": [
+     "0.2.17",
+     "0.3.4",
+     "0.4.4"
+    ],
+    "miniz_oxide": [
+     "0.8.9",
+     "0.9.1"
+    ],
+    "rand": [
+     "0.10.5",
+     "0.9.5"
+    ],
+    "rand_core": [
+     "0.10.1",
+     "0.9.5"
+    ],
+    "syn": [
+     "2.0.119",
+     "3.0.10"
+    ],
+    "windows-link": [
+     "0.101.0",
+     "0.2.1"
+    ],
+    "windows-sys": [
+     "0.101.0",
+     "0.61.2"
+    ]
+   },
+   "edges": 879,
+   "features": [
+    "cuda"
+   ],
+   "name": "windows-cuda",
+   "target": "x86_64-pc-windows-msvc"
   }
  ],
- "lockfile_sha256": "5b184d43c091c0db3e33ac5b3811c88eb866f7a3f54f05cef6610303559e1faf",
+ "lockfile_sha256": "56d3f197bfe182f66f81327855d4d81901757ffd808c49a4596c8ea6d354f861",
  "schema": 1
 }

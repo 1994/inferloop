@@ -44,6 +44,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA baselines require Linux");
+    eprintln!("CUDA baselines require Linux or Windows");
     exit(1);
 }

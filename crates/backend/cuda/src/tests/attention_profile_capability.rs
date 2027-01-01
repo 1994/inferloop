@@ -43,20 +43,10 @@ fn graph() -> DataflowGraph {
 #[test]
 fn fast_prefill_requires_an_available_artifact_and_every_attention_geometry() {
     let mut g = graph();
-    let compiled = cfg!(target_os = "linux");
     for arch in ["sm_80", "sm_89", "sm_90", "sm_100", "sm_120"] {
-        assert_eq!(
-            AttentionProfile::supports_bf16_prefill(arch, &g, 0),
-            compiled
-        );
-        assert_eq!(
-            AttentionProfile::supports_bf16_prefill(arch, &g, 1024),
-            compiled
-        );
-        assert_eq!(
-            AttentionProfile::supports_bf16_prefill(arch, &g, 2048),
-            compiled
-        );
+        assert!(AttentionProfile::supports_bf16_prefill(arch, &g, 0));
+        assert!(AttentionProfile::supports_bf16_prefill(arch, &g, 1024));
+        assert!(AttentionProfile::supports_bf16_prefill(arch, &g, 2048));
     }
     for width in [1, 2, 3, 32, 65] {
         assert!(!AttentionProfile::supports_bf16_prefill(
@@ -86,10 +76,7 @@ fn sliding_attention_and_unsupported_geometry_do_not_opt_targets_into_the_fast_p
     // Since #460 the profile follows vLLM and ignores where a node's KV state is attached.
     let mut g = graph();
     g.nodes[0].states.clear();
-    assert_eq!(
-        AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048),
-        cfg!(target_os = "linux")
-    );
+    assert!(AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048));
     g = graph();
     g.nodes[0].op = TensorOp::Attention {
         query_heads: 24,
@@ -102,10 +89,7 @@ fn sliding_attention_and_unsupported_geometry_do_not_opt_targets_into_the_fast_p
         scale: None,
         sparse: None,
     };
-    assert_eq!(
-        AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048),
-        cfg!(target_os = "linux")
-    );
+    assert!(AttentionProfile::supports_bf16_prefill("sm_120", &g, 2048));
     g.nodes[0].op = TensorOp::Attention {
         query_heads: 24,
         kv_heads: 4,

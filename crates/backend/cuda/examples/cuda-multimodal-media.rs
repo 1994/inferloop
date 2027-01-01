@@ -385,6 +385,6 @@ fn synthetic_video() -> infer_model_input::RawVideo {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA multimodal checks require Linux");
+    eprintln!("CUDA multimodal checks require Linux or Windows");
     exit(1);
 }

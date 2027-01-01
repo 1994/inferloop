@@ -6,6 +6,7 @@ use std::error::Error as StdError;
 use std::ffi::{OsStr, OsString};
 use std::fs::{read_to_string, remove_dir_all, write};
 use std::io::{Write, stderr};
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::exit;
 use std::process::{Command, Stdio, id};
@@ -61,11 +62,11 @@ fn parent_link_survives_wait() -> StdResult<(), Box<dyn StdError>> {
 
 #[test]
 fn preparation_stops_when_parent_link_closes() -> StdResult<(), Box<dyn StdError>> {
-    let mut child = probe_command()?
-        .env(PROBE_ENV, "wait")
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .spawn()?;
+    let mut command = probe_command()?;
+    command.env(PROBE_ENV, "wait").stdin(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
     drop(child.stdin.take());
     let started = Instant::now();
     let status = loop {
@@ -82,7 +83,9 @@ fn preparation_stops_when_parent_link_closes() -> StdResult<(), Box<dyn StdError
         }
         sleep(PARENT_LINK_POLL);
     };
+    #[cfg(unix)]
     assert_eq!(status.signal(), Some(9));
+    assert!(!status.success());
     Ok(())
 }
 

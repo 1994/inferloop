@@ -168,6 +168,8 @@ impl TilingTable {
 
 /// Variable naming the user cache root under which the default table lives.
 const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
+/// Variable naming the user's machine-local data directory on Windows, where `HOME` is not usual.
+const LOCAL_DATA_VAR: &str = "LOCALAPPDATA";
 /// Variable naming the home directory whose `.cache` is the fallback cache root.
 const HOME_VAR: &str = "HOME";
 /// This backend's directory under the user cache root.
@@ -204,6 +206,7 @@ pub fn kernel_identity_dir_from(
 fn cache_root_from(lookup: impl Fn(&'static str) -> Option<OsString>) -> Option<PathBuf> {
     let set = |name| lookup(name).filter(|value| !value.is_empty());
     let root = set(CACHE_HOME_VAR)
+        .or_else(|| set(LOCAL_DATA_VAR))
         .map(PathBuf::from)
         .or_else(|| set(HOME_VAR).map(|home| PathBuf::from(home).join(".cache")))?;
     Some(root.join(CACHE_DIR))

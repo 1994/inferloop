@@ -264,6 +264,6 @@ fn reference_graph(root: &str, golden: &Golden) -> infer_core::Result<()> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA MoE check requires Linux");
+    eprintln!("CUDA MoE check requires Linux or Windows");
     exit(1);
 }

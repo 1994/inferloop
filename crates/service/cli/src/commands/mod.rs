@@ -18,7 +18,7 @@ pub use options::{
     TokenizeOptions, TuningOptions, VerifyOptions,
 };
 
-#[cfg(any(all(test, unix), cuda_backend))]
+#[cfg(any(test, cuda_backend))]
 mod tuning_worker;
 
 /// Whether this process is a CUDA preparation worker, whose failures its parent reports: the

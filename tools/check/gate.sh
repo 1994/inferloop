@@ -7,6 +7,15 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 # caches; callers can still opt back in with `CARGO_INCREMENTAL=1`.
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
+# Python installs on Windows have no `python3`; the name there is usually the Store's placeholder.
+# Their text encoding is the system's code page, which cannot print what the tests do.
+case "$(uname -s)" in
+    MINGW* | MSYS*)
+        python3() { python "$@"; }
+        export PYTHONUTF8=1
+        ;;
+esac
+
 # `check-rust` in one run; CI runs the three parts as parallel jobs.
 rust_checks() {
     rust_lint_checks
@@ -112,6 +121,23 @@ test_macos_checks() {
     python3 tools/check/test-report.py --entry macos -- \
         cargo test --locked -p infer-runtime -p infer-backend-metal -p infer-cli -p infer-build --lib --bins --tests
     cargo clippy --locked -p infer-runtime -p infer-backend-metal -p infer-cli -p infer-build --all-targets -- -D warnings
+}
+
+# Windows host suite: everything `make test` covers except the doc tests, which hold no
+# platform code, plus the production dependency graph only this host can resolve.
+test_windows_checks() {
+    python3 tools/check/release-dependencies.py
+    python3 -m unittest discover -s tools/package -p 'test_*.py'
+    python3 tools/check/test-report.py --entry windows -- \
+        cargo test --locked --no-fail-fast --workspace --exclude infer-backend-cuda --lib --bins --tests
+}
+
+# The Windows half of `cuda_hosted_checks`: MSVC and `nvcc` compile the kernels, and the host code
+# and its tests build against them. No device is opened.
+cuda_windows_checks() {
+    cargo clippy --locked --profile hosted-test -p infer-backend-cuda -p infer-cli -p infer-cuda-kernels \
+        -p infer-build --features infer-backend-cuda/cuda,infer-cli/cuda --all-targets -- -D warnings
+    cuda_hosted_test_checks
 }
 
 cpu_checks() {
@@ -268,6 +294,7 @@ case "${1:-all}" in
     rust-release) rust_release_checks ;;
     test) test_checks ;;
     test-macos) test_macos_checks ;;
+    test-windows) test_windows_checks ;;
     tools) tool_checks ;;
     security) security_checks ;;
     secrets) secrets_checks ;;
@@ -276,6 +303,7 @@ case "${1:-all}" in
     cuda-hosted) cuda_hosted_checks ;;
     cuda-hosted-lint) cuda_hosted_lint_checks ;;
     cuda-hosted-test) cuda_hosted_test_checks ;;
+    cuda-windows) cuda_windows_checks ;;
     cuda-aot) cuda_aot_checks ;;
     cuda-tile) cuda_tile_checks ;;
     cpu) cpu_checks ;;
@@ -283,5 +311,5 @@ case "${1:-all}" in
     linux) linux_checks ;;
     linux-numa) linux_numa_checks ;;
     attention) bash tools/bench/safe-run.sh --memory-gib 16 bash tools/bench/attention.sh ;;
-    *) echo "usage: $0 [all|rust|rust-lint|rust-release|test|test-macos|tools|security|metal|cuda|cuda-hosted|cuda-hosted-lint|cuda-hosted-test|cuda-aot|cuda-tile|cpu|msrv|linux|linux-numa|attention]" >&2; exit 2 ;;
+    *) echo "usage: $0 [all|rust|rust-lint|rust-release|test|test-macos|test-windows|tools|security|metal|cuda|cuda-hosted|cuda-hosted-lint|cuda-hosted-test|cuda-windows|cuda-aot|cuda-tile|cpu|msrv|linux|linux-numa|attention]" >&2; exit 2 ;;
 esac

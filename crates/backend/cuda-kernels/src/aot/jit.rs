@@ -1,6 +1,6 @@
 //! The JIT surface of the cuTile build, answered for precompiled kernels: nothing compiles at
 //! runtime, so the compiler identity is fixed and only the options the host records remain.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use super::fatbin::supports_dependent_launch;
 use infer_core::{Error, Result};
 use std::ffi::OsString;
@@ -76,7 +76,7 @@ pub fn enable_identity_cache(_scope: &[u8], _directory: &Path) {}
 /// Rejects builds without `fatbin` or devices/drivers that lack PDL support.
 pub fn validate_dependent_launch(ordinal: usize) -> Result<()> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             supports_dependent_launch(ordinal)?.ok_or_else(|| {
                 Error::unsupported(
                     "programmatic dependent launch requires SM_90+ hardware and cuLaunchKernelEx",

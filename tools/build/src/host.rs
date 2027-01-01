@@ -138,6 +138,8 @@ pub trait Probe {
     fn read_dir_names(&self, path: &Path) -> Vec<String>;
     /// Canonicalizes a filesystem path, returning `None` on failure.
     fn canonicalize(&self, path: &Path) -> Option<PathBuf>;
+    /// What ends the file name of an executable on this host: `.exe` on Windows, else empty.
+    fn exe_suffix(&self) -> &'static str;
 }
 
 /// Production [`Probe`] backed by the real operating system.
@@ -188,7 +190,15 @@ impl Probe for SystemProbe {
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        // Compilers reject the verbatim paths Windows returns, and toolkits are not symlinked there.
+        if cfg!(windows) {
+            return None;
+        }
         fs::canonicalize(path).ok()
+    }
+
+    fn exe_suffix(&self) -> &'static str {
+        env::consts::EXE_SUFFIX
     }
 }
 
@@ -248,7 +258,7 @@ pub fn needs_zig(plan: &Plan<'_>, host: &str, explicit_target: bool) -> bool {
     if !explicit_target {
         return false;
     }
-    !(plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"))
+    !(plan.is_windows() || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin")))
 }
 
 /// Discovers native host prerequisites and environment overrides for `plan`.
@@ -260,9 +270,17 @@ pub fn prepare_native(plan: &Plan<'_>, probe: &dyn Probe) -> NativeReport {
     if plan.backend == BACKEND_CUDA {
         let toolkit = discover_cuda_toolkit(plan.arch, probe, &mut report);
         discover_nvcc(toolkit.as_deref(), probe, &mut report);
-        discover_fatbin_tools(probe, &mut report);
-        discover_c_headers(probe, &mut report);
-        discover_libclang(probe, &mut report);
+        discover_cmake(probe, &mut report);
+        discover_build_tool(probe, &mut report);
+        discover_python(probe, &mut report);
+        if plan.is_windows() {
+            discover_msvc(probe, &mut report);
+        } else {
+            discover_cxx_compiler(probe, &mut report);
+            // Both serve bindgen, which only the Linux-only cuTile build runs.
+            discover_c_headers(probe, &mut report);
+            discover_libclang(probe, &mut report);
+        }
     } else {
         discover_macos_sdk(probe, &mut report);
     }
@@ -584,7 +602,11 @@ fn discover_nvcc(toolkit: Option<&Path>, probe: &dyn Probe, report: &mut NativeR
         push_unique(&mut candidates, Path::new(root).join("bin/nvcc"));
     }
 
-    if let Some(found) = candidates.into_iter().find(|path| probe.is_file(path)) {
+    let found = candidates
+        .into_iter()
+        .map(|path| path.with_file_name(format!("nvcc{}", probe.exe_suffix())))
+        .find(|path| probe.is_file(path));
+    if let Some(found) = found {
         let on_path = find_on_path("nvcc", probe).as_deref() == Some(found.as_path());
         if !on_path {
             report
@@ -614,13 +636,6 @@ fn discover_nvcc(toolkit: Option<&Path>, probe: &dyn Probe, report: &mut NativeR
             ),
         });
     }
-}
-
-fn discover_fatbin_tools(probe: &dyn Probe, report: &mut NativeReport) {
-    discover_cmake(probe, report);
-    discover_build_tool(probe, report);
-    discover_python(probe, report);
-    discover_cxx_compiler(probe, report);
 }
 
 fn discover_cmake(probe: &dyn Probe, report: &mut NativeReport) {
@@ -717,6 +732,27 @@ fn discover_build_tool(probe: &dyn Probe, report: &mut NativeReport) {
     }
 }
 
+/// `nvcc` on Windows accepts no other host compiler than `cl.exe`, and finds it on `PATH`.
+fn discover_msvc(probe: &dyn Probe, report: &mut NativeReport) {
+    report.checks.push(find_on_path("cl", probe).map_or_else(
+        || CheckEntry {
+            severity: CheckSeverity::Error,
+            component: "cxx-compiler",
+            detail: "cl.exe not found on PATH (required by nvcc)".to_owned(),
+            fix: Some(
+                "Install Visual Studio 2022 with the C++ workload and run from its 'x64 Native Tools Command Prompt'"
+                    .to_owned(),
+            ),
+        },
+        |path| CheckEntry {
+            severity: CheckSeverity::Ok,
+            component: "cxx-compiler",
+            detail: path.display().to_string(),
+            fix: None,
+        },
+    ));
+}
+
 fn discover_cxx_compiler(probe: &dyn Probe, report: &mut NativeReport) {
     for var in ["CUDAHOSTCXX", "CXX"] {
         if let Some(explicit) = probe.env(var) {
@@ -751,7 +787,13 @@ fn discover_cxx_compiler(probe: &dyn Probe, report: &mut NativeReport) {
 }
 
 fn discover_python(probe: &dyn Probe, report: &mut NativeReport) {
-    if let Some(path) = find_on_path("python3", probe).or_else(|| find_on_path("python", probe)) {
+    // On Windows `python3` is usually the Store's placeholder, which only opens the Store.
+    let names = if probe.exe_suffix().is_empty() {
+        ["python3", "python"]
+    } else {
+        ["python", "python3"]
+    };
+    if let Some(path) = names.iter().find_map(|name| find_on_path(name, probe)) {
         report.checks.push(CheckEntry {
             severity: CheckSeverity::Ok,
             component: "python3",
@@ -1047,13 +1089,10 @@ fn find_cargo_zigbuild(probe: &dyn Probe) -> Option<PathBuf> {
 
 fn find_on_path(binary: &str, probe: &dyn Probe) -> Option<PathBuf> {
     let path_var = probe.path_var()?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if probe.is_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    let file = format!("{binary}{}", probe.exe_suffix());
+    env::split_paths(&path_var)
+        .map(|dir| dir.join(&file))
+        .find(|candidate| probe.is_file(candidate))
 }
 
 fn versioned_cuda_roots(probe: &dyn Probe) -> Vec<PathBuf> {

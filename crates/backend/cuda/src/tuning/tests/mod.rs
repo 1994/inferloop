@@ -304,6 +304,7 @@ fn table_path_prefers_explicit_then_cache_root_then_home() {
     let all = [
         ("INFER_CUDA_TUNING_TABLE", "/explicit/table.json"),
         ("XDG_CACHE_HOME", "/xdg"),
+        ("LOCALAPPDATA", "/local"),
         ("HOME", "/home/user"),
     ];
     assert_eq!(
@@ -316,6 +317,10 @@ fn table_path_prefers_explicit_then_cache_root_then_home() {
     );
     assert_eq!(
         table_for(&all[2..]).as_deref(),
+        Some(Path::new("/local/infer-cuda/tuning.json"))
+    );
+    assert_eq!(
+        table_for(&all[3..]).as_deref(),
         Some(Path::new("/home/user/.cache/infer-cuda/tuning.json"))
     );
 }

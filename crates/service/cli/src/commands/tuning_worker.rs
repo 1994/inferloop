@@ -16,6 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::metadata;
 use std::fs::{OpenOptions, create_dir_all, remove_file};
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{ChildStderr, Command, Stdio, abort, id};
@@ -279,8 +280,9 @@ pub(super) fn run_worker_for(
     command: &mut Command,
     timeout: Duration,
 ) -> StdResult<(), WorkerFailure> {
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
-        .process_group(0)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -412,6 +414,7 @@ fn detect_worker_stage(line: &str) -> Option<&'static str> {
 
 /// The child owns its process group, including any JIT compiler subprocesses. Returns whether
 /// the signal was sent.
+#[cfg(unix)]
 pub(super) fn kill_group(group: u32) -> bool {
     // `kill` runs in its own process group: inside the target group it would kill itself too and
     // report failure, so the caller would abort before the group's SIGKILL arrives.
@@ -424,6 +427,13 @@ pub(super) fn kill_group(group: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Windows has no process groups, and no kernel source that builds there starts a compiler: the
+/// worker is the whole group, so its callers end it directly.
+#[cfg(not(unix))]
+pub(super) const fn kill_group(_: u32) -> bool {
+    false
+}
+
 pub(super) fn monitor_parent() -> Result<()> {
     let monitor = Builder::new()
         .name("cuda-tuning-parent".into())
@@ -434,7 +444,7 @@ pub(super) fn monitor_parent() -> Result<()> {
             if kill_group(id()) {
                 sleep(SELF_KILL_GRACE);
             }
-            // Fallback for systems without /bin/kill; do not run CUDA atexit handlers.
+            // Also the fallback for systems without /bin/kill; do not run CUDA atexit handlers.
             abort();
         })
         .map_err(|error| io_error(&error))?;

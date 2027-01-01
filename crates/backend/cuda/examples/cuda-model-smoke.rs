@@ -82,6 +82,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA model diagnostics require Linux");
+    eprintln!("CUDA model diagnostics require Linux or Windows");
     exit(1);
 }

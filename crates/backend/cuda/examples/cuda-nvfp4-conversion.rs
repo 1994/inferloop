@@ -101,6 +101,6 @@ fn compare(weights: &[u16], input: &[f32], actual: &[f32]) -> infer_core::Result
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA conversion check requires Linux and an NVIDIA device");
+    eprintln!("CUDA conversion check requires Linux or Windows and an NVIDIA device");
     exit(1);
 }

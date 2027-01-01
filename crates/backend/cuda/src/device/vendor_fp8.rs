@@ -185,7 +185,10 @@ static PROBE: OnceLock<LibraryProbeStatus> = OnceLock::new();
 fn open_library() -> Option<libloading::Library> {
     let (library, status) = open_toolkit_library(
         "cublasLt",
-        &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"],
+        cfg_select! {
+            target_os = "windows" => &["cublasLt64_13.dll", "cublasLt64_12.dll"],
+            _ => &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"],
+        },
         |path| {
             // SAFETY: The SDK call uses a discovered or linker-resolved cuBLASLt shared library.
             unsafe { libloading::Library::new(path) }

@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace infer_cuda {
 
@@ -32,7 +33,7 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float value) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const __nv_bfloat16 converted = __float2bfloat16_rn(value);
     uint16_t bits = 0u;
-    __builtin_memcpy(&bits, &converted, sizeof(bits));
+    memcpy(&bits, &converted, sizeof(bits));
     return bits;
 #else
     uint32_t bits = __float_as_uint(value);
@@ -55,7 +56,7 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const __nv_bfloat162 pair = __floats2bfloat162_rn(lo, hi);
     uint32_t bits = 0u;
-    __builtin_memcpy(&bits, &pair, sizeof(bits));
+    memcpy(&bits, &pair, sizeof(bits));
     return bits;
 #else
     return pack_bf16(f32_to_bf16(lo), f32_to_bf16(hi));
@@ -66,7 +67,7 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
 __device__ __forceinline__ uint32_t pack_f162(float lo, float hi) {
     const __half2 pair = __floats2half2_rn(lo, hi);
     uint32_t bits = 0u;
-    __builtin_memcpy(&bits, &pair, sizeof(bits));
+    memcpy(&bits, &pair, sizeof(bits));
     return bits;
 }
 

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct FakeProbe {
+    exe_suffix: &'static str,
     envs: BTreeMap<String, String>,
     path_entries: Vec<PathBuf>,
     files: BTreeMap<PathBuf, String>,
@@ -81,7 +82,7 @@ impl Probe for FakeProbe {
 
     fn run(&self, program: &Path, args: &[&str]) -> Result<CommandOutput, String> {
         let key = (
-            program.to_string_lossy().into_owned(),
+            program.to_string_lossy().replace('\\', "/"),
             args.iter().map(|s| (*s).to_owned()).collect(),
         );
         self.commands
@@ -112,6 +113,17 @@ impl Probe for FakeProbe {
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
         self.canonical.get(path).cloned()
     }
+
+    fn exe_suffix(&self) -> &'static str {
+        self.exe_suffix
+    }
+}
+
+/// Environment values with `/` in paths, which the code under test joins with the host's separator.
+fn posix(env: Vec<(String, String)>) -> BTreeMap<String, String> {
+    env.into_iter()
+        .map(|(key, value)| (key, value.replace('\\', "/")))
+        .collect()
 }
 
 #[test]
@@ -138,7 +150,7 @@ fn prepare_native_linux_cuda_auto_discovers_toolkit_nvcc_headers_and_libclang() 
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
 
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("INFER_PACKAGE_BUILD").map(String::as_str),
         Some("1")
@@ -182,7 +194,7 @@ fn prepare_native_linux_cuda_falls_back_to_clang_when_gcc_is_absent() {
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
 
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert!(!envs.contains_key("CUDA_HOME"));
     assert_eq!(
         envs.get("CUDA_TOOLKIT_PATH").map(String::as_str),
@@ -218,7 +230,7 @@ fn prepare_native_linux_cuda_syncs_cuda_home_and_toolkit_path() {
     let plan = Plan::new("aarch64-unknown-linux-gnu", "auto").expect("aarch64 plan");
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("CUDA_HOME").map(String::as_str),
         Some("/opt/cuda-12.8")
@@ -251,7 +263,7 @@ fn prepare_native_linux_cuda_propagates_cuda_path_to_cuda_home() {
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
 
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("CUDA_HOME").map(String::as_str),
         Some("/opt/cuda-13.2")
@@ -402,7 +414,7 @@ fn prepare_native_linux_cuda_discovers_conda_prefix() {
     let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("CUDA_HOME").map(String::as_str),
         Some("/opt/conda/envs/cuda")
@@ -461,7 +473,7 @@ fn prepare_native_macos_metal_never_probes_gcc_or_cuda() {
     let plan = Plan::new("aarch64-apple-darwin", "auto").expect("mac plan");
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("INFER_PACKAGE_BUILD").map(String::as_str),
         Some("1")
@@ -508,4 +520,50 @@ fn zig_toolchain_reports_clear_fix_hints_when_absent() {
             .unwrap_or("")
             .contains("make local-build")
     );
+}
+
+#[test]
+fn prepare_native_windows_finds_exe_tools_and_needs_msvc_but_no_bindgen_or_zig() {
+    let mut probe = FakeProbe {
+        exe_suffix: ".exe",
+        ..FakeProbe::default()
+    };
+    probe
+        .envs
+        .insert("CUDA_PATH".to_owned(), "/cuda".to_owned());
+    probe.add_file("/cuda/include/cuda.h", "#define CUDA_VERSION 13020\n");
+    probe.add_file("/cuda/bin/nvcc.exe", "");
+    for tool in ["cmake.exe", "ninja.exe", "python.exe"] {
+        probe.add_file(Path::new("/tools").join(tool), "");
+    }
+    probe.path_entries.push(PathBuf::from("/tools"));
+
+    let plan = Plan::new("x86_64-pc-windows-msvc", "auto").expect("windows plan");
+    assert!(!needs_zig(&plan, "x86_64-pc-windows-msvc", true));
+    let report = prepare_native(&plan, &probe);
+    assert!(report.format_errors().contains("cl.exe"));
+
+    probe.add_file("/tools/cl.exe", "");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    let envs = posix(report.env_updates);
+    assert_eq!(
+        envs.get("CUDA_NVCC").map(PathBuf::from),
+        Some(Path::new("/cuda").join("bin/nvcc.exe"))
+    );
+    assert!(!envs.contains_key("LIBCLANG_PATH"));
+}
+
+#[test]
+fn windows_executables_on_a_linux_path_are_not_tools() {
+    let mut probe = FakeProbe::default();
+    for tool in ["cmake.exe", "ninja.exe", "python.exe", "nvcc.exe"] {
+        probe.add_file(Path::new("/mnt/c/tools").join(tool), "");
+    }
+    probe.path_entries.push(PathBuf::from("/mnt/c/tools"));
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let errors = prepare_native(&plan, &probe).format_errors();
+    for tool in ["cmake", "python3", "nvcc"] {
+        assert!(errors.contains(tool), "{errors}");
+    }
 }

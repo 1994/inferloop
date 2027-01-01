@@ -177,6 +177,7 @@ def check_exceptions():
         ROOT / "crates/backend/cuda/src/device/vendor_fp8.rs",
         ROOT / "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs",
         ROOT / "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs",
+        ROOT / "crates/backend/cuda/src/device/host_memory/windows.rs",
         ROOT / "crates/backend/cuda/src/device/image_preprocess/launch.rs",
         ROOT / "crates/backend/cuda/src/device/image_preprocess/direct.rs",
         ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
@@ -320,6 +321,9 @@ UNSAFE_BUDGET = {
     "crates/backend/cuda-kernels/src/contract/vision.rs": 1,
     # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
     "crates/backend/cuda/src/device/cublaslt.rs": 14,
+    # Tracked by #815: `GlobalMemoryStatusEx`, the only way Windows reports available memory.
+    # Remove this entry and the file's other entry if the standard library reports it.
+    "crates/backend/cuda/src/device/host_memory/windows.rs": 1,
     "crates/backend/cuda/src/device/image_preprocess/direct.rs": 2,
     "crates/backend/cuda/src/device/image_preprocess/launch.rs": 5,
     "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs": 24,

@@ -46,6 +46,6 @@ fn quantized(device: &CudaDevice) -> infer_core::Result<()> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA kernels require Linux");
+    eprintln!("CUDA kernels require Linux or Windows");
     exit(1);
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::host::CommandOutput;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -116,7 +117,7 @@ impl Probe for DriverProbe {
 
     fn run(&self, program: &Path, args: &[&str]) -> Result<CommandOutput, String> {
         let key = (
-            program.to_string_lossy().into_owned(),
+            program.to_string_lossy().replace('\\', "/"),
             args.iter().map(|s| (*s).to_owned()).collect(),
         );
         self.commands
@@ -147,6 +148,17 @@ impl Probe for DriverProbe {
     fn canonicalize(&self, _path: &Path) -> Option<PathBuf> {
         None
     }
+
+    fn exe_suffix(&self) -> &'static str {
+        ""
+    }
+}
+
+/// Environment values with `/` in paths, which the code under test joins with the host's separator.
+fn posix(env: Vec<(String, String)>) -> BTreeMap<String, String> {
+    env.into_iter()
+        .map(|(key, value)| (key, value.replace('\\', "/")))
+        .collect()
 }
 
 #[test]
@@ -179,7 +191,7 @@ fn local_build_linux_cuda_does_not_require_zig_or_target() {
         ]
     );
     assert_eq!(inv.binary_path, PathBuf::from("target/release/infer"));
-    let envs: BTreeMap<_, _> = inv.env.into_iter().collect();
+    let envs = posix(inv.env);
     assert_eq!(
         envs.get("INFER_PACKAGE_BUILD").map(String::as_str),
         Some("1")
@@ -314,7 +326,7 @@ fn local_build_cuda_arch_native_and_explicit_sm_set_dev_preset_env() {
     };
     let (native_inv, _) =
         prepare_local_invocation(&native_opts, "x86_64-unknown-linux-gnu", &probe).expect("native");
-    let native_envs: BTreeMap<_, _> = native_inv.env.into_iter().collect();
+    let native_envs = posix(native_inv.env);
     assert_eq!(
         native_envs
             .get("INFER_CUDA_BUILD_PRESET")
@@ -334,7 +346,7 @@ fn local_build_cuda_arch_native_and_explicit_sm_set_dev_preset_env() {
     };
     let (sm_inv, _) =
         prepare_local_invocation(&sm_opts, "x86_64-unknown-linux-gnu", &probe).expect("sm_90a");
-    let sm_envs: BTreeMap<_, _> = sm_inv.env.into_iter().collect();
+    let sm_envs = posix(sm_inv.env);
     assert_eq!(
         sm_envs.get("INFER_CUDA_BUILD_PRESET").map(String::as_str),
         Some("dev")
@@ -456,7 +468,7 @@ fn target_build_linux_cross_arch_cuda_uses_zigbuild_and_host_cuda() {
         inv.binary_path,
         PathBuf::from("target/aarch64-unknown-linux-gnu/release/examples/hopper-attention-check")
     );
-    let envs: BTreeMap<_, _> = inv.env.into_iter().collect();
+    let envs = posix(inv.env);
     assert_eq!(
         envs.get("CUDA_HOME").map(String::as_str),
         Some("/usr/local/cuda-13.2")

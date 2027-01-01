@@ -171,6 +171,6 @@ fn main() -> StdResult<(), Box<dyn StdError>> {
 
 #[cfg(not(cuda_backend))]
 fn main() {
-    eprintln!("CUDA greedy check requires Linux");
+    eprintln!("CUDA greedy check requires Linux or Windows");
     std::process::exit(1);
 }

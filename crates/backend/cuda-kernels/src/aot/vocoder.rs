@@ -2,19 +2,19 @@
 //!
 //! Every launcher validates buffer lengths and dispatches through
 //! [`LaunchSpec::enqueue_on_stream_id`] with zero `unsafe` blocks in this module.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::buffer::{Bf16, Buffer};
 use infer_core::{Error, Result};
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use std::sync::{Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_80+` SASS cubins + `SM_90` PTX) for streaming vocoder ops.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 const FATBIN: &[u8] = embedded::VOCODER_OPS;
 /// Threads per block for elementwise and channel-parallel kernels.
 const BLOCK_THREADS: u32 = 256;
@@ -24,7 +24,7 @@ const ATTN_THREADS: u32 = 128;
 const ATTN_WARPS: u32 = 4;
 
 /// Entry points expected inside `vocoder-ops.fatbin`.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 const ENTRIES: [&str; 19] = [
     "vocoder_codebook_embed_mean_bf16",
     "vocoder_layer_scale_add_bf16",
@@ -47,10 +47,10 @@ const ENTRIES: [&str; 19] = [
     "vocoder_add_in_place_f32",
 ];
 
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 struct Entries(BTreeMap<&'static str, Arc<Function>>);
 
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 fn entries(ordinal: usize) -> Result<Arc<Entries>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Arc<Entries>>>> = OnceLock::new();
     let cache = LOADED.get_or_init(Mutex::default);
@@ -75,7 +75,7 @@ fn entries(ordinal: usize) -> Result<Arc<Entries>> {
     Ok(stored)
 }
 
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 fn func(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
     entries(ordinal)?
         .0
@@ -84,10 +84,10 @@ fn func(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
         .ok_or_else(|| Error::invariant(format!("missing vocoder kernel {name}")))
 }
 
-#[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+#[cfg(not(fatbin_kernels))]
 fn func(_ordinal: usize, _name: &'static str) -> Result<Arc<Function>> {
     Err(Error::unsupported(
-        "CUDA vocoder kernels require a Linux fatbin build",
+        "CUDA vocoder kernels require a Linux or Windows fatbin build",
     ))
 }
 

@@ -807,8 +807,8 @@ impl Graph {
     /// Ordinal of the device this graph belongs to.
     #[must_use]
     #[cfg_attr(
-        not(all(feature = "fatbin", target_os = "linux")),
-        expect(dead_code, reason = "Used by fatbin metadata updates on Linux")
+        not(fatbin_kernels),
+        expect(dead_code, reason = "Used by fatbin metadata updates")
     )]
     pub(crate) fn ordinal(&self) -> usize {
         self.0.ordinal()
@@ -817,8 +817,8 @@ impl Graph {
     /// Raw stream handle this graph replays on.
     #[must_use]
     #[cfg_attr(
-        not(all(feature = "fatbin", target_os = "linux")),
-        expect(dead_code, reason = "Used by fatbin metadata updates on Linux")
+        not(fatbin_kernels),
+        expect(dead_code, reason = "Used by fatbin metadata updates")
     )]
     pub(crate) fn raw_stream(&self) -> *mut c_void {
         self.0.raw_stream()

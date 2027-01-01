@@ -3,8 +3,9 @@
 //! Neither an allocation nor a free here waits for the device. Bulk copies run on their own
 //! stream, so kernels keep running beside them; events order the two streams.
 use super::{
-    Buffer, CUDA_ERROR_OUT_OF_MEMORY, CuDevice, CuDeviceptr, CuEvent, CuResult, CuStream, Device,
-    Driver, EVENT_DISABLE_TIMING, Library, Pinned, RECORD_DEFAULT, Session, symbol,
+    Buffer, CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_OUT_OF_MEMORY, CuDevice, CuDeviceptr, CuEvent,
+    CuResult, CuStream, Device, Driver, EVENT_DISABLE_TIMING, Library, Pinned, RECORD_DEFAULT,
+    Session, symbol,
 };
 use infer_core::{Error, Result};
 use std::ffi::c_void;
@@ -127,7 +128,14 @@ impl Ordered {
         };
         let calls = &driver.ordered;
         // SAFETY: the props match the driver's layout and `pool` is writable.
-        driver.check(unsafe { (calls.pool_create)(&raw mut self.pool, &raw const props) })?;
+        let created = unsafe { (calls.pool_create)(&raw mut self.pool, &raw const props) };
+        if created == CUDA_ERROR_NOT_SUPPORTED {
+            return Err(Error::unsupported(
+                "this CUDA device has no stream-ordered memory pools; on Windows the GPU must use \
+                 the WDDM or MCDM driver model, not TCC (see `nvidia-smi`)",
+            ));
+        }
+        driver.check(created)?;
         // Keep hot blocks cached in the pool while returning excess memory past the threshold.
         let mut keep = POOL_RELEASE_THRESHOLD_BYTES;
         // SAFETY: the attribute is a 64-bit value and `keep` outlives the call.

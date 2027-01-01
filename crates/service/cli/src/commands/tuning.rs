@@ -199,7 +199,7 @@ fn inspect(_options: &TuningOptions, _selection: &backend::Selection) -> Result<
         kernel_matrix: None,
         table: None,
         note: Some(
-            "No native GPU backend enabled in this build (build with --features cuda on Linux or metal on macOS)."
+            "No native GPU backend enabled in this build (build with --features cuda on Linux or Windows, or metal on macOS)."
                 .into(),
         ),
     })

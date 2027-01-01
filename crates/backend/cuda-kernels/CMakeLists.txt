@@ -275,7 +275,38 @@ if(_infer_has_compress_mode)
     list(APPEND _infer_common_nvcc_flags "--compress-mode=size")
 endif()
 
-set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
+if(CMAKE_HOST_WIN32)
+    # MSVC only preprocesses device code here. Vendored headers need its conforming preprocessor
+    # and a truthful `__cplusplus`.
+    set(_infer_host_strict_flag "")
+    list(APPEND _infer_common_nvcc_flags "-Xcompiler=/Zc:preprocessor,/Zc:__cplusplus"
+        -include "${INFER_KERNELS_DIR}/common/msvc.h"
+        # With MSVC as the host compiler nvcc also reports these inside instantiated templates:
+        # names only an untaken `if constexpr` branch uses (177, 550), and CUTLASS's and FlashInfer's
+        # deprecated calls (1444) and captured bindings (3357). The Linux build checks the same
+        # sources without this list.
+        "-diag-suppress=177,550,1444,3357")
+
+    # MSVC has no 128-bit integer, and one DeepGEMM helper that no kernel here uses stores one. The
+    # vendored headers stay as upstream wrote them, so this build reads a copy without the helper.
+    set(INFER_DEEPGEMM_MSVC_DIR "${CMAKE_BINARY_DIR}/deepgemm-msvc")
+    set(_ld_st "deep_gemm/ptx/ld_st.cuh")
+    set(_int128_store [==[
+CUTLASS_DEVICE void st_shared(const __int128_t* ptr, __int128_t val) {
+    asm volatile("st.shared.b128 [%0], %1;" :: "l"(__cvta_generic_to_shared(ptr)), "q"(val));
+}
+]==])
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${INFER_DEEPGEMM_INCLUDE_DIR}/${_ld_st}")
+    file(READ "${INFER_DEEPGEMM_INCLUDE_DIR}/${_ld_st}" _ld_st_upstream)
+    string(REPLACE "${_int128_store}" "" _ld_st_msvc "${_ld_st_upstream}")
+    if(_ld_st_msvc STREQUAL _ld_st_upstream)
+        message(FATAL_ERROR "DeepGEMM's ${_ld_st} no longer has the 128-bit store; drop this copy")
+    endif()
+    file(CONFIGURE OUTPUT "${INFER_DEEPGEMM_MSVC_DIR}/${_ld_st}" CONTENT "${_ld_st_msvc}" @ONLY)
+else()
+    set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
+endif()
 set(_infer_strict_fp_flags --fmad=false --ftz=false --prec-div=true --prec-sqrt=true)
 set(_infer_compile_db_entries "")
 set(_infer_all_outputs "")
@@ -344,16 +375,16 @@ function(infer_add_fatbin)
     set(_flags ${_infer_common_nvcc_flags})
     set(_target_spill_limit "${INFER_ALLOW_SPILL_BYTES}")
     if(ARG_FP_MODE STREQUAL "STRICT")
-        list(APPEND _flags ${_infer_strict_fp_flags} "-Xptxas=-v,--warn-on-spills" "${_infer_host_strict_flag}")
+        list(APPEND _flags ${_infer_strict_fp_flags} "-Xptxas=-v,--warn-on-spills" ${_infer_host_strict_flag})
     elseif(ARG_FP_MODE STREQUAL "FAST_MATH")
         # Third-party vendored FlashInfer (`d64` on `sm_100a`) allocates a single 8B local reload slot.
         set(_target_spill_limit "8")
         list(APPEND _flags --use_fast_math "-Xptxas=-v")
     elseif(ARG_FP_MODE STREQUAL "PROD" AND ARG_SPILL_BYTES)
         # Warnings are errors here, so a target with a stated spill limit leaves it to the script.
-        list(APPEND _flags "-Xptxas=-v" "${_infer_host_strict_flag}")
+        list(APPEND _flags "-Xptxas=-v" ${_infer_host_strict_flag})
     elseif(ARG_FP_MODE STREQUAL "PROD")
-        list(APPEND _flags "-Xptxas=-v,--warn-on-spills" "${_infer_host_strict_flag}")
+        list(APPEND _flags "-Xptxas=-v,--warn-on-spills" ${_infer_host_strict_flag})
     else()
         message(FATAL_ERROR "Unknown FP_MODE `${ARG_FP_MODE}` for ${ARG_NAME}")
     endif()
@@ -372,7 +403,11 @@ function(infer_add_fatbin)
         list(APPEND _flags -isystem "${INFER_FLASH_ATTENTION_3_DIR}")
     endif()
     if(ARG_DEEPGEMM)
-        list(APPEND _flags --expt-extended-lambda -isystem "${INFER_DEEPGEMM_INCLUDE_DIR}")
+        list(APPEND _flags --expt-extended-lambda)
+        if(CMAKE_HOST_WIN32)
+            list(APPEND _flags -isystem "${INFER_DEEPGEMM_MSVC_DIR}")
+        endif()
+        list(APPEND _flags -isystem "${INFER_DEEPGEMM_INCLUDE_DIR}")
     endif()
     if(ARG_NO_ASSERT)
         # A device `assert` is a call, and `ptxas` serializes every asynchronous tensor-core
@@ -481,7 +516,7 @@ _infer_build_gencode(75 TRUE _check_common_gencode)
 set(_check_common_flags
     ${_infer_common_nvcc_flags}
     "-Xptxas=-v,--warn-on-spills"
-    "${_infer_host_strict_flag}"
+    ${_infer_host_strict_flag}
     -I "${INFER_KERNELS_DIR}"
     ${_check_common_gencode}
 )

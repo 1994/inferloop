@@ -127,6 +127,6 @@ fn main() -> Result<(), Box<dyn StdError>> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA vision checks require Linux");
+    eprintln!("CUDA vision checks require Linux or Windows");
     exit(1);
 }

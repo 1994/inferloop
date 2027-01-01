@@ -19,6 +19,7 @@ use std::fs::File;
 use std::hint::black_box;
 use std::mem::size_of_val;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::ptr;
 use std::sync::Arc;
 

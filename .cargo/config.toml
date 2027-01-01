@@ -1,0 +1,8 @@
+# Windows defaults that differ from the other production targets in ways that matter to `infer`.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # The package runs without the Visual C++ redistributable.
+    "-C", "target-feature=+crt-static",
+    # The main thread loads the engine; Linux and macOS reserve 8 MiB for it, Windows 1 MiB.
+    "-C", "link-arg=/STACK:8388608",
+]

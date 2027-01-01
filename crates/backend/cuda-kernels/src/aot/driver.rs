@@ -33,6 +33,11 @@ pub mod trace;
 use registered::{HostPages, MemHostRegister, MemHostUnregister};
 pub use tensor_map::encode_tensor_map;
 
+/// The driver's stable library name.
+const DRIVER_LIBRARY: &str = cfg_select! {
+    target_os = "windows" => "nvcuda.dll",
+    _ => "libcuda.so.1",
+};
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
@@ -213,9 +218,9 @@ struct Driver {
 
 impl Driver {
     fn load() -> Result<Self> {
-        // SAFETY: `libcuda.so.1` is the driver's stable soname; every symbol below is looked up
+        // SAFETY: the name is the driver's own stable one; every symbol below is looked up
         // once and kept alive by `_library` for the lifetime of the driver object.
-        let library = unsafe { Library::new("libcuda.so.1") }
+        let library = unsafe { Library::new(DRIVER_LIBRARY) }
             .map_err(|error| backend(format!("CUDA driver unavailable: {error}")))?;
         Ok(Self {
             init: symbol(&library, b"cuInit\0")?,
@@ -294,6 +299,8 @@ impl Driver {
     }
 }
 
+/// `CUDA_ERROR_NOT_SUPPORTED` in the driver API's `CUresult`.
+const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 /// `CUDA_ERROR_OUT_OF_MEMORY` in the driver API's `CUresult`.
 const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
 

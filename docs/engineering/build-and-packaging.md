@@ -19,10 +19,13 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 |---|---|---|
 | `x86_64-unknown-linux-gnu[.<glibc>]` | Linux x86_64 / CUDA | `--no-default-features --features cuda` |
 | `aarch64-unknown-linux-gnu[.<glibc>]` | Linux AArch64 / CUDA | 同上 |
+| `x86_64-pc-windows-msvc` | Windows x86_64 / CUDA | 同上 |
 | `x86_64-apple-darwin` | macOS Intel / Metal | `--no-default-features` |
 | `aarch64-apple-darwin` | macOS Apple Silicon / Metal | 同上 |
 
-省略 `TARGET` 使用 Rust host；显式指定时**允许跨 OS/架构**。平台别名和 target 冲突时失败，不修改 target 迁就宿主机。Linux 默认 glibc 请求基线为 2.28，可显式选择 2.17 / 2.28 / 2.31 / 2.34 / 2.35 / 2.36 / 2.39 / 2.41；不接受未知版本，避免 Zig 静默回退。Windows、musl、universal2 暂未提供生产打包契约。
+Windows 包只能在 Windows 上用 MSVC 构建，不经过 Zig：直接运行 `python tools/package/package.py package`，不需要 Make。环境要求见[构建与运行](../getting-started.md#windows)。GNU ABI、ARM64 与从其他系统交叉构建都在启动 Cargo 前报错。
+
+省略 `TARGET` 使用 Rust host；显式指定时**允许跨 OS/架构**。平台别名和 target 冲突时失败，不修改 target 迁就宿主机。Linux 默认 glibc 请求基线为 2.28，可显式选择 2.17 / 2.28 / 2.31 / 2.34 / 2.35 / 2.36 / 2.39 / 2.41；不接受未知版本，避免 Zig 静默回退。musl、universal2 暂未提供生产打包契约。
 
 ## 一键流程
 
@@ -38,7 +41,7 @@ make build TARGET=aarch64-unknown-linux-gnu
 make test-package TARGET=aarch64-unknown-linux-gnu
 ```
 
-流程：契约/SDK 预检 → 目标检查 → release 编译 → ELF/Mach-O 架构核对 → 归档 → 解压完整性校验 → 本地产物目录。
+流程：契约/SDK 预检 → 目标检查 → release 编译 → ELF/Mach-O/PE 架构核对 → 归档 → 解压完整性校验 → 本地产物目录。
 
 宿主套件（布局、策略、格式、Clippy 与工作区测试）由 CI 的 Rust 与 tools job 负责，`make package` 不重复执行。`make test-package` 是打包流程的显式宿主套件入口；仓库自身的测试入口是 `make test`。
 
@@ -61,7 +64,7 @@ Zig 提供 C/C++ 交叉编译和链接，不提供 NVIDIA 或 Apple SDK。CUDA b
 
 ## 产物与验证
 
-默认输出 `artifacts/packages/infer-<version>-<zig-target>-<backend>/`，包含 `.tar.gz`、`SHA256SUMS` 与外部 `manifest.json`。包内包含 `bin/infer`、独立运行说明、LICENSE、Cargo.lock 和 manifest。
+默认输出 `artifacts/packages/infer-<version>-<zig-target>-<backend>/`，包含 `.tar.gz`、`SHA256SUMS` 与外部 `manifest.json`。包内包含 `bin/infer`（Windows 为 `bin/infer.exe`）、独立运行说明、LICENSE、Cargo.lock 和 manifest。
 
 manifest schema 2 合并 `build.rs` 生成的 target/arch/backend/features/ABI 请求，附加宿主信息、Rust/Zig/cargo-zigbuild 版本、Git commit/dirty 状态、文件摘要和实际验证范围。target 字段来自 Cargo 目标，不使用宿主 `platform.machine()` 冒充目标架构。
 
@@ -81,11 +84,11 @@ make accept PACKAGE_FILE=/path/to/infer-....tar.gz \
   MODEL=/path/to/model GOLDEN=/path/to/golden.json
 ```
 
-异构宿主、缺失模型/golden、设备不支持均报错。CUDA 继续通过 `safe-run.sh` 的内存和互斥保护运行，需要 systemd user session；Metal 直接运行。打包不自动修改 `gpu_inference_accepted: false`，不把未执行的检查写成通过。完整 Rust 门禁与 attention 性能仍分别执行 `make check-rust` / `make check-attention`。
+异构宿主、缺失模型/golden、设备不支持均报错。Linux CUDA 继续通过 `safe-run.sh` 的内存和互斥保护运行，需要 systemd user session；Metal 与 Windows 直接运行，没有这层保护。打包不自动修改 `gpu_inference_accepted: false`，不把未执行的检查写成通过。完整 Rust 门禁与 attention 性能仍分别执行 `make check-rust` / `make check-attention`。
 
 ## GitHub CI
 
-- [ci.yml](../../.github/workflows/ci.yml) 在 PR、merge queue、版本标签与手动触发时运行 Linux 与 macOS 的 Rust 检查、密钥扫描与 CUDA 头文件门禁；打包矩阵只在版本标签与手动触发时运行。最终的 `quality-gate` job 汇总全部检查，用作分支保护的必需检查。
+- [ci.yml](../../.github/workflows/ci.yml) 在 PR、merge queue、版本标签与手动触发时运行 Linux 与 macOS 的 Rust 检查、密钥扫描与 CUDA 头文件门禁，并在 Windows 上用 MSVC 与 `nvcc` 编译 kernel、CUDA 后端和 CLI，运行不需要 GPU 的测试；打包矩阵只在版本标签与手动触发时运行。最终的 `quality-gate` job 汇总全部检查，用作分支保护的必需检查。
 - [security.yml](../../.github/workflows/security.yml) 在依赖变更、每周与手动触发时运行 cargo-deny 与 cargo-audit；[dependency-review.yml](../../.github/workflows/dependency-review.yml) 在 PR 变更依赖清单时拦截已知漏洞。
-- 推送与 workspace 版本一致的标签（`v<version>`）运行完整门禁，通过后创建 GitHub Release 并附上 Linux CUDA 归档、校验和与 manifest；已有同名 Release 不覆盖。
+- 推送与 workspace 版本一致的标签（`v<version>`）运行完整门禁，通过后创建 GitHub Release 并附上 Linux CUDA 归档、校验和与 manifest；已有同名 Release 不覆盖。Windows 归档只作为 CI 产物上传，在 Windows GPU 上通过 golden 验收前不发布。
 - hosted CI 不证明真实 GPU 的正确性或性能，manifest 保留 `gpu_inference_accepted: false`；设备验收使用 `make accept`、`test-cuda` / `test-metal` 与 attention 门禁。

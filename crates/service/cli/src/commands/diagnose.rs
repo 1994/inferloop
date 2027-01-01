@@ -488,7 +488,7 @@ fn inspect_and_probe_model(
     _environment: &EnvironmentSection,
 ) -> Result<(Option<ModelAuditSection>, Option<RuntimeProbeSection>)> {
     Err(Error::unsupported(
-        "model diagnosis requires a binary built with --features cuda (Linux) or Metal (macOS)",
+        "model diagnosis requires a binary built with --features cuda (Linux, Windows) or Metal (macOS)",
     ))
 }
 
@@ -930,7 +930,7 @@ pub(super) fn library_remediation(name: &str, available: bool) -> Option<String>
     }
     Some(match name {
         "cublas" | "cublasLt" => {
-            "Install CUDA cuBLAS packages (libcublas / cuda-libraries) or set LD_LIBRARY_PATH to the directory containing libcublas.so.* and libcublasLt.so.* (e.g. /usr/local/cuda/lib64)."
+            "Install cuBLAS in the active Python environment (pip install nvidia-cublas) or with a CUDA Toolkit, or add the directory containing libcublas.so.* and libcublasLt.so.* to LD_LIBRARY_PATH (e.g. /usr/local/cuda/lib64), on Windows to PATH."
                 .to_owned()
         }
         "nvjpeg" => {
@@ -945,10 +945,10 @@ pub(super) fn library_remediation(name: &str, available: bool) -> Option<String>
 pub(super) fn remediation_for_reason(reason: &str) -> &'static str {
     match reason {
         "cublas_unavailable" => {
-            "libcublas.so could not be opened: install CUDA toolkit libraries or export LD_LIBRARY_PATH=/usr/local/cuda/lib64."
+            "libcublas.so could not be opened: install CUDA toolkit libraries or add their directory to LD_LIBRARY_PATH (e.g. /usr/local/cuda/lib64), on Windows to PATH."
         }
         "cublaslt_unavailable" => {
-            "libcublasLt.so could not be opened: install libcublasLt (CUDA toolkit) or export LD_LIBRARY_PATH to enable FP8 tensor cores."
+            "libcublasLt.so could not be opened: install it (CUDA toolkit) or add its directory to LD_LIBRARY_PATH, on Windows to PATH, to enable FP8 tensor cores."
         }
         "missing_fp8_activation_quant" => {
             "Activations were not dynamically quantized to FP8 before Linear; check model quantization config or activation quantizer binding."

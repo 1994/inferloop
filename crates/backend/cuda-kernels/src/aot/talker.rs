@@ -2,19 +2,19 @@
 //!
 //! Every launcher validates extents and dispatches through [`LaunchSpec::enqueue_on_stream_id`]
 //! with zero `unsafe` blocks.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::buffer::{Bf16, Buffer};
 use infer_core::{Error, Result};
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use std::sync::{Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_80+` SASS cubins + `SM_90` PTX) for speech-decoder ops.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 const FATBIN: &[u8] = embedded::TALKER_OPS;
 /// Threads per block for elementwise and channel-parallel kernels.
 const BLOCK_THREADS: u32 = 256;
@@ -24,7 +24,7 @@ const WARP_BLOCK_THREADS: u32 = 128;
 const WARPS_PER_BLOCK: usize = 4;
 
 /// Entry points expected inside `talker-ops.fatbin`.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 const ENTRIES: [&str; 18] = [
     "talker_silu_f32",
     "talker_qk_norm_rope_store_kv_bf16",
@@ -46,10 +46,10 @@ const ENTRIES: [&str; 18] = [
     "talker_sample_code_slots_f32",
 ];
 
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 struct Entries(BTreeMap<&'static str, Arc<Function>>);
 
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 fn entries(ordinal: usize) -> Result<Arc<Entries>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Arc<Entries>>>> = OnceLock::new();
     let cache = LOADED.get_or_init(Mutex::default);
@@ -74,7 +74,7 @@ fn entries(ordinal: usize) -> Result<Arc<Entries>> {
     Ok(stored)
 }
 
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 fn func(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
     entries(ordinal)?
         .0
@@ -83,10 +83,10 @@ fn func(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
         .ok_or_else(|| Error::invariant(format!("missing talker kernel {name}")))
 }
 
-#[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+#[cfg(not(fatbin_kernels))]
 fn func(_ordinal: usize, _name: &'static str) -> Result<Arc<Function>> {
     Err(Error::unsupported(
-        "CUDA talker kernels require a Linux fatbin build",
+        "CUDA talker kernels require a Linux or Windows fatbin build",
     ))
 }
 

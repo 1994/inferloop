@@ -1,7 +1,9 @@
 use super::*;
 use infer_ir::PleNgram;
 use infer_models::{PleShardSlice, TensorDtype};
-use std::fs::{OpenOptions, remove_file, write};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{remove_file, write};
 use std::path::PathBuf;
 use std::{env, process};
 
@@ -57,6 +59,8 @@ fn every_range_is_read_unless_the_read_is_stopped() {
     assert_eq!(read(true), 0);
 }
 
+// Windows refuses to shorten a mapped file.
+#[cfg(not(windows))]
 #[test]
 fn a_file_cut_short_after_it_was_mapped_is_an_error() {
     let fixture = Fixture::new("short");
