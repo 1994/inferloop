@@ -1,6 +1,7 @@
 use super::*;
 use crate::host::CommandOutput;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::ffi::OsString;
 use std::path::Path;
 
