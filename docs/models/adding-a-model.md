@@ -1,146 +1,269 @@
-# 第 16 章 接入新模型
+# 16. Adding a model
 
-本章说明如何在不修改 `runtime`、`scheduler`、`frontdoor`、`compiler` 或后端调度代码的前提下，接入一个新的模型系列（及其全部衍生品：生成、混合、多模态、向量编码、重排）。
+English | [简体中文](../zh/models/adding-a-model.md)
 
-设计原则：一个模型系列一个 `ModelFamily` 入口，加三组相互正交的能力轴。
+This guide takes you from a checkpoint to a pull request that adds support for its architecture. It is written for someone who has not worked on inferloop before.
 
-- **唯一注册入口（`ModelFamily`）**：按模型系列组织（如 `providers/qwen/` 统一承接 Qwen3 / Qwen3.5 / Qwen4 / Qwen-VL / Qwen-Embedding，`providers/gemma/` 统一承接 Gemma / EmbeddingGemma），在 `ModelRegistry` 注册**这一处**即自动挂齐 HF/Safetensors、GGUF（含 mmproj）与 MLX 适配。
-- **骨架与任务头正交（`ModelSpec`）**：**掩码与状态方向**（`ModelSpec::causal` vs `ModelSpec::bidirectional`）与 **任务头**（`.with_language_model` / `.with_embedding` / `.with_head(Head::Rank)`）完全解耦，既覆盖“因果生成”“双向向量”，也原生覆盖“因果无 `lm_head` 向量”（如 `Qwen3-Embedding`、`Qwen3-VL-Embedding`）。
-- **格式与硬件解耦**：模型侧对每种权重格式都表态：注册适配器，或写明不支持的理由；某个硬件后端能不能跑该格式由 `BackendDescription::formats` 决定（例如 `MetalBackend::FORMATS` 包含 `Mlx`，`CudaBackend::FORMATS` 不包含 `Mlx`，CUDA 加载 MLX 会在开包前直接拒绝）。
+Most models need one Rust file and no kernel: you describe the model, and the scheduler, KV cache, compiler, backends and APIs work from that description. Adding a model does not change `runtime`, `scheduler`, `frontdoor`, `compiler` or the backends' scheduling code. If you find yourself editing one of those, or adding a branch on a model name there, stop and open an issue first.
 
-相关代码位置：
+**Steps:** [decide what you need](#161-decide-what-you-need) · [read the checkpoint](#162-read-the-checkpoint) · [write the family](#163-write-the-family) · [map the weights](#164-map-the-weights) · [tokenizer and input](#165-tokenizer-chat-and-media-input) · [GGUF and MLX](#166-gguf-and-mlx) · [operators and kernels](#167-operators-and-kernels) · [test](#168-test) · [validate on a GPU](#169-validate-on-a-gpu) · [open the pull request](#1610-pull-request-checklist)
 
-| 内容 | 位置 |
+## The pieces
+
+```text
+config.json ── ModelProvider::import ──→ ImportedModel (ModelIr)         infer-model-providers
+ModelIr ────── ModelProvider::graph ───→ DataflowGraph                   infer-model-recipes
+checkpoint ─── weight hooks / adapters → canonical weight slots          infer-models (package layer)
+graph ──────── compiler → backend ─────→ kernels chosen by capability    no model names from here on
+```
+
+| What | Where |
 |---|---|
-| 核心扩展契约（`ModelProvider` / `ImportedModel`） | [crates/foundation/spi/src/model.rs](../../crates/foundation/spi/src/model.rs) |
-| 统一家族入口（`ModelFamily`） | [crates/model/package/src/providers/family.rs](../../crates/model/package/src/providers/family.rs) |
-| 正交模型规格 Builder（`ModelSpec`） | [crates/model/providers/src/spec.rs](../../crates/model/providers/src/spec.rs) |
-| 统一注册表（`ModelRegistry`） | [crates/model/package/src/providers/registry.rs](../../crates/model/package/src/providers/registry.rs) |
-| Qwen 系列参考（Decoder / Hybrid / VL / Qwen3-Embedding / Qwen4 / GGUF / MLX） | [crates/model/providers/src/qwen.rs](../../crates/model/providers/src/qwen.rs) |
-| Gemma 系列参考（双向 PLE Encoder / Gemma4 Vision / GGUF） | [crates/model/providers/src/gemma.rs](../../crates/model/providers/src/gemma.rs) |
-| Inkling 系列参考（循环 `BlockResidual` 拓扑 / 自定义状态 / GGUF） | [crates/model/providers/src/inkling.rs](../../crates/model/providers/src/inkling.rs) |
-| 执行图配方（`decoder` / `encoder` / `block_residual`） | [crates/model/recipes/src/lib.rs](../../crates/model/recipes/src/lib.rs) |
-| 模型输入准备（Tokenizer / Chat / Tool / Image / Video） | [crates/model/input/src/lib.rs](../../crates/model/input/src/lib.rs) |
+| The contract you implement: `ModelProvider`, `ImportedModel` | [crates/foundation/spi/src/model.rs](../../crates/foundation/spi/src/model.rs) |
+| One registration for all formats: `ModelFamily`, `FormatSupport` | [crates/model/package/src/providers/family.rs](../../crates/model/package/src/providers/family.rs) |
+| Builder for the model description: `ModelSpec`, `BackboneGeometry` | [crates/model/providers/src/spec.rs](../../crates/model/providers/src/spec.rs) |
+| Layer and position types: `Mixer`, `FeedForward`, `PositionSpec`, `Topology` | [crates/foundation/ir/src](../../crates/foundation/ir/src/lib.rs), in `model.rs` and `topology.rs` |
+| Graph recipes: `decoder`, `encoder`, `block_residual`, `hyper_connection` | [crates/model/recipes/src/lib.rs](../../crates/model/recipes/src/lib.rs) |
+| List of built-in families: `builtin_families()` | [crates/model/providers/src/registry.rs](../../crates/model/providers/src/registry.rs) |
+| Registry and collision checks: `ModelRegistry` | [crates/model/package/src/providers/registry.rs](../../crates/model/package/src/providers/registry.rs) |
+| Tokenizer, chat templates, tool dialects, image and video input | [crates/model/input/src/lib.rs](../../crates/model/input/src/lib.rs) |
 
-## 16.1 正交能力矩阵
+Families to learn from:
 
-| 轴 | 选项 | API | 平台自动提供 / 强制校验 |
-|---|---|---|---|
-| **轴 1：骨架（必选）** | 因果 Decoder / Hybrid | `ModelSpec::causal(id, geometry)` | 按 `Mixer` 自动推导 `Decoder`/`Hybrid` 及每层 `AttentionKv`/`LinearAttention`/`Conv` 状态（特殊拓扑可用 `.with_state(...)` 覆盖） |
-| **轴 1：骨架（必选）** | 双向 Encoder | `ModelSpec::bidirectional(id, geometry)` | 强制 `BackboneKind::Encoder`、无 KV 状态、禁止 `tied_embeddings` |
-| **轴 2：任务头（至少选一项，可组合）** | 文本生成（有 `lm_head`） | `.with_language_model(tied_embeddings)` | 挂 `Head::LanguageModel`；`decoder::lower` 绑定 `lm_head.weight`（或复用 `embed_tokens`） |
-| **轴 2：任务头（至少选一项，可组合）** | 向量编码（Embedding） | `.with_embedding(embedding_dim, default_pooling)` | 挂 `Head::Embedding` 并把 `default_pooling`（如因果模型 `Pooling::Last`、双向模型 `Pooling::Mean`）直通 `/v1/embeddings`；不含 `LanguageModel` 时 `decoder::lower` 自动省去 `lm_head` |
-| **轴 2：任务头（至少选一项，可组合）** | 重排 / 决策 | `.with_head(Head::Rank)` / `.with_head(Head::Decision)` | `NativeWorkloads` 按 `ModelIr.heads` 自动接管规划与打分 |
-| **轴 3：增强能力（可选）** | 多模态视觉/视频 | `.with_modality_plan(plan)` 或 `.with_ple_encoder(topo)` | 自动登记 `ModelIr.modalities`、累加 `media_features`、并在 `.build()` 校验编码器几何 |
-| **轴 3：增强能力（可选）** | 推测解码草稿头 | `.with_speculation(DraftHead { .. })` + `draft_graph()` | `draft_layers` 与 `speculation` 锁步同步，防止漂移 |
-| **轴 3：增强能力（可选）** | 精度偏好 / 设备要求 / 采样预设 | `.with_precision(...)` / `.with_requirements(...)` / `generation_policy()` | 加载期按设备能力自动解析精度；采样按「包默认 → 家族模式 → 请求覆盖」三层解析 |
-| **权重格式（逐项表态）** | HF Safetensors（默认）/ GGUF / MLX | `ModelFamily::gguf_architectures()` / `gguf_projectors()` / `mlx_architectures()` | 一次注册全部自动并入 `ModelRegistry`；硬件执行由 `BackendDescription::formats` 独立门控 |
+| Family | Read it for |
+|---|---|
+| **[acme-family.rs](../../crates/model/providers/examples/acme-family.rs)** | **The smallest complete family.** CI compiles it. Start here |
+| [qwen.rs](../../crates/model/providers/src/qwen.rs) | Decoder, hybrid, MoE, vision, embedding variant, MTP head, GGUF and MLX |
+| [gemma.rs](../../crates/model/providers/src/gemma.rs) | A bidirectional embedding encoder with a vision tower and GGUF |
+| [inkling.rs](../../crates/model/providers/src/inkling.rs) | An unusual topology (looped block residuals) and its GGUF adapter |
 
-典型衍生品：
+## 16.1 Decide what you need
 
-| 模型衍生品 | 骨架 | 任务头 | 执行配方 |
-|---|---|---|---|
-| **Qwen3 / Qwen3.5 / Qwen4 / Qwen-VL** | `ModelSpec::causal` | `.with_language_model(tied)`（+ `.with_modality_plan`） | `decoder::lower` |
-| **Qwen3-Embedding (`Qwen3Model`)** | `ModelSpec::causal` | `.with_embedding(None, Pooling::Last)`（无 `lm_head`） | `decoder::lower` |
-| **EmbeddingGemma 2** | `ModelSpec::bidirectional` | `.with_ple_encoder(topo).with_embedding(Some(dim), Pooling::Mean)` | `encoder::lower` |
-| **Inkling 2** | `ModelSpec::causal` | `.with_language_model(false).with_topology(BlockResidual)` | `block_residual::lower` |
+Get `config.json` and the reference implementation, usually in Transformers, and answer these in order. Stop at the first that applies.
 
-## 16.2 一个 provider 的核心
+1. **Is the architecture already claimed?** Compare the `architectures` and `model_type` of the configuration with the lists in `architectures()` of the families above. A fine-tune of a supported model should simply load:
 
-`import` 把 HF 配置解析成共享骨架几何，再按衍生品挂任务头；`graph` 调用配方。下例同时认领生成版与向量版（配置结构与 `metadata` 等样板省略，完整写法见 `providers/qwen`）：
-
-```rust
-impl ModelProvider for AcmeProvider {
-    fn architectures(&self) -> &'static [&'static str] {
-        &["acme", "AcmeForCausalLM", "AcmeModel"]
-    }
-
-    fn import(&self, id: ModelId, config: &[u8]) -> Result<ImportedModel> {
-        let cfg: AcmeConfig = serde_json::from_slice(config).map_err(|e| Error::invalid(e.to_string()))?;
-        let geometry = BackboneGeometry {
-            vocab_size: cfg.vocab_size,
-            hidden_size: cfg.hidden_size,
-            max_sequence: cfg.max_position_embeddings,
-            mixers: vec![cfg.attention_mixer(); cfg.num_hidden_layers],
-            feed_forward: FeedForward::Dense { intermediate: cfg.intermediate_size },
-            position: PositionSpec::Rotary(cfg.rotary()),
-            norm_epsilon: cfg.rms_norm_eps,
-        };
-        let spec = ModelSpec::causal(id, geometry);
-        if cfg.architectures.iter().any(|a| a == "AcmeModel") {
-            spec.with_embedding(None, Pooling::Last).build()        // 无 lm_head 的向量模型
-        } else {
-            spec.with_language_model(cfg.tie_word_embeddings).build()
-        }
-    }
-
-    fn graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
-        infer_model_recipes::decoder::lower(model)                  // 按 model.heads 决定是否绑定 lm_head
-    }
-}
-
-// 每种容器都要表态：给出适配器，或写明为什么没有。不表态不能编译。
-impl ModelFamily for AcmeProvider {
-    fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
-        FormatSupport::Unsupported("not mapped: no GGUF conversion has been validated")
-    }
-    fn gguf_projectors(&self) -> FormatSupport<dyn GgufProjector> {
-        FormatSupport::Unsupported("text-only family: it has no vision encoder to project")
-    }
-    fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
-        FormatSupport::Unsupported("not mapped: no MLX conversion has been validated")
-    }
-}
-```
-
-双向编码器把起点换成 `ModelSpec::bidirectional`，并调用 `encoder::lower`。
-
-## 16.3 GGUF 与 MLX
-
-格式适配挂在同一个 `ModelFamily` 上：`gguf_architectures()`、`gguf_projectors()` 与 `mlx_architectures()` 都必须实现，返回 `FormatSupport::Adapters(...)` 或带理由的 `FormatSupport::Unsupported(...)`，不修改任何全局列表。空适配器列表与空理由在注册时就会被拒绝。`ModelRegistry::support_matrix()` 由这些声明枚举出“provider × 适配器角色”的全部条目（只用 `register` 注册的 provider 在每个角色上都记为不支持），“有意不支持”与“漏了”因此可以区分。适配器的写法见[权重与 KV 编码](weight-formats.md)。后端能否执行该格式由 `BackendDescription::formats` 独立决定，模型层不写平台条件编译。
-
-## 16.4 注册
-
-- **内置家族**：家族实现在 `infer-model-providers`；在其 [registry.rs](../../crates/model/providers/src/registry.rs) 的 `builtin_families()` 里追加 `Arc::new(AcmeProvider)`，HF、GGUF、MLX 一次全部注册。`infer-models` 只读包、不认识任何家族：打开包一律显式传入注册表（`open_with`/`open_in`），没有隐式使用内置注册表的入口。
-- **外部/自定义组合根**：
-
-```rust
-use infer_core::ModelId;
-use infer_model_providers::builtin_registry;
-use infer_models::{ModelPackage, QuantizedPackage};
-use std::sync::Arc;
-
-let mut registry = builtin_registry()?;
-registry.register_family(Arc::new(AcmeProvider))?;
-let package = ModelPackage::open_with(&registry, root, ModelId::ONE)?;
-let quantized = QuantizedPackage::open_with(&registry, root, ModelId::ONE)?;
-```
-
-`register_family` 先校验全部 HF/GGUF/MLX 名称冲突再写入，冲突时原子回滚不污染已有注册项。
-
-## 16.5 权重命名与输入扩展
-
-- **HF 权重命名**：通用包层不假设前缀，由 `ModelProvider` 的 5 个钩子声明：`weight_prefixes()`、`anchor_slot()`、`weight_source(slot, prefix)`、`padded_rows(slot)`，以及 `stored_tensor_name(canonical)`。最后一个钩子只在包里找不到规范名时才会被查询，用于检查点给同一个张量起了不同名字的情况（例如 Qwen3-Omni 把视觉 merger 存为 `ln_q`/`mlp.0`/`mlp.2`/`merger_list`）。这样改名只发生在包这一层，backend 始终按规范名读取。
-- **输入准备与工具方言**：新的 chat 模板行为、工具方言或视觉预处理器扩展在轻量 crate [crates/model/input](../../crates/model/input/src/lib.rs)；`frontdoor` 通过 `infer-model-input` 消费模型无关接口，禁止在 HTTP 层写具体模型分支（由 `tools/check/layout.py` 强制门禁）。
-
-## 16.6 验证清单
-
-1. **导入与图构建单测**（无需权重）：验证每个衍生品变体（生成 / 向量 / 多模态）产出的 `BackboneKind`、`heads`、`default_pooling()`、`state`、`modalities` 与 `graph()` 权重槽；验证非法或未建模配置返回 `InvalidInput`/`Unsupported`。
-2. **注册表完整性测试**：`infer_model_providers::builtin_registry()` 必须零冲突通过，覆盖 `resolve`、GGUF 与 MLX 路由。
-3. **支持矩阵门禁**：每个注册的 GGUF / MLX 适配器都要有覆盖配置合成、张量映射与校验的测试，并在 `crates/model/providers/tests/integration/support_matrix.rs` 的 `COVERAGE` 里登记测试文件与测试函数：该文件必须以字符串字面量写出适配器的键，并声明一个未被 `#[ignore]` 的同名 `#[test]` 函数，删掉或忽略这个用例都会让门禁失败。每个 `AdapterSupport::Adapter` 的 GGUF 架构仍需 BF16 GGUF 与 safetensors 逐张量对照、greedy 输出一致的真机验收。
-4. **元数据预检**：
    ```sh
-   cargo run -p infer-cli -- inspect-model --config path/to/config.json --index path/to/model.safetensors.index.json
-   cargo run -p infer-cli -- inspect-package --package path/to/package
+   cargo run -p infer-cli -- inspect-model --config /path/to/config.json
    ```
-5. **算子覆盖**：模型尽量只用已有的 `TensorOp`，这样第一天就能在所有后端上正确运行（组合优先）。确实需要新算子时，必须同时提供 CPU 参考（`crates/testing/cpu/reference-ops`）；还没实现它的后端要登记在 `tools/check/coverage.py` 的 `UNSUPPORTED` 里。`python3 tools/check/coverage.py` 会打印每个后端的覆盖数，并拒绝未登记的缺口。新算子的逐元素数学（激活、截断、门控之类）写进 `crates/backend/kernel-api/include/infer_math.h`，CUDA 和 Metal 的 kernel 都调用它，只各自写索引、归约和启动；CUDA kernel 引用它时要在 `tools/cuda/kernels.json` 的 `includes` 里登记，头文件改动后必须重新生成 PTX。组合出的节点序列如果是热点，不要在后端 capture 里手写模式匹配，而是在 `infer_ir::FusedRun` 里加一种融合模式：它的语义就是被覆盖节点的组合，CPU 参考不用改，各后端通过 `FusedRun::at` 识别，有对应 kernel 就融合，没有就逐节点执行。
-6. **门禁与真机验收**：
-   - 运行 `make check-tools` 与 `make check-rust`（更新 `tools/check/test-inventory.json`）；
-   - 按 [CUDA 性能与调优](../performance/cuda-tuning.md#284-新模型检查表) 完成真机数值与性能验收。
 
-## 16.7 边界
+2. **Is it a variant of an existing family?** The same layers with another head, or one more configuration field, belongs in that family. Extend its `import` and its `architectures()` list; do not copy the family.
+3. **Is it a new combination of known parts?** If every layer is attention, linear attention (Gated DeltaNet), a dense or MoE feed-forward block and RMSNorm, in an arrangement that a recipe already lowers, write a new family and **no kernel**. This is the usual case.
+4. **Does it connect layers in a new way?** Write a new recipe in `crates/model/recipes` from existing `TensorOp`s.
+5. **Does it need mathematics that no operator has?** Then it needs a new operator, with a CPU reference and kernels. See [16.7](#167-operators-and-kernels), and open an issue before you start.
 
-- 只认领能完整导入和执行的架构；`architectures()` 为静态列表，不支持通配，重叠在注册期拒绝。
-- 配置字段默认按可选/`null` 处理，避免被不同导出器的空字段打断。
-- provider 不持有设备内存、不编排调度、不直接依赖具体后端；后端按 IR 能力、形状和 `BackendFormats` 自主选择 kernel，不支持的算子或格式必须显式报错。
-- 注册在组合根显式完成，内置列表编译进产物；动态加载（C ABI / WASM）不在当前范围。
+What a `ModelSpec` can describe:
+
+| Axis | Options | API |
+|---|---|---|
+| Backbone (required) | Causal decoder or hybrid. Layer state is derived from each `Mixer`; `.with_state(...)` overrides it for a special topology | `ModelSpec::causal(id, geometry)` |
+| | Bidirectional encoder. Has no KV state and cannot tie embeddings | `ModelSpec::bidirectional(id, geometry)` |
+| Task head (at least one, can be combined) | Text generation; binds `lm_head.weight`, or reuses `embed_tokens` when tied | `.with_language_model(tied_embeddings)` |
+| | Embedding, with its default pooling (`Pooling::Last` for causal models, `Pooling::Mean` for encoders). Without a language-model head no `lm_head` is bound | `.with_embedding(dim, pooling)` |
+| | Rerank or decision | `.with_head(Head::Rank)`, `.with_head(Head::Decision)` |
+| Optional | Images and video | `.with_modality_plan(plan)`, or `.with_ple_encoder(topology)` |
+| | A speculative draft head, together with `draft_graph()` | `.with_speculation(DraftHead { .. })` |
+| | Precision, device requirements, layer topology | `.with_precision(..)`, `.with_requirements(..)`, `.with_topology(..)` |
+
+How existing models use it:
+
+| Model | Backbone | Heads | Recipe |
+|---|---|---|---|
+| Qwen3, Qwen3.5, Qwen3-VL | `causal` | `.with_language_model(tied)`, plus `.with_modality_plan` for vision | `decoder::lower` |
+| Qwen4 | `causal` with `Topology::HyperConnection` | `.with_language_model(tied)` | `hyper_connection::lower` |
+| Qwen3-Embedding (`Qwen3Model`) | `causal` | `.with_embedding(None, Pooling::Last)` | `decoder::lower` |
+| EmbeddingGemma 2 | `bidirectional` | `.with_ple_encoder(topology).with_embedding(Some(dim), Pooling::Mean)` | `encoder::lower` |
+| Inkling 2 | `causal` with a block-residual topology | `.with_language_model(false)` | `block_residual::lower` |
+
+## 16.2 Read the checkpoint
+
+Collect four things before you write code:
+
+- **Every field of `config.json`.** Sort them into fields you model, fields that do not affect inference, and fields that change the computation but that you will not support. The last group must be refused with an error. A field that is silently ignored gives plausible but wrong output, and that is the most expensive mistake in this work.
+- **Tensor names and shapes.** List them from the index or the headers, without loading the weights:
+
+  ```sh
+  python3 - /path/to/model.safetensors <<'PY'
+  import json, struct, sys
+  with open(sys.argv[1], "rb") as file:
+      header = json.loads(file.read(struct.unpack("<Q", file.read(8))[0]))
+  for name, tensor in sorted(header.items()):
+      if name != "__metadata__":
+          print(tensor["dtype"], tensor["shape"], name)
+  PY
+  ```
+
+- **The forward pass** of the reference: where the norms are, the rotary fraction and theta, QK norm, gates, scales, the activation, and whether anything accumulates in F32.
+- **Text assets:** `tokenizer.json`, the chat template, and the EOS and sampling defaults in `generation_config.json`.
+
+## 16.3 Write the family
+
+Run the example first. It registers a decoder and its embedding variant next to the built-in families, and prints the graph and the tensors the recipe binds:
+
+```sh
+cargo run -p infer-model-providers --example acme-family
+```
+
+```text
+Decoder with [LanguageModel]: 21 nodes
+  [1024, 64] model.embed_tokens.weight
+  [64] model.layers.0.input_layernorm.weight
+  [64, 64] model.layers.0.self_attn.q_proj.weight
+  ...
+  [1024, 64] lm_head.weight
+```
+
+Copy it to `crates/model/providers/src/<family>.rs`, make the family struct `pub(crate)`, delete `main` and `CONFIG`, import `BackboneGeometry` and `ModelSpec` from `crate`, and replace its parts:
+
+- **`metadata()`** names the provider and its SPI version. Choose an ID and a name that no other family uses; the built-in IDs are the `ProviderId` values in `crates/model/providers/src`.
+- **`architectures()`** lists the exact `architectures` and `model_type` values you can import and run completely. There are no wildcards, and two families claiming one value is an error at registration.
+- **`import()`** parses the configuration into a `BackboneGeometry` and builds a `ModelSpec`. Treat fields as optional where exporters differ or write `null`. Return `Error::invalid` for a malformed configuration and `Error::unsupported` for one you do not model.
+- **`graph()`** calls a recipe:
+
+  ```rust
+  fn graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
+      decoder::lower(model)
+  }
+  ```
+
+- **`generation_policy()`** is optional and supplies sampling presets for the family's modes. Package defaults come first, then these presets, then the request.
+
+Then register it once. Declare the module in [lib.rs](../../crates/model/providers/src/lib.rs), then import the family and add it to `builtin_families()` in [registry.rs](../../crates/model/providers/src/registry.rs):
+
+```rust
+Arc::new(AcmeFamily),
+```
+
+That one line installs Safetensors, GGUF and MLX support together. To keep a family in your own program instead, call `registry.register_family(Arc::new(AcmeFamily))` on a `builtin_registry()` and open packages with `ModelPackage::open_with(&registry, root, ModelId::ONE)`. Registration checks every name before it writes, so a conflict leaves the registry unchanged.
+
+A provider holds no device memory, schedules nothing and does not depend on a concrete backend.
+
+## 16.4 Map the weights
+
+Recipes bind **canonical slots** such as `layers.0.self_attn.q_proj.weight`. Compare the names and shapes the example prints with the list from step 16.2. If they agree, there is nothing to do. If not, override a hook of `ModelProvider`; never rename in a backend:
+
+| Hook | Default | Override when |
+|---|---|---|
+| `weight_prefixes()` | `["model.", ""]` | The backbone is stored under another prefix, such as `language_model.` |
+| `anchor_slot()` | `embed_tokens.weight` | Another tensor has to decide which prefix is in use |
+| `weight_source(slot, prefix)` | `prefix + slot`, with `lm_head.weight` at the root | One slot has an unusual name |
+| `stored_tensor_name(canonical)` | `None` | Checkpoints spell a tensor differently. Consulted only when the canonical name is missing |
+| `padded_rows(slot)` | `false` | A table is padded past the vocabulary size |
+
+Then check the bindings of a real package. This reads headers only, needs no GPU and reports missing tensors and wrong shapes:
+
+```sh
+cargo run -p infer-cli -- inspect-package --package /path/to/model
+```
+
+The package layer also reads supported FP8, NVFP4 and MXFP8 layouts, so a quantized checkpoint normally needs no code in the family. [Weight and KV encodings](weight-formats.md) *(Chinese)* lists the layouts.
+
+## 16.5 Tokenizer, chat and media input
+
+- A package with `tokenizer.json` gets the text routes, and one with a chat template gets Chat Completions. Usually there is nothing to write.
+- A new tool-call dialect, chat behavior or image preprocessor goes in [crates/model/input](../../crates/model/input/src/lib.rs). The HTTP layer must not name a model; `tools/check/layout.py` enforces this.
+- For vision, describe the tower in a `ModalityPlan` with its placeholder tokens. A tower with the shape that `ModalityEncoder` describes needs no backend change. See [Multimodal input](multimodal.md).
+
+## 16.6 GGUF and MLX
+
+Every family must state its position on each container; not answering does not compile. Starting with `Unsupported` and a real reason is fine:
+
+```rust
+fn gguf_architectures(&self) -> FormatSupport<dyn GgufArchitecture> {
+    FormatSupport::Unsupported("not mapped: no GGUF conversion has been validated")
+}
+```
+
+To add GGUF, implement `GgufArchitecture` in `crates/model/providers/src/<family>/gguf.rs` and return it from `FormatSupport::Adapters(&[...])`. The platform parses the container, the tokenizer and the quantized blocks. The adapter does three things:
+
+1. `config()` builds the same Hugging Face configuration that `import` reads, from the `{arch}.*` metadata. Take the layer counts from `LayerPlan`. A missing `output.weight` means tied embeddings.
+2. `tensor()` maps each stored name to a canonical slot. Try `common_block_field` first, then your own names, and state what llama.cpp's converter did to the values. Every stored tensor needs a destination.
+3. `validate()` refuses a conversion that cannot be undone while loading.
+
+A vision projector (`mmproj`) is a `GgufProjector`, and the architecture must also return `true` from `accepts_vision()`. An MLX layout is a static `MlxLayout` with its renames. Whether a backend can run a format is declared separately in `BackendDescription::formats`: Metal runs MLX, CUDA does not.
+
+These examples inspect a GGUF file without a GPU:
+
+```sh
+cargo run -p infer-model-providers --example gguf-config  -- model.gguf   # the synthesized configuration
+cargo run -p infer-model-providers --example gguf-package -- model.gguf   # slots by format
+cargo run -p infer-model-providers --example gguf-graph   -- model.gguf   # the graph
+```
+
+## 16.7 Operators and kernels
+
+**You need no kernel when the graph uses only existing `TensorOp`s.** Backends choose kernels by operator, shape, dtype and device capability, never by model. Check the coverage:
+
+```sh
+python3 tools/check/coverage.py
+```
+
+It prints how many operators the CPU reference, CUDA and Metal implement, and its source lists the gaps (`UNSUPPORTED`) and the variants a backend refuses. An operator that one backend lacks means the model fails to load there with an explicit error. Say so in the pull request.
+
+**If the model works but one sequence of operators is slow,** do not match the pattern by hand in a backend. Add a fused pattern to `infer_ir::FusedRun`. Its meaning is the composition of the nodes it covers, so the CPU reference does not change, and a backend without a kernel for it still runs the nodes one by one.
+
+**If you really need new mathematics,** one change contains all of this:
+
+1. The `TensorOp` in [dataflow.rs](../../crates/foundation/ir/src/dataflow.rs), with its shape rules.
+2. An independent CPU reference in [crates/testing/cpu/reference-ops](../../crates/testing/cpu/reference-ops/src/lib.rs). It is the definition of correct.
+3. Kernels for CUDA and Metal. Put elementwise mathematics in `crates/backend/kernel-api/include/infer_math.h`, which both call. A new CUDA kernel is a fatbin target in [CMakeLists.txt](../../crates/backend/cuda-kernels/CMakeLists.txt); the build tracks its headers.
+4. An entry in `UNSUPPORTED` in [coverage.py](../../tools/check/coverage.py), with the reason, for a backend that does not implement it yet.
+
+[Backend contracts](../backends/overview.md) and the [CUDA](../backends/cuda.md) and [Metal](../backends/metal.md) chapters *(Chinese)* cover kernels in detail.
+
+## 16.8 Test
+
+Start with tests that need no GPU and no download. Put them in [crates/model/providers/tests/integration](../../crates/model/providers/tests/integration/main.rs); [model_family.rs](../../crates/model/providers/tests/integration/model_family.rs) has examples to copy.
+
+| Test | What it proves |
+|---|---|
+| Import and graph, for each variant | `BackboneKind`, heads, default pooling, state, modalities and the weight slots of `graph()` |
+| Refusals | Malformed and unmodelled configurations return `InvalidInput` or `Unsupported` |
+| Registry | `builtin_registry()` still builds without a conflict and resolves your names. Update the expected families in `builtin_registry_registers_every_family_without_conflicts` |
+| Each GGUF or MLX adapter | Synthesized configuration, tensor mapping and validation. List the test in `COVERAGE` in [support_matrix.rs](../../crates/model/providers/tests/integration/support_matrix.rs); an adapter without a test fails that gate |
+
+Then make a **tiny golden fixture**: a random model with the real structure and a few narrow layers, run through the reference implementation in F32. Copy the closest exporter, [export-qwen-golden.py](../../tools/fixtures/export-qwen-golden.py) or [export-moe-golden.py](../../tools/fixtures/export-moe-golden.py). [examples/qwen-hybrid-tiny](../../examples/qwen-hybrid-tiny/README.md) shows the result and how to set up the Python environment. Keep it to a few kilobytes and give norms, gates and scales values that are not trivial, so that an omission shows. Keep the provenance fields the exporters write (script, library versions, seed); `tools/check/golden-provenance.py` requires them.
+
+Run what CI runs:
+
+```sh
+cargo test -p infer-model-providers
+make check-tools
+make check-rust
+```
+
+`make check-rust` compares the tests with a recorded [inventory](../engineering/testing.md). If it reports a difference, stage your new files with `git add` and run `python3 tools/check/test-inventory.py --record`.
+
+## 16.9 Validate on a GPU
+
+Work from small to large, and do not start on speed before the numbers are right.
+
+1. **The tiny fixture**, on each backend you claim:
+
+   ```sh
+   target/release/infer --backend cuda verify --package examples/<fixture> \
+     --golden examples/<fixture>/golden.json --atol 0.000002 --rtol 0.00002
+   ```
+
+   If it differs, compare layer by layer and find the first layer that does. Do not widen the tolerance to make it pass.
+2. **The real checkpoint.** Serve it, and compare greedy output with the reference for several prompts, including one longer than a prefill chunk and one that ends exactly on a page boundary. Small differences in BF16 can make long outputs diverge after hundreds of tokens; a difference in the first few is a bug.
+3. **Behavior under load.** Run several clients at once, repeat a prompt to use the prefix cache, and cancel a request midway. `/health` must stay ready.
+4. **GGUF.** Compare a BF16 GGUF with the Safetensors weights tensor by tensor and check that greedy output agrees, before you test quantized files.
+5. **Quality.** Score a small set of questions against the reference engine. The [methodology](../performance/methodology.md) explains how to decide that quality has not dropped.
+6. **Performance.** Measure throughput, time to first token and time per token at 1, 8 and 16 users with a release build, and compare with another engine under the same conditions. `infer diagnose --help` shows how to find slow kernels. If numbers are poor, check whether the expected fusions matched; the [new-model checklist](../performance/cuda-tuning.md#284-新模型检查表) *(Chinese)* lists them. Report cases that are slower, too.
+
+No GPU for one backend, or for any? Open the pull request anyway and state exactly what did not run. CPU tests and a successful compile are not evidence of GPU support, and the README lists only what has been run.
+
+## 16.10 Pull request checklist
+
+- [ ] The family claims only architectures it imports and runs completely, and refuses configurations it does not model.
+- [ ] No model name outside `crates/model` and its tests.
+- [ ] Each container format has an adapter with a test, or a reason why not.
+- [ ] Import, graph and refusal tests, and a tiny golden fixture with the script that generates it.
+- [ ] `make check-tools` and `make check-rust` pass.
+- [ ] GPU results per backend: hardware, driver, checkpoint and revision, precision, and agreement with the reference.
+- [ ] Performance: what you measured and how, including cases that are slower; or what could not be measured.
+- [ ] The model and weight tables in the [README](../../README.md#models-and-formats) match what was run, per backend and per format.
+- [ ] No full weights, credentials or local paths in the commits.
+
+See [CONTRIBUTING](../../CONTRIBUTING.md) for the general workflow and [Quality gates](../engineering/quality-gates.md) for every check.

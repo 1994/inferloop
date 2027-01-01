@@ -1,77 +1,79 @@
-# 第 19 章 OpenAI 兼容接口
+# 19. OpenAI-compatible API
 
-模型包含 `tokenizer.json` 时，服务启用 `/v1` 兼容路由（Chat Completions 还需要包内聊天模板）。本章只写与 OpenAI 规范不同或 inferloop 特有的行为；字段的通用含义以 OpenAI 官方文档为准。
+English | [简体中文](../zh/serving/openai-api.md)
 
-## 19.1 路由
+A model with a `tokenizer.json` gets the `/v1` routes; Chat Completions also needs a chat template in the package. This chapter covers only what differs from the OpenAI specification or is specific to inferloop. For the general meaning of a field, see the OpenAI documentation.
 
-| 路由 | 说明 |
+## 19.1 Routes
+
+| Route | Notes |
 |---|---|
-| `GET /v1/models`、`GET /v1/models/{model}` | 单个模型，ID 为部署名（`--served-model-name`，默认是内部 ModelId 的十进制字符串） |
-| `POST /v1/chat/completions`、`POST /v1/completions` | 文本生成，支持 SSE |
-| `POST /v1/embeddings` | 带 embedding head 的模型 |
-| `POST /v1/responses`，`GET` / `POST …/{id}/cancel` | Responses 子集；状态能力需要安装 store，见[第 20 章](responses-and-storage.md) |
-| `POST /v1/decisions` | 用同一份生成权重回答 predicate / choice / score 问题，见 19.5 |
+| `GET /v1/models`, `GET /v1/models/{model}` | One model. Its ID is the deployment name from `--served-model-name`, by default the internal ModelId as a decimal string |
+| `POST /v1/chat/completions`, `POST /v1/completions` | Text generation, with SSE |
+| `POST /v1/embeddings` | Models with an embedding head |
+| `POST /v1/responses`, `GET` / `POST …/{id}/cancel` | A subset of Responses. Stateful features need a store; see [chapter 20](responses-and-storage.md) |
+| `POST /v1/decisions` | Predicate, choice and score questions answered with the generation weights; see 19.6 |
 
-## 19.2 共同约定
+## 19.2 Common rules
 
-- **未知字段一律拒绝**（工具 schema 等协议规定的不透明 JSON 除外），已知但未实现的选项返回 501。不支持的有 `stop`、`response_format`、`logprobs`、`n > 1`、内置工具、结构化输出与鉴权。
-- **错误**沿用 OpenAI envelope：`param` 指出出错的线上字段（嵌套位置写成 `messages[0].role`），`code` 为 `unknown_parameter`、`missing_required_parameter`、`invalid_value`、`unsupported_feature` 之一，或模型不存在、backend 失败等非字段错误的原有码。状态码：400 输入、404 模型、413 body 超过 2 MiB、429 容量、501 未实现、503 backend 失败。
-- **采样默认值**按“包内 `generation_config.json` → 模型家族的模式预设 → 请求显式字段”三层解析，省略采样参数不等于 greedy。chat 请求把 `tokenizer_config.json` 的 `eos_token` 与模型 EOS 并列作为停止条件。
-- **输出上限的默认值。** Chat 与 Responses 省略上限时为 4096，`/v1/completions` 沿用 OpenAI 的 16；两者都会降到 `--max-output-tokens` 与 prompt 之后剩余的上下文以内。默认值不取整个剩余上下文，因为准入按输出上限预留状态与主机内存，取满会让并发请求排队。需要更长的输出时显式给出上限。
-- **思考开关**可以写成顶层的 `enable_thinking`，也可以写成 `chat_template_kwargs.enable_thinking`；两处都给且不一致时返回 400，`chat_template_kwargs` 中的其他键被拒绝。
-- **长度预算。** `--max-model-len` 是单序列总上下文（prompt + output），`--max-output-tokens` 是输出 cap，`--max-num-seqs` 是并发序列 cap；准入检查 `P ≤ input cap`、`G ≤ output cap`、`P + G ≤ L`。显式输出预算超过 cap 返回 400，不静默截短 prompt。生效值与来源从 `/native/v1/runtime` 的 `lengths` 读回。
-- **请求 ID** 来自 `RuntimeHandle` 的单调分配器；混用原生接口与兼容接口时用 `RuntimeHandle::allocate_request_id`。编码与解码在有界的 preparation / delivery 池中运行，继承原生的准入、背压与断连取消。
-- **QoS**：兼容接口使用默认 QoS（无 deadline）。
+- **Unknown fields are rejected**, except in JSON that the protocol defines as opaque, such as tool schemas. Options that are known but not implemented return 501. Not supported: `stop`, `response_format`, `logprobs`, `n > 1`, built-in tools, structured output and authentication.
+- **Errors** use the OpenAI envelope. `param` names the field on the wire (nested positions read `messages[0].role`). `code` is `unknown_parameter`, `missing_required_parameter`, `invalid_value` or `unsupported_feature`, or the original code for errors that are not about a field, such as a missing model or a backend failure. Status codes: 400 input, 404 model, 413 body over 2 MiB, 429 capacity, 501 not implemented, 503 backend failure.
+- **Sampling defaults** resolve in three layers: the package's `generation_config.json`, then the model family's preset for the mode, then the fields of the request. Omitting the sampling parameters does not mean greedy. Chat requests stop at the `eos_token` of `tokenizer_config.json` as well as at the model's EOS.
+- **Default output limit.** Chat and Responses default to 4096 tokens, and `/v1/completions` to OpenAI's 16. Both are lowered to fit `--max-output-tokens` and the context left after the prompt. The default is not the whole remaining context, because admission reserves state and host memory for the output limit, and taking it all would make concurrent requests queue. Set a limit explicitly for longer output.
+- **The thinking switch** may be a top-level `enable_thinking` or `chat_template_kwargs.enable_thinking`. Giving both with different values returns 400, and other keys of `chat_template_kwargs` are rejected.
+- **Length budget.** `--max-model-len` is the whole context of a sequence (prompt plus output), `--max-output-tokens` caps the output and `--max-num-seqs` caps concurrent sequences. Admission checks `P ≤ input cap`, `G ≤ output cap` and `P + G ≤ L`. An explicit output budget over the cap returns 400; a prompt is never truncated silently. The `lengths` field of `/native/v1/runtime` shows the effective values and where they came from.
+- **Request IDs** come from the monotonic allocator of `RuntimeHandle`. Use `RuntimeHandle::allocate_request_id` when mixing the native and compatible APIs. Encoding and decoding run in bounded preparation and delivery pools, and inherit native admission, backpressure and cancellation on disconnect.
+- **QoS.** The compatible API uses the default QoS, which has no deadline.
 
-## 19.3 工具调用
+## 19.3 Tool calls
 
-**历史。** assistant 消息的 `tool_calls[].function.arguments` 是原始 JSON 文本；`tool` 消息必须用 `tool_call_id` 关联同一段历史中更早的调用，id 重复、关联不存在或字段放错 role 返回 400。assistant 消息可以回传上一轮的 `reasoning_content`，它按模板的 reasoning 槽位渲染，让模型保有自己的推理，也让 prompt 与上一轮实际生成的 token 一致（前缀缓存因此能接上）。
+**History.** `tool_calls[].function.arguments` in an assistant message is raw JSON text. A `tool` message must use `tool_call_id` to name an earlier call in the same history. Duplicate IDs, unknown references and fields on the wrong role return 400. An assistant message may return the `reasoning_content` of the previous turn. It is rendered in the template's reasoning slot, so the model keeps its own reasoning and the prompt matches the tokens that were generated, which lets the prefix cache continue.
 
-**方言。** 模型输出按模板绑定的方言解析：JSON 方言（`<tool_call>{"name":…,"arguments":{…}}</tool_call>`）与 function-parameter 方言（`<tool_call><function=F><parameter=K>v</parameter></function></tool_call>`）。模板没有受支持方言时，带工具的 `auto` 请求在准入前返回 501。解析规则：
+**Dialects.** Model output is parsed in the dialect bound to the template: JSON (`<tool_call>{"name":…,"arguments":{…}}</tool_call>`) or function-parameter (`<tool_call><function=F><parameter=K>v</parameter></function></tool_call>`). If the template has no supported dialect, an `auto` request with tools returns 501 before admission. Parsing rules:
 
-- 不回填参数值：未闭合的块被扣留，未声明的名称留在 `content` 中作为文本。function 方言缺失 `</function>` 时保留已完成的参数、丢弃未闭合的参数，发布的参数始终是合法 JSON。
-- 正常停止时仍有未闭合的块：完整返回报 503，SSE 发布错误。引擎因长度上限停止时 `finish_reason` 仍为 `length`，即使已产生完整调用，调用方应只在终末原因为 `tool_calls` 时执行。
-- 调用 id 是 UUIDv7（`call_<uuid>`），流式与完整返回一致，跨重启不会撞上旧 id。
+- Argument values are never filled in. An unclosed block is withheld, and an undeclared name stays in `content` as text. When the function dialect lacks `</function>`, completed parameters are kept and the unclosed one is dropped, so published arguments are always valid JSON.
+- If a block is still open at a normal stop, a complete response returns 503 and SSE publishes an error. If the engine stopped at the length limit, `finish_reason` stays `length` even when complete calls were produced. Callers should execute calls only when the final reason is `tool_calls`.
+- Call IDs are UUIDv7 (`call_<uuid>`), identical in streaming and complete responses, and do not collide with older IDs after a restart.
 
-**严格约束。** `strict: true`、`tool_choice: "required"`、指定 function 或 `parallel_tool_calls: false` 时，在 CPU 准备池中编译 llguidance grammar，逐 token 在采样前屏蔽非法候选；top-k / top-p / min-p 在合法集合上计算。
+**Strict constraints.** With `strict: true`, `tool_choice: "required"`, a named function or `parallel_tool_calls: false`, the CPU preparation pool compiles an llguidance grammar, and invalid candidates are masked before each token is sampled. Top-k, top-p and min-p are computed over the valid set.
 
-- 支持的 schema：object、array、string、number、integer、boolean、null、nullable 类型数组、enum、嵌套 anyOf；严格 object 必须 `additionalProperties: false` 并在 `required` 中列出全部属性。`$ref`、`$defs`、pattern、数值 / 长度边界等返回 501，不会被忽略。
-- 资源上限：工具声明合计 64 KiB、schema 深度 16、每个 schema 256 个节点、每请求 32 MiB 主机信用、受约束输出 4096 字节；共享缓存最多 4 个已编译 grammar，每个请求独立 matcher。
-- 需要 byte-level decoder、模板中的受支持方言与 tokenizer 的特殊 EOS。与推测解码组合、活动 matcher 的 checkpoint / replay 都显式拒绝。严格模式保证格式，不保证参数语义或工具选择正确。
+- Supported schemas: object, array, string, number, integer, boolean, null, nullable type arrays, enum and nested anyOf. A strict object must set `additionalProperties: false` and list every property in `required`. `$ref`, `$defs`, patterns, numeric and length bounds and others return 501 and are never ignored.
+- Resource limits: 64 KiB of tool declarations in total, schema depth 16, 256 nodes per schema, 32 MiB of host credit per request and 4096 bytes of constrained output. The shared cache holds up to 4 compiled grammars, and each request has its own matcher.
+- Needs a byte-level decoder, a supported dialect in the template and the tokenizer's special EOS. Combining it with speculative decoding, and checkpointing or replaying an active matcher, are refused explicitly. Strict mode guarantees the format, not that the arguments make sense or that the right tool was chosen.
 
-## 19.4 流式
+## 19.4 Streaming
 
-- Chat / Completions：`data:` JSON chunk，以 `data: [DONE]` 结束；`stream_options.include_usage` 在终末 chunk 后追加 usage chunk。
-- Responses：typed SSE，每个事件带同名 `event:` 行与递增 `sequence_number`，没有 `[DONE]`；失败时先发 `error` 再发 `response.failed`。
-- 已发布的 id、index 与参数前缀不会回写。JSON 方言在名称确定后直接追加已扫描的参数字节；function 方言在每个参数闭合时追加对应 JSON 字段。content、reasoning 与每个调用的 arguments 分别拼接后与完整返回相同；usage 按引擎提交的 token 计数。
-- thinking 的取值依次来自请求的 `enable_thinking`、模型 profile、聊天模板。前两者都没有指定时不向模板传这个变量，由模板自己的默认决定；回复中的 reasoning 仍会与 content 分开。
-- 文本流式要求 byte-level decoder，否则分段解码与整体解码不一致，这类包请求 `stream=true` 返回 501。
+- Chat and Completions send `data:` JSON chunks and end with `data: [DONE]`. `stream_options.include_usage` adds a usage chunk after the final one.
+- Responses sends typed SSE: each event has an `event:` line with its name and an increasing `sequence_number`, and there is no `[DONE]`. A failure sends `error`, then `response.failed`.
+- Published IDs, indexes and argument prefixes are never rewritten. Once the name is certain, the JSON dialect appends the argument bytes scanned so far; the function dialect appends a JSON field as each parameter closes. Joining the pieces of content, of reasoning and of each call's arguments gives exactly the complete response. Usage counts the tokens the engine committed.
+- Thinking is taken from the request's `enable_thinking`, then the model profile, then the chat template. If neither of the first two sets it, the variable is not passed and the template's own default applies. Reasoning in the reply is separated from content either way.
+- Streaming text needs a byte-level decoder; otherwise decoding in pieces would differ from decoding the whole. Packages without one return 501 for `stream=true`.
 
-## 19.5 Responses 子集
+## 19.5 Responses subset
 
-与 Chat 共用准入、模板编码、生成约束与输出解析。支持 `input`（字符串或 message / function_call / function_call_output / reasoning item）、`instructions`（字符串）、`max_output_tokens`、`temperature`、`top_p`、`tools`（function）、`tool_choice`、`parallel_tool_calls`、`reasoning.effort`（`none` / `minimal` 关闭 thinking）、`metadata`、`store`、`previous_response_id`、`background`。
+Responses shares admission, template encoding, generation constraints and output parsing with Chat. It supports `input` (a string, or message, function_call, function_call_output and reasoning items), `instructions` (a string), `max_output_tokens`, `temperature`, `top_p`, `tools` (functions), `tool_choice`, `parallel_tool_calls`, `reasoning.effort` (`none` and `minimal` turn thinking off), `metadata`, `store`, `previous_response_id` and `background`.
 
-- message part 支持 `input_text`、`output_text`、`text` 与 `input_image`；文件、音频、视频与 `file_id` 返回 501。
-- reasoning item 中的 `reasoning_text` 并入随后的 assistant 轮；`summary` 与 `encrypted_content` 接受但不进入 prompt。
-- 输出按 reasoning、message、function_call 的顺序发布；item id 以响应 id 为 namespace（`msg_resp_<uuid>_<index>` 等），跨重启不冲突。
-- `usage.output_tokens_details.reasoning_tokens` 恒为 0（reasoning 已计入 `output_tokens`）。
-- `background=true` 与 `stream=true` 同时出现返回 501。
-- `user`、`safety_identifier`、`prompt_cache_key` 等字段校验后接受，不改变行为；`conversation`、非空 `include`、`prompt`、`max_tool_calls` 等返回 501。
+- Message parts may be `input_text`, `output_text`, `text` or `input_image`. Files, audio, video and `file_id` return 501.
+- `reasoning_text` in a reasoning item joins the assistant turn that follows. `summary` and `encrypted_content` are accepted but do not enter the prompt.
+- Output is published in the order reasoning, message, function_call. Item IDs are namespaced by the response ID (for example `msg_resp_<uuid>_<index>`) and do not collide after a restart.
+- `usage.output_tokens_details.reasoning_tokens` is always 0; reasoning is already counted in `output_tokens`.
+- `background=true` together with `stream=true` returns 501.
+- Fields such as `user`, `safety_identifier` and `prompt_cache_key` are validated and accepted without changing behavior. `conversation`, a non-empty `include`, `prompt`, `max_tool_calls` and others return 501.
 
-## 19.6 决策
+## 19.6 Decisions
 
-`/v1/decisions` 不需要单独的决策模型或额外 head。每个问题是一次只做 prefill 的读取：共享 `input` 在前，问题与按 A、B、C… 标注的选项在后，prompt 停在回复开始处（thinking 关闭）；读取最后位置的 LM logits，在选项字母上归一化，不生成 token。
+`/v1/decisions` needs no separate decision model and no extra head. Each question is a read that only runs a prefill: the shared `input` comes first, then the question and its options labelled A, B, C and so on, and the prompt stops where the reply would begin, with thinking off. The engine reads the LM logits at the last position, normalizes them over the option letters and generates no token.
 
-| 类型 | 选项 | 返回 |
+| Type | Options | Returns |
 |---|---|---|
-| `predicate` | `false` / `true` | `true` 的概率 |
-| `choice` | 2..26 个值 | 选中值、各值概率、`confidence` |
-| `score` | 2..10 个由低到高的档位 | 按概率加权的档位期望、各档概率、`confidence` |
+| `predicate` | `false` / `true` | Probability of `true` |
+| `choice` | 2 to 26 values | The chosen value, the probability of each and `confidence` |
+| `score` | 2 to 10 levels, low to high | The probability-weighted level, the probability of each and `confidence` |
 
-- **共享前缀只 prefill 一次。** 服务把共享 token 前缀设为请求的 `prefix_boundary`，第一个问题在该处发布快照，其余问题从快照恢复后只 prefill 自己的问题文本；`cached_tokens` 报告恢复的 token 数。快照留在 GPU 前缀缓存中，可被之后的相同前缀复用。
-- `confidence` 是胜出选项在整个词表上的概率，未经校准，阈值要用自己的标注数据确定。
-- 回复前缀必须结束在 token 边界、每个选项字母是独立 token，服务按包内模板实际探测，否则返回 501。图片输入返回 501。
+- **The shared prefix is prefilled once.** The service sets it as the request's `prefix_boundary`. The first question publishes a snapshot there; the others restore it and prefill only their own text. `cached_tokens` reports the tokens restored. The snapshot stays in the GPU prefix cache for later requests with the same prefix.
+- `confidence` is the winning option's probability over the whole vocabulary. It is not calibrated, so choose thresholds with your own labelled data.
+- The reply prefix must end on a token boundary and each option letter must be a token of its own. The service probes this with the package's template and returns 501 otherwise. Image input returns 501.
 
-## 19.7 验收
+## 19.7 Validation
 
-[tools/validation/openai-tools.py](../../tools/validation/openai-tools.py) 用 OpenAI Python SDK 在已启动的服务上验证 `none` / `auto`、参数前缀、usage、流式与完整返回一致及工具结果回传。
+[tools/validation/openai-tools.py](../../tools/validation/openai-tools.py) uses the OpenAI Python SDK against a running service to check `none` and `auto`, argument prefixes, usage, agreement between streaming and complete responses, and returning tool results.

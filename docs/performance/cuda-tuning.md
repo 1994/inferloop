@@ -43,7 +43,7 @@ GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recur
 4. **正确性。** `make test-cuda-hosted`；相关的 ignored GPU 测试先 `cargo test --no-run` 编出二进制，再用 `tools/bench/safe-run.sh --memory-gib 24 <二进制> <过滤> --ignored` 单独运行。
 5. **性能基线。** `tools/bench/fixed-work-serving.py` 分别跑零参数默认与跨引擎对齐的配置，BAAB 交替；用 `--profile` 跑一次，再用 `tools/bench/graph-profile-summary.py` 得到每张图、每类算子的 GPU 时间。
 6. **逐形状对照参照引擎。** 对占比最高的投影形状测参照实现；计时包含激活量化，并在多份权重副本间轮换使总量超过 L2，否则小 M 形状会得出高于显存带宽的错误结论。
-7. **迭代与发布** 按[质量门禁](../engineering/quality-gates.md#263-迭代与发布分级)。
+7. **迭代与发布** 按[质量门禁](../zh/engineering/quality-gates.md#263-迭代与发布分级)。
 8. **复查 28.2 中的常数。**
 
 ## 28.4 新模型检查表

@@ -1,47 +1,49 @@
-# 附录 B 演进方向
+# Appendix B. Roadmap
 
-本附录列出已确定方向、但尚未实现的设计，以及它们与现有结构的关系。实现后移入对应章节。任务状态与排期在 issue 与 PR 中跟踪，不写在这里。
+English | [简体中文](../zh/appendix/roadmap.md)
 
-## 执行与 kernel
+This appendix lists designs whose direction is settled but that are not implemented, and how they fit the existing structure. Once implemented, they move to the chapter that owns them. Status and schedules are tracked in issues and pull requests, not here.
 
-- **AOT 覆盖与可移植目标。** 对稳定形状预编译 kernel，消除运行期 JIT 与冷启动的前端编译；能力判断改为按架构能力而不是架构名匹配，只有单一架构产物的 kernel 补齐多架构制品，让 CUDA 不依赖特定 GPU 验收过的路径。只支持旧 PTX JIT 的驱动环境只接受 SASS。
-- **平台层收敛。** 把两个后端会写出相同语义的部分收进平台层：图回放策略、采样与并发推导；序列的物理状态留在各后端——Metal 的 `StateArena` 按张量持有缓冲，CUDA 的序列持有录制好的图、槽位与压缩 KV，二者共用的是 `SequenceRecord` 与其校验，不是显存布局；`StepPlan` 与任务列表仍是逻辑批，ragged 打包与图档位由后端在执行器内决定；CUDA 的参数改为从 `NodeArgs` 获取，capture 中剩余的手写融合匹配器迁移到 `FusedRun`。每迁一块就删掉后端里的对应实现，不长期并存两份。完成后新增后端（例如 ROCm）只需实现设备原语与 kernel。
-- **图只解释一次。** 加载时把每个节点的决定（省略、被谁覆盖、哪种 lowering、哪个 kernel）算成一份 `LoweredGraph`；录制按它发射，派发审计与能力报告读同一份，不再各自重新匹配算子、重新调用 lowering。它建立在 `GraphWalk`（访问顺序）、算子视图（节点几何）与各算子族的 lowering（选择规则）之上，按捕获模式各存一份，只在加载与重新捕获时计算。
-- **低比特格式的 CUDA 路径。** IQ / Q2_0 / MXFP4 等格式在 CUDA 专家 kernel 中解码原始 block 并乘每专家输出 scale；已有格式的 PTX 指令不变。
-- **块量化 KV。** Q8_0 / Q4_0 KV 编码、K 与 V 分别选择，inspection 报告实际编码。
+## Execution and kernels
 
-## 滑动窗口 KV
+- **Ahead-of-time coverage and portable targets.** Precompile kernels for stable shapes to remove JIT at run time and frontend compilation at cold start. Match capabilities by architecture feature rather than by architecture name, and give kernels that exist for one architecture multi-architecture artifacts, so that CUDA does not depend on a path validated on one GPU. Driver environments that can only JIT older PTX accept SASS only.
+- **Converging the platform layer.** Move what both backends would write with the same meaning into the platform layer: graph replay policy, sampling and the derivation of concurrency. The physical state of a sequence stays in each backend. Metal's `StateArena` holds buffers by tensor, while a CUDA sequence holds captured graphs, slots and compressed KV; what they share is `SequenceRecord` and its validation, not the memory layout. `StepPlan` and the task list remain logical batches, and ragged packing and graph sizes are decided by the backend inside its executor. CUDA will take parameters from `NodeArgs`, and the hand-written fusion matchers left in capture move to `FusedRun`. Each part that moves deletes its backend implementation; two copies do not live side by side. Afterwards a new backend, such as ROCm, only has to implement device primitives and kernels.
+- **Interpreting the graph once.** At load time, compute the decision for every node (omitted, covered by which fusion, which lowering, which kernel) into one `LoweredGraph`. Capture emits from it, and the dispatch audit and capability report read the same copy instead of matching operators and lowering again. It builds on `GraphWalk` (visiting order), operator views (node geometry) and the lowering of each operator family (selection rules), has one copy per capture mode, and is computed only at load and recapture.
+- **Low-bit formats on CUDA.** Decode the raw blocks of IQ, Q2_0, MXFP4 and similar formats in the CUDA expert kernels and multiply by the output scale of each expert. The PTX of existing formats does not change.
+- **Block-quantized KV.** Q8_0 and Q4_0 KV encodings, chosen separately for K and V, with inspection reporting the actual encoding.
 
-按窗口把 attention 层分组，所有组共用一个物理页池：每组 `S` 个层（`S` 为各类层数的最大公约数），物理上只有 `S` 个 KV 平面，一个物理页同一时间只属于一个组。窗口组的页表按逻辑块编号，窗口外的项标为无效并还页。attention kernel 本来只读窗口内的位置，所以数值逐位不变。页计算收进 state 层的 `PageModel`（`pages`、`growth`、`released`），取代各处的 `tokens.div_ceil(block_size)`；只有一组时与现状完全等价。前缀快照与 checkpoint 按组记录块列表。
+## Sliding-window KV
 
-## 会话状态分层与归档
+Group attention layers by window and let all groups share one pool of physical pages. Each group has `S` layers, where `S` is the greatest common divisor of the layer counts, so there are physically only `S` KV planes, and a physical page belongs to one group at a time. The page table of a window group is indexed by logical block; entries outside the window are marked invalid and their pages returned. Attention kernels already read only positions inside the window, so the numbers stay bitwise the same. Page arithmetic moves into `PageModel` in the state layer (`pages`, `growth`, `released`), replacing the scattered `tokens.div_ceil(block_size)`, and with a single group it is exactly equivalent to today. Prefix snapshots and checkpoints record block lists by group.
 
-- **会话保留。** `previous_response_id` 链告诉引擎“这一轮很可能马上续接”，提高该前缀的保留优先级；长时间等待（审批、慢工具）的会话转到主机内存，续接时预取；续接轮次在 scheduler 中按 TTFT 优先。提示由引擎签发并带 owner / index / generation，陈旧的提示被忽略。
-- **快照捕获异步化。** decode 末快照与 prompt 末快照在完成路径上排入捕获，用 fence 保留源页与 recurrent 状态直到拷贝完成，owner 线程不等待设备；整页按引用共享，只把不足一页的尾部与 recurrent 状态拷进快照。
-- **`StateArchive`。** 前缀与会话状态继续下沉到本地盘或远端：manifest 与索引写进记录原语，段数据写进新的大对象原语 `BlobStore`（写一次不可变、按范围读、提交前不可见、crc32c 校验）。读写转移 `IoBuffer` 的所有权——future 被丢弃时 store 持有缓冲直到底层 IO 结束，与“取消不证明完成”的规则一致；缓冲可以包装后端的 pinned 主机内存。恢复还是重算由 scheduler 比较“字节数 ÷ 实测读带宽”与 prefill 成本决定；spill 尽力而为，IO 池满时放弃，不阻塞准入。归档按租户划分命名空间，只有显式声明的公共前缀共享。
+## Tiering and archiving session state
 
-## Agentic 服务
+- **Keeping sessions.** A `previous_response_id` chain tells the engine that this turn is likely to continue soon, which raises the retention priority of its prefix. Sessions that wait for long (for approval or slow tools) move to host memory and are prefetched on continuation, and the scheduler favors TTFT for continued turns. The engine issues these hints with an owner, index and generation, and ignores stale ones.
+- **Asynchronous snapshots.** Snapshots at the end of decode and of the prompt are queued on the completion path. Fences keep the source pages and recurrent state until the copy finishes, and the owner thread does not wait for the device. Full pages are shared by reference; only the tail of less than a page and the recurrent state are copied.
+- **`StateArchive`.** Prefix and session state can move on to local disk or remote storage. Manifests and indexes go into the record primitives, and segment data into a new primitive for large objects, `BlobStore` (written once and immutable, range reads, invisible before commit, crc32c verified). Reads and writes transfer ownership of an `IoBuffer`: if the future is dropped, the store holds the buffer until the underlying IO ends, in line with the rule that cancellation does not prove completion. The buffer can wrap the backend's pinned host memory. The scheduler decides between restoring and recomputing by comparing bytes over measured read bandwidth with the cost of prefill. Spilling is best effort; it is given up when the IO pool is full and never blocks admission. Archives have a namespace for each tenant, and only public prefixes declared as such are shared.
 
-- **服务端循环的单一 SSE 生命周期**：多轮共用一个流，序号由账本统一分配，终态事件在持久化之后发出；后台流式通过存储日志回放，读者先读已落盘的部分再切到内存环。
-- **审批与 Conversations**：有副作用的工具默认需要审批，批准后通过续接恢复，期间状态 parked；`ConversationStore` 与 Responses 同构，建立在记录原语上。
-- **上下文视图。** 长会话不压缩历史，而是为每一轮选择一个持久化的视图：记录无损，视图只决定渲染哪些 item 的原文，被省略的 item 换成机械生成的占位，模型用只读工具 `recall` 取回原文（追加到尾部，不改变前缀）。剪枝按水位批量进行：候选由 decision 在当前会话快照上打分（每个问题只 prefill 几十个 token），打分与按新视图的重算放到工具等待期间，双缓冲切换。视图一旦在位置 p 改变就从 p 重算，不在 KV 上挖洞。是否优于传统摘要压缩必须由质量评测证明。
-- **MCP executor 与记忆检索**，按需另立设计。
+## Agentic serving
 
-## 推测解码
+- **One SSE lifecycle for the server-side loop.** Several turns share one stream, one ledger assigns sequence numbers, and terminal events are sent after they are persisted. A background stream replays from the stored log: a reader first reads what is on disk and then switches to the in-memory ring.
+- **Approvals and Conversations.** Tools with side effects need approval by default. After approval the run resumes by continuation, with its state parked in the meantime. `ConversationStore` has the same structure as Responses and builds on the record primitives.
+- **Context views.** A long session does not compress its history. Each turn chooses a persistent view: the record is lossless, and the view only decides which items are rendered in full. Omitted items become mechanically generated placeholders, and the model can fetch the original with the read-only tool `recall`, which appends to the end and does not change the prefix. Pruning runs in batches at a watermark. Candidates are scored by decisions on the snapshot of the current session (each question prefills only tens of tokens), and scoring and recomputation under the new view happen while waiting for tools, with a double-buffered switch. Once a view changes at position p, everything after p is recomputed; no holes are cut in the KV. Whether this beats ordinary summarization has to be shown by a quality evaluation.
+- **An MCP executor and memory retrieval** will be designed separately when needed.
 
-- DFlash2 / DSpine 的完整资源报价与状态回滚接入公共协议；按请求 / 轮次选择 provider。
-- DSpine2（`Qwen4DSpine2DraftModel`）：共享目标 QSA KV 与 GDN 状态读取、零草稿 KV 环、`QSP-Bridge` 与 `CausalTailCorrector`，接入现有 `DraftStrategy` 与共享状态边界。
-- 树形验证、从上下文复制起草（copy-from-context）、随机采样推测：前提分别是线性验证器稳定、布局与状态能力齐备、能导出实际提议分布。
-- 同轮组合必须优于使用相同回滚策略的最佳单 provider。
-- 普通 decode 的 output-only 与跨轮延迟 flush 会成为持久的序列状态，需要扩展 recipe、导出与前缀恢复契约。
+## Speculative decoding
 
-## 多卡
+- Bring complete resource quotes and state rollback of DFlash2 and DSpine into the common protocol, and choose the provider by request or turn.
+- DSpine2 (`Qwen4DSpine2DraftModel`): read the target's QSA KV and GDN state, keep no draft KV ring, add `QSP-Bridge` and `CausalTailCorrector`, and use the existing `DraftStrategy` and shared-state boundary.
+- Tree verification, drafting by copying from the context and speculation with random sampling require, respectively, a stable linear verifier, complete layout and state capabilities, and access to the actual proposal distribution.
+- A combination within one round must beat the best single provider that uses the same rollback policy.
+- Output-only steps and delayed flushes across rounds in plain decode become persistent sequence state, which needs extended recipes, exports and prefix-restore contracts.
 
-TP 的设备集合通信、分片加载与单 rank 故障隔离在多卡实机上验收；PP 与 PD 分离（复用 `StateManifest` 做状态传输）之后再定。
+## Multiple GPUs
 
-## 服务运维
+Device collectives, sharded loading and isolation of a single failed rank for tensor parallelism will be accepted on real multi-GPU machines. Pipeline parallelism, and separating prefill from decode with `StateManifest` as the state transfer, are decided afterwards.
 
-- OpenAI 接口的请求级 deadline（映射到已有的 `qos.deadline_us`）；资源报价超时改报 429 加 `Retry-After`。
-- 按排队深度预测 TTFT 的早期拒绝；TTFT / TPOT SLO 从“参与排序”升级为强制执行。
-- 引擎隔离后的进程内重建路径，以及排队位置 / ETA 的可见性。
-- 过载 soak 测试：多客户端压满后断言拒绝率与 TTFT 分布。
+## Operations
+
+- Deadlines per request in the OpenAI API, mapped to the existing `qos.deadline_us`, and 429 with `Retry-After` when a resource quote times out.
+- Early rejection based on the TTFT predicted from queue depth, and enforcing TTFT and TPOT SLOs instead of only ordering by them.
+- Rebuilding an isolated engine inside the process, and making queue position and expected wait visible.
+- An overload soak test that saturates the service with many clients and asserts the rejection rate and TTFT distribution.

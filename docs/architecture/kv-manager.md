@@ -48,7 +48,7 @@ PrefixCache<V, M>
 | `pin` / `release` | GPU copy / reader 期间保留；最后一个 fence 与引用归零后可回收 |
 | `inspect` / `check_owners` | 冷路径核对 unique block、refcount、generation、owner 与 cache |
 
-lease 为 `(OwnerId, index, generation)`，跨池、旧 generation 和重复确认都会被拒绝。pool owner 不可 clone，页表使用设备 `u32` index。逻辑增页是批次事务：物理编码失败时回滚新增 lease 与页表；已发布的设备操作保留其 pin 直到 fence。引用计数校验使用固定 marker，append / COW 使用常驻 lease scratch。分配证据范围见 [CPU 性能测量](../engineering/quality-gates.md)。
+lease 为 `(OwnerId, index, generation)`，跨池、旧 generation 和重复确认都会被拒绝。pool owner 不可 clone，页表使用设备 `u32` index。逻辑增页是批次事务：物理编码失败时回滚新增 lease 与页表；已发布的设备操作保留其 pin 直到 fence。引用计数校验使用固定 marker，append / COW 使用常驻 lease scratch。分配证据范围见 [CPU 性能测量](../zh/engineering/quality-gates.md)。
 
 ## StateRecipe 与预算
 
@@ -84,4 +84,4 @@ CUDA 设备前缀快照（递归状态与未分页的部分）的热预算是状
 
 quiescent checkpoint 冷读回实际状态并记录共享页关联；恢复时先校验身份、shape、有限值、容量、generation 与 payload 一致性，再创建新池，同一共享页只分配一次。失败保留现有状态；prefix cache 与 debug history 不作为恢复缓存。
 
-分层 offload（主机内存、本地盘）、异构状态组与远程 PD 传输的方向见[演进方向](../appendix/roadmap.md)。
+分层 offload（主机内存、本地盘）、异构状态组与远程 PD 传输的方向见[演进方向](../zh/appendix/roadmap.md)。

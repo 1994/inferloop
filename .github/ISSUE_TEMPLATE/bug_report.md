@@ -1,29 +1,30 @@
 ---
-name: Bug 报告
-about: 报告可复现的错误行为
+name: Bug report
+about: Report incorrect behavior that can be reproduced
 title: ''
 labels: bug
 assignees: ''
 ---
 
-## 环境
+## Environment
 
-- 操作系统与架构：
-- Rust 版本（`rustc --version`）：
-- 后端与硬件（`infer doctor` 输出）：
+- inferloop version (`infer --version`) or commit:
+- Operating system and architecture:
+- Backend and hardware (output of `infer diagnose`):
+- Rust version, if built from source (`rustc --version`):
 
-## 复现
+## Steps to reproduce
 
-执行的完整命令：
+Complete command:
 
-最小输入或样例包：
+Model and precision, and the smallest input or sample package:
 
-## 预期行为
+## Expected behavior
 
-## 实际行为
+## Actual behavior
 
-<!-- 贴出错误输出或日志；请先移除凭证和私有内容。 -->
+<!-- Paste the error output or log. Remove credentials and private content first. -->
 
-## 补充信息
+## Additional information
 
-<!-- 是否可稳定复现、最近一次正常工作的提交、相关 Issue 等。 -->
+<!-- Does it happen every time? Last version or commit that worked, related issues and so on. -->

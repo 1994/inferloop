@@ -1,33 +1,35 @@
-# 第 24 章 构建与打包
+# 24. Build and packaging
 
-平台契约统一在 [`tools/build/src/plan/mod.rs`](../../tools/build/src/plan/mod.rs) 与根目录 [`build.rs`](../../build.rs)。CLI 的 Cargo manifest 将 `build.rs` 注册为 build script；本机构建工具 `infer-build` 直接在 Rust 中复用同一份 `Plan`，打包入口 `tools/package/package.py` 则将 `build.rs` 编译为宿主机工具获取同一份计划。不存在另一份 Python 平台矩阵。
+English | [简体中文](../zh/engineering/build-and-packaging.md)
 
-`build.rs` 负责目标平台、glibc 参数、生产 feature 组合、macOS SDK 前置条件和 `OUT_DIR/infer-build.json`。它不递归启动 Cargo，也不在二进制链接前制作归档。Makefile 只传参数；`tools/package/package.py` 负责调用目标构建命令、核对 Cargo 回传的构建契约、组装归档和验证产物。
+The platform contract lives in [`tools/build/src/plan/mod.rs`](../../tools/build/src/plan/mod.rs) and the root [`build.rs`](../../build.rs). The CLI's Cargo manifest registers `build.rs` as its build script. The local build tool `infer-build` reuses the same `Plan` directly in Rust, and the packaging entry point `tools/package/package.py` compiles `build.rs` into a host tool to obtain the same plan. There is no second platform matrix in Python.
 
-## 工具与目标
+`build.rs` is responsible for the target platform, the glibc parameter, the production feature set, the macOS SDK precondition and `OUT_DIR/infer-build.json`. It does not start Cargo recursively or make an archive before the binary is linked. The Makefile only passes parameters. `tools/package/package.py` runs the build command for the target, checks the build contract that Cargo reports back, assembles the archive and verifies the result.
+
+## Tools and targets
 
 ```sh
-make setup-build                     # 安装 Makefile 固定版本的 cargo-zigbuild；检查 Zig
+make setup-build                     # install the cargo-zigbuild version fixed in the Makefile; check Zig
 rustup target add aarch64-unknown-linux-gnu
-# macOS 交叉目标：
+# macOS cross targets:
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ```
 
-需要仓库指定的 Rust、Python 3.12+、Git 和 Zig。`setup-build` 不替换系统 Zig；可通过 `CARGO_ZIGBUILD_ZIG_PATH` 选择已有版本。依赖和 ABI 机制见 [cargo-zigbuild 官方说明](https://github.com/rust-cross/cargo-zigbuild)。
+Needs the repository's Rust version, Python 3.12 or newer, Git and Zig. `setup-build` does not replace the system's Zig; `CARGO_ZIGBUILD_ZIG_PATH` selects an installed version. For dependencies and ABI handling, see the [cargo-zigbuild documentation](https://github.com/rust-cross/cargo-zigbuild).
 
-| TARGET | 平台 | 生产 feature |
+| TARGET | Platform | Production features |
 |---|---|---|
 | `x86_64-unknown-linux-gnu[.<glibc>]` | Linux x86_64 / CUDA | `--no-default-features --features cuda` |
-| `aarch64-unknown-linux-gnu[.<glibc>]` | Linux AArch64 / CUDA | 同上 |
-| `x86_64-pc-windows-msvc` | Windows x86_64 / CUDA | 同上 |
+| `aarch64-unknown-linux-gnu[.<glibc>]` | Linux AArch64 / CUDA | same |
+| `x86_64-pc-windows-msvc` | Windows x86_64 / CUDA | same |
 | `x86_64-apple-darwin` | macOS Intel / Metal | `--no-default-features` |
-| `aarch64-apple-darwin` | macOS Apple Silicon / Metal | 同上 |
+| `aarch64-apple-darwin` | macOS Apple silicon / Metal | same |
 
-Windows 包只能在 Windows 上用 MSVC 构建，不经过 Zig：直接运行 `python tools/package/package.py package`，不需要 Make。环境要求见[构建与运行](../getting-started.md#windows)。GNU ABI、ARM64 与从其他系统交叉构建都在启动 Cargo 前报错。
+A Windows package can be built only on Windows, with MSVC and without Zig: run `python tools/package/package.py package`; Make is not needed. [Build and run](../getting-started.md#windows-preview) lists the requirements. The GNU ABI, ARM64 and cross-building from another system fail before Cargo starts.
 
-省略 `TARGET` 使用 Rust host；显式指定时**允许跨 OS/架构**。平台别名和 target 冲突时失败，不修改 target 迁就宿主机。Linux 默认 glibc 请求基线为 2.28，可显式选择 2.17 / 2.28 / 2.31 / 2.34 / 2.35 / 2.36 / 2.39 / 2.41；不接受未知版本，避免 Zig 静默回退。musl、universal2 暂未提供生产打包契约。
+Without `TARGET` the Rust host is used. Naming one **may cross operating systems and architectures**. A platform alias that conflicts with the target is an error; the target is never changed to suit the host. Linux defaults to a glibc baseline of 2.28, and 2.17, 2.28, 2.31, 2.34, 2.35, 2.36, 2.39 and 2.41 can be chosen. Unknown versions are refused, because Zig would fall back silently. There is no production packaging contract for musl or universal2.
 
-## 一键流程
+## Packaging in one step
 
 ```sh
 make package
@@ -36,59 +38,76 @@ make package-linux-cuda TARGET=aarch64-unknown-linux-gnu.2.28
 SDKROOT=/path/to/MacOSX.sdk make package-macos-metal TARGET=aarch64-apple-darwin
 make package-macos-metal TARGET=x86_64-apple-darwin
 
-# 单独执行阶段；同样支持 TARGET
+# One stage at a time; TARGET works here too
 make build TARGET=aarch64-unknown-linux-gnu
 make test-package TARGET=aarch64-unknown-linux-gnu
 ```
 
-流程：契约/SDK 预检 → 目标检查 → release 编译 → ELF/Mach-O/PE 架构核对 → 归档 → 解压完整性校验 → 本地产物目录。
+The stages are: preflight of the contract and SDK, target checks, release build, check of the ELF, Mach-O or PE architecture, archive, integrity check of the unpacked archive, and the local output directory.
 
-宿主套件（布局、策略、格式、Clippy 与工作区测试）由 CI 的 Rust 与 tools job 负责，`make package` 不重复执行。`make test-package` 是打包流程的显式宿主套件入口；仓库自身的测试入口是 `make test`。
+The host suites (layout, policy, formatting, Clippy and workspace tests) belong to the Rust and tools jobs in CI, and `make package` does not repeat them. `make test-package` runs them explicitly for packaging, and `make test` is the repository's own test entry point.
 
-- target 等于 host 时：启动解压后的 CLI `--version` / `--help`。
-- 交叉 target：用目标构建命令**编译目标 CLI 测试，但不运行**；归档后验证文件摘要和实际机器码架构，不尝试在宿主机执行异构程序。manifest 明确记录 `cross-cli-tests-compiled-not-executed`、`smoke_executed: false`，以及这份包
-依赖的 `source_checks`（`make check-rust`/`make check-tools`）与 `commit`/`dirty`。
-- 在目标机器上再运行 `verify-package` 即可执行启动检查。GPU 推理需要下面的独立 `accept`。
+- If the target is the host, the unpacked CLI is started with `--version` and `--help`.
+- For a cross target, the CLI tests are **compiled for the target but not run**. File digests and the actual machine architecture are verified after archiving, and no foreign program is started on the host. The manifest records `cross-cli-tests-compiled-not-executed`, `smoke_executed: false`, the `source_checks` this package relies on (`make check-rust`, `make check-tools`), and `commit` and `dirty`.
+- Run `verify-package` again on the target machine for the startup check. GPU inference needs the separate `accept` step below.
 
-`CARGO_TARGET_DIR`、`CARGO_BUILD_JOBS` 和 CUDA 工具链变量仍有效；工具从 Cargo JSON artifact 读取真实二进制路径，不猜测输出目录。显式保留 `--target`，不注入 `target-cpu=native`。macOS 主机构建 Apple Silicon 或 Intel macOS 目标时使用 `cargo build` 和 Apple 链接器，避免 Zig 对依赖动态库导出符号参数的处理错误；其他目标继续使用 `cargo zigbuild`，保留 Linux glibc 基线。
+`CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS` and the CUDA toolchain variables still apply. The tool reads the real binary path from Cargo's JSON artifacts instead of guessing the output directory. `--target` is always explicit, and `target-cpu=native` is never injected. Building an Apple silicon or Intel macOS target on macOS uses `cargo build` and Apple's linker, which avoids Zig mishandling the symbol-export options of a dependent dynamic library. Other targets use `cargo zigbuild` and keep the Linux glibc baseline.
 
-## 本机开发构建
+## Local development builds
 
-`make local-build`、`make build`、`make check-env` 与 `make check-hopper` 由 [`infer-build`](../../tools/build/Cargo.toml) 直接执行，与 `build.rs` 共享同一份 [`Plan`](../../tools/build/src/plan/mod.rs)，因此本机构建与同 target 的包在 target、backend 与 features 上一致。默认 `local-build` 构建多架构 release fatbin；传入 `CUDA_ARCH=native`（经 `nvidia-smi` 探测本机 SM）或 `CUDA_ARCH=sm_90a`（或 `90` / `9.0`）会切换为单架构 `dev` 预设以显著缩短本机编译时间。Linux CUDA fatbin 编译需要 CUDA Toolkit 12.4+、CMake 3.20+、Ninja（或 Make 自动回退）、宿主 C++ 编译器（`nvcc` 不兼容默认 `g++` 时自动探测 `g++-13`/`g++-12`/`clang++`，或显式设置 `CUDAHOSTCXX`）与 Python 3（CUDA 13.2+ 仅用于 Blackwell 完整支持与可选 `cuda-tile`）；`make check-env` 会逐项检查这些依赖。非标准安装路径只需设置 `CUDA_HOME=/path/to/cuda`，`infer-build`、`build.rs` 与 `CMakeLists.txt` 会同步查找 `include/` 和 `targets/*/include/`。直接调用 Cargo 也可设置 `INFER_CUDA_ARCH=native`（或 `sm_90a`）跳过全架构构建；需要固定 glibc 基线或 Linux `x86_64`→`aarch64` 交叉构建时，使用 `make build TARGET=x86_64-unknown-linux-gnu.2.28 CUDA_ARCH=sm_90a`（或 `aarch64-unknown-linux-gnu.2.28`），由 `cargo-zigbuild` 负责 Rust/C 主机代码与 glibc 链接，宿主 `nvcc` 负责架构无关的 `.fatbin` 编译。环境探测见[构建与运行](../getting-started.md#21-构建)。
+[`infer-build`](../../tools/build/Cargo.toml) runs `make local-build`, `make build`, `make check-env` and `make check-hopper` directly and shares one [`Plan`](../../tools/build/src/plan/mod.rs) with `build.rs`. A local build therefore has the same target, backend and features as the package for that target.
 
-## CUDA 与 Metal 的边界
+- `local-build` builds the multi-architecture release fatbins by default. `CUDA_ARCH=native`, which asks `nvidia-smi` for the local SM version, or `CUDA_ARCH=sm_90a` (also `90` or `9.0`) switches to a single-architecture `dev` preset that compiles much faster.
+- Compiling the Linux CUDA fatbins needs CUDA Toolkit 12.4 or newer, CMake 3.20 or newer, Ninja (or Make, used automatically without it), a host C++ compiler and Python 3. If `nvcc` does not accept the default `g++`, the build looks for `g++-13`, `g++-12` and `clang++`, or takes `CUDAHOSTCXX`. CUDA 13.2 or newer is needed only for full Blackwell support and the optional `cuda-tile` sources. `make check-env` checks each of these.
+- For a toolkit in an unusual place, set `CUDA_HOME=/path/to/cuda`. `infer-build`, `build.rs` and `CMakeLists.txt` all look for `include/` and `targets/*/include/` below it.
+- Plain Cargo can skip the full set of architectures with `INFER_CUDA_ARCH=native` or `sm_90a`.
+- For a fixed glibc baseline or a cross build from Linux `x86_64` to `aarch64`, use `make build TARGET=x86_64-unknown-linux-gnu.2.28 CUDA_ARCH=sm_90a` or `aarch64-unknown-linux-gnu.2.28`. `cargo-zigbuild` compiles and links the Rust and C host code against glibc, and the host `nvcc` compiles the `.fatbin` files, which do not depend on the CPU architecture.
 
-Zig 提供 C/C++ 交叉编译和链接，不提供 NVIDIA 或 Apple SDK。CUDA build 仍需可用的 CUDA Toolkit；必要时以 `CUDA_TOOLKIT_TARGET_DIR` 选择目标 Toolkit 的 `targets/` 子树。运行设备需要驱动与 cuBLAS 动态库：从 CUDA Toolkit 目录或启动时激活的 Python 环境（`pip install nvidia-cublas`，仅支持 CUDA 12 的驱动用 `nvidia-cublas-cu12`）自动查找。缺少 cuBLAS 时聊天模型改用自带 kernel，速度较慢；图像、视频与音频编码器、嵌入模型和语音输出没有自带的矩阵乘 kernel，加载会明确报错。nvJPEG 可选，缺少时在 CPU 上解码 JPEG。具体设置见 [CUDA 后端说明](../../crates/backend/cuda/README.md)。不把构建机的 CUDA 动态库复制进包。
+[Build and run](../getting-started.md#21-build) describes how the environment is detected.
 
-从非 macOS 主机构建 Metal，必须设置有效的 `SDKROOT`，其中需有 Metal/Foundation frameworks；缺少 SDK 会在启动 Cargo 前明确失败。macOS 主机可使用 Xcode Command Line Tools 自动发现 SDK。SDK 链接成功也不等于已经在目标 GPU 完成验收。
+## What the SDKs and drivers must provide
 
-## 产物与验证
+Zig supplies cross-compiling and linking for C and C++, not the NVIDIA or Apple SDKs.
 
-默认输出 `artifacts/packages/infer-<version>-<zig-target>-<backend>/`，包含 `.tar.gz`、`SHA256SUMS` 与外部 `manifest.json`。包内包含 `bin/infer`（Windows 为 `bin/infer.exe`）、独立运行说明、LICENSE、第三方声明、Cargo.lock 和 manifest；CUDA 包另在 `licenses/` 附上编入 kernel 的各第三方库许可证。
+**CUDA.** A build needs a CUDA Toolkit; if necessary, `CUDA_TOOLKIT_TARGET_DIR` selects the target toolkit's `targets/` subtree. Running needs a driver and the cuBLAS dynamic library.
 
-manifest schema 2 合并 `build.rs` 生成的 target/arch/backend/features/ABI 请求，附加宿主信息、Rust/Zig/cargo-zigbuild 版本、Git commit/dirty 状态、文件摘要和实际验证范围。target 字段来自 Cargo 目标，不使用宿主 `platform.machine()` 冒充目标架构。
+- The driver must support the CUDA version the kernels were compiled with. Published packages use CUDA 13.2. For an older driver, build from source with a matching toolkit.
+- cuBLAS is found in the CUDA Toolkit directory or in the Python environment that is active at startup (`pip install nvidia-cublas`, or `nvidia-cublas-cu12` for a source build on a driver that supports only CUDA 12).
+- Without cuBLAS, chat models use built-in kernels and run slower. Image, video and audio encoders, embedding models and speech output have no built-in matrix-multiply kernel, and loading them reports an explicit error.
+- nvJPEG is optional; without it JPEGs are decoded on the CPU.
+- The build machine's CUDA libraries are never copied into a package. See the [CUDA backend README](../../crates/backend/cuda/README.md) *(Chinese)* for settings.
 
-已有同名产物拒绝覆盖；用新的 `DIST_DIR` 保存再次构建。临时文件失败即清理，成功后原子移动产物目录。不会上传到外部服务。
+**Metal.** Building for Metal on another system needs a valid `SDKROOT` with the Metal and Foundation frameworks, and fails before Cargo starts without one. A macOS host finds the SDK through the Xcode Command Line Tools. Linking against the SDK does not mean the target GPU has been validated.
+
+## Output and verification
+
+Output goes to `artifacts/packages/infer-<version>-<zig-target>-<backend>/` and consists of the `.tar.gz`, `SHA256SUMS` and an external `manifest.json`. The archive contains `bin/infer` (`bin/infer.exe` on Windows), its own instructions, LICENSE, the third-party notices, Cargo.lock and the manifest. CUDA archives also carry, in `licenses/`, the license of every third-party library compiled into the kernels.
+
+Manifest schema 2 combines the target, architecture, backend, features and ABI request generated by `build.rs` with host information, the versions of Rust, Zig and cargo-zigbuild, the Git commit and dirty state, file digests and what was actually verified. The target comes from the Cargo target, never from the host's `platform.machine()`.
+
+An existing output of the same name is never overwritten; use a new `DIST_DIR` to keep another build. Temporary files are cleaned up on failure, and a successful output directory is moved into place atomically. Nothing is uploaded.
 
 ```sh
 make verify-package PACKAGE_FILE=/path/to/infer-....tar.gz
 sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
-校验器拒绝路径穿越、链接、重名文件、遗漏文件、摘要不符和实际架构错误。同 target 上的启动验证在仓库外进行。校验和不是发行者签名；只对可信包运行启动验证。
+The verifier refuses path traversal, links, duplicate names, missing files, digest mismatches and a wrong machine architecture. The startup check for the same target runs outside the repository. A checksum is not a publisher's signature; run the startup check only on packages you trust.
 
-在**目标机器**上以包内二进制做 GPU golden 验收：
+On the **target machine**, validate GPU results against a golden file with the packaged binary:
 
 ```sh
 make accept PACKAGE_FILE=/path/to/infer-....tar.gz \
   MODEL=/path/to/model GOLDEN=/path/to/golden.json
 ```
 
-异构宿主、缺失模型/golden、设备不支持均报错。Linux CUDA 继续通过 `safe-run.sh` 的内存和互斥保护运行，需要 systemd user session；Metal 与 Windows 直接运行，没有这层保护。打包不自动修改 `gpu_inference_accepted: false`，不把未执行的检查写成通过。完整 Rust 门禁与 attention 性能仍分别执行 `make check-rust` / `make check-attention`。
+A foreign host, a missing model or golden file and an unsupported device are errors. On Linux, CUDA still runs under the memory limit and mutual exclusion of `safe-run.sh`, which needs a systemd user session. Metal and Windows run directly, without that protection. Packaging does not change `gpu_inference_accepted: false`, and a check that did not run is never reported as passed. The full Rust gate and attention performance remain separate: `make check-rust` and `make check-attention`.
 
-## GitHub CI
+## CI and releases
 
-- [ci.yml](../../.github/workflows/ci.yml) 在 PR、merge queue、版本标签与手动触发时运行 Linux 与 macOS 的 Rust 检查、密钥扫描与 CUDA 头文件门禁，并在 Windows 上用 MSVC 与 `nvcc` 编译 kernel、CUDA 后端和 CLI，运行不需要 GPU 的测试；打包矩阵只在版本标签与手动触发时运行。最终的 `quality-gate` job 汇总全部检查，用作分支保护的必需检查。
-- [security.yml](../../.github/workflows/security.yml) 在依赖变更、每周与手动触发时运行 cargo-deny 与 cargo-audit；[dependency-review.yml](../../.github/workflows/dependency-review.yml) 在 PR 变更依赖清单时拦截已知漏洞。
-- 推送与 workspace 版本一致的标签（`v<version>`）运行完整门禁，通过后创建 GitHub Release 并附上 Linux 与 Windows 的 CUDA 归档、校验和与 manifest；已有同名 Release 不覆盖。Windows 归档以预览发布：在 Windows GPU 上通过 golden 验收前，包内说明与发布说明都须写明 GPU 执行未经验证。macOS 归档只作为 CI 产物上传。README 安装命令里的版本号须与 workspace 版本一致，由 `layout.py` 检查。
-- hosted CI 不证明真实 GPU 的正确性或性能，manifest 保留 `gpu_inference_accepted: false`；设备验收使用 `make accept`、`test-cuda` / `test-metal` 与 attention 门禁。
+- [ci.yml](../../.github/workflows/ci.yml) runs on pull requests, the merge queue, version tags and manual dispatch. It covers the Rust checks on Linux and macOS, secret scanning and the CUDA header gates. On Windows it compiles the kernels, the CUDA backend and the CLI with MSVC and `nvcc` and runs the tests that need no GPU. The package matrix runs only for version tags and manual dispatch. The final `quality-gate` job combines all results and is the check that branch protection requires.
+- [security.yml](../../.github/workflows/security.yml) runs cargo-deny and cargo-audit when dependencies change, weekly and on manual dispatch. [dependency-review.yml](../../.github/workflows/dependency-review.yml) blocks known vulnerabilities when a pull request changes a dependency manifest.
+- Pushing a tag equal to the workspace version (`v<version>`) runs the full gates, then creates a GitHub Release with the Linux and Windows CUDA archives, checksums and manifests. An existing Release of that name is never overwritten. macOS archives are uploaded only as CI artifacts.
+- The Windows archive is published as a preview. Until it passes golden acceptance on a Windows GPU, both its own instructions and the release notes must say that GPU execution is unverified.
+- The version in the README's install commands must equal the workspace version; `layout.py` checks it.
+- Hosted CI proves nothing about correctness or performance on a real GPU, so manifests keep `gpu_inference_accepted: false`. Validate devices with `make accept`, `test-cuda` or `test-metal`, and the attention gate.

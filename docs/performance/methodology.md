@@ -1,69 +1,71 @@
-# 第 27 章 性能测量方法
+# 27. Measurement methodology
 
-本章是所有性能对比的共同契约。各模块只补充自己的数值、状态与资源验收，不另定采样规则或门槛。
+English | [简体中文](../zh/performance/methodology.md)
 
-## 27.1 放行原则
+This chapter is the common contract of every performance comparison. A module adds only its own acceptance of numerics, state and resources, and does not set other sampling rules or thresholds.
 
-- **数值不变的优化用逐位证据放行。** GPU 单元测试比较新旧 kernel 的输出字节，端到端运行的 token 摘要完全一致。
-- **数值改变的优化用质量门禁放行。** 精度、累加顺序、批宽导致的数值差异，必须通过 27.6 的配对正确率非劣检验。
-- **性能结论只来自同机、新进程、交替顺序的测量。** profile 运行会扰动计时，只用来定位瓶颈；单算子提速不是服务收益。
-- **报告逐场景。** 总体加速不能掩盖某个负载变慢或并发下降；有意的取舍要量化代价并说明受影响的负载。无法测量时报告风险与缺失的证据，而不是声称没有回退。
+## 27.1 Release principles
 
-## 27.2 构建与配置对齐
+- **An optimization that does not change numerics is released on bitwise evidence.** GPU unit tests compare the output bytes of the old and new kernels, and the token digests of end-to-end runs are identical.
+- **An optimization that changes numerics is released through the quality gate.** Differences caused by precision, accumulation order or batch width must pass the paired non-inferiority test in 27.6.
+- **Performance conclusions come only from fresh processes on one machine in alternating order.** A profiling run disturbs the timing and serves only to locate bottlenecks. A faster operator is not a faster service.
+- **Reports are per scenario.** An overall speedup may not hide a slower workload or lower concurrency. An intended trade-off quantifies its cost and names the workloads affected. If something cannot be measured, report the risk and the missing evidence rather than claim that nothing regressed.
 
-正式测试、性能对比与设备验收一律使用 release，并保存构建命令、源码版本、features、target、编译器、实际 profile 设置与二进制哈希。profiler 与同步调试运行单独保存。
+## 27.2 Aligning builds and configurations
 
-跨引擎（例如 vLLM）对照要求实际工作量、质量条件与资源约束等价，而不是复制对方的 CLI 字段：
+Formal tests, comparisons and device acceptance always use release builds, and keep the build command, source version, features, target, compiler, actual profile settings and binary hash. Runs with a profiler or synchronous debugging are kept apart.
 
-| 对齐项 | 要求 |
+A comparison with another engine, such as vLLM, needs equivalent work, quality conditions and resource limits, not a copy of the other engine's command-line options:
+
+| Aligned | Requirement |
 |---|---|
-| 模型与数值 | 同一制品与 revision；明确权重处理、计算 / 累加与 KV / 状态精度 |
-| 请求 | 同一 token 输入、输出策略、采样参数、seed、停止条件、并发与到达模式 |
-| 推测 | 普通 decode 两边都关闭；推测对照使用相同方法、深度与草稿制品，并核实实际启用 |
-| 调度与容量 | 上下文上限、最大序列数、每步 token 预算；记录实际图宽度与驻留容量 |
-| 缓存与资源 | cache 开关、冷 / 热准备、显存字节上限；核实实际复用与重算量 |
+| Model and numerics | The same artifact and revision; explicit weight handling, compute and accumulation precision, and KV and state precision |
+| Requests | The same input tokens, output policy, sampling parameters, seed, stop conditions, concurrency and arrival pattern |
+| Speculation | Off on both sides for plain decode. Comparisons with speculation use the same method, depth and draft artifact, and verify that it was active |
+| Scheduling and capacity | Context limit, maximum sequences and tokens per step; the actual graph width and resident capacity are recorded |
+| Cache and resources | Cache setting, cold or warm preparation, memory limit in bytes; the actual reuse and recomputation are verified |
 
-两边的生效配置必须从服务端读回并与清单一致；手填的参数不是生效证明，相同的显存比例也不代表相同的实际资源。改变共同约束（推测深度、token 预算、精度）时建立新 profile，不拿新配置除以旧数字。
+Effective settings on both sides are read back from the server and must match the manifest. Parameters typed by hand do not prove what took effect, and equal memory fractions do not mean equal resources. Changing a shared constraint, such as speculation depth, token budget or precision, creates a new profile; do not divide a new configuration by an old number.
 
-三种对照各有固定身份，结论不能混用：
+Three kinds of comparison have fixed identities, and their conclusions may not be mixed:
 
-| 对照 | 用途 |
+| Comparison | Purpose |
 |---|---|
-| 本引擎改动前后 | 判断本次工作的收益；只改变声明的策略 |
-| 跨引擎计算与调度诊断 | 解释差距在哪里；相同 token 工作量与重算长度 |
-| 跨引擎服务产品 | 判断用户体验与容量；等价的用户接口、质量要求与资源上限 |
+| This engine before and after a change | The gain of this work; only the declared policy changes |
+| Engines compared on compute and scheduling | Where a gap comes from; the same token work and recomputed length |
+| Engines compared as services | User experience and capacity; equivalent interfaces, quality requirements and resource limits |
 
-## 27.3 批组合与输出一致性
+## 27.3 Batch composition and identical output
 
-贪心输出随 decode 批的行数变化：同一请求单独运行与在大批中运行，可能在数百 token 后分叉；同一调度下结果可复现，且与同批其他请求的内容无关。因此“输出与状态逐位一致”只在调度相同时成立：固定单请求，或两边以相同负载得到相同批组合。
+Greedy output depends on the number of rows in the decode batch. The same request may diverge after hundreds of tokens between running alone and running in a large batch. Under the same schedule the result is reproducible and does not depend on the content of the other requests in the batch. "Output and state are bitwise identical" therefore holds only under the same schedule: with a single request, or with the same load on both sides producing the same batches.
 
-## 27.4 计时与统计
+## 27.4 Timing and statistics
 
-- 请求 payload 提前准备；并发组用共同开始屏障并记录实际发出时间。统一定义 TTFT、最后可见 token 时间、完成时间与 group makespan；吞吐按共同窗口的实际总输出计算。
-- 客户端延迟、CPU 阶段与 GPU 周期分别记录；失败、取消、超时、截断或缺失的请求显式报告，不从分母中删除。
-- 冷计算要求 cache 确实关闭并逐请求验证复用为零；热场景先按清单填充缓存。加载、JIT、图捕获与稳态分开报告；改变资源规划的实验同时报告 ready 时间与首次 warmup 时间。
-- 判定结果是 `通过 / 未通过 / 尚不能判定`：区间整体支持阈值才放行，跨门槛为尚不能判定。主指标、允许的取舍与停止规则在运行前固定，不事后改门槛、不挑最快一轮。
+- Payloads are prepared in advance. Concurrent groups start at a common barrier and record when each request was actually sent. TTFT, the time of the last visible token, completion time and group makespan have one definition, and throughput is the total output over the common window.
+- Client latency, CPU phases and GPU cycles are recorded separately. Requests that failed, were cancelled, timed out, were truncated or are missing are reported and never dropped from the denominator.
+- Cold runs need the cache to be off, with zero reuse verified for each request. Warm runs fill the cache from the manifest first. Loading, JIT, graph capture and steady state are reported separately, and an experiment that changes resource planning also reports time to ready and time of the first warmup.
+- A result is pass, fail or undecided. Only an interval that supports the threshold as a whole passes; an interval that crosses it is undecided. The main metric, accepted trade-offs and stopping rule are fixed before the run. Thresholds are not moved afterwards, and the fastest round is not picked.
 
-## 27.5 进程配对合同
+## 27.5 Process pairs
 
-正式候选使用预先冻结的新进程配对，至少五对，实际数量必须与声明一致。默认逐对交替 AB / BA（或用 `measurement.process_pair_orders` 预注册顺序，AB 与 BA 数量差不超过一对），每个进程 run ID 唯一，两边模型、输入输出、到达方式、tuning 与资源上限一致，由 `tools/bench/process-pair-gate.py` 判定。只改变数值路径、要求物理资源不变的候选设置 `measurement.require_identical_resources: true`，同时校验执行几何与物理 KV 容量。
+A formal candidate uses fresh process pairs that were frozen in advance: at least five, and exactly the number declared. By default pairs alternate AB and BA. `measurement.process_pair_orders` can register another order beforehand, in which the counts of AB and BA differ by at most one pair. Every process has a unique run ID, and both sides share the model, input and output, arrival pattern, tuning and resource limits. `tools/bench/process-pair-gate.py` decides. A candidate that changes only numerics and must not change physical resources sets `measurement.require_identical_resources: true`, which also checks execution geometry and physical KV capacity.
 
-方向筛查可以用每臂两个新进程、BAAB 交替、每进程丢弃一组 warmup 后取三组中位数，但这不是正式放行。
+To find the direction of an effect, two fresh processes per arm in BAAB order are enough, each discarding one warmup group and taking the median of three. That is not a formal release.
 
-每次正式运行保存 manifest：身份（源码、构建、二进制哈希、模型制品指纹）、数值与质量条件、硬件与环境（GPU UUID、驱动、工具链、频率与占用）、生效配置、工作量（原始 token 与实际长度）、测量与判定（计时边界、原始样本、配对顺序、区间）。缺少必需信息的对比无效。
+Every formal run keeps a manifest: identity (source, build, binary hash, model fingerprint), numerical and quality conditions, hardware and environment (GPU UUID, driver, toolchain, clocks and utilization), effective settings, work (raw tokens and actual lengths), and measurement and decision (timing boundaries, raw samples, pair order and intervals). A comparison without the required information is invalid.
 
-## 27.6 任务质量非劣检验
+## 27.6 Non-inferiority of task quality
 
-`tools/bench/run-task-quality.py` 用一个服务进程采集固定、已分词任务集的完整输出；`tools/bench/score-task-quality.py` 对照基线评分：
+`tools/bench/run-task-quality.py` collects the complete output of a fixed, pre-tokenized task set from one service process. `tools/bench/score-task-quality.py` scores it against the baseline:
 
-- 从原始文本重新提取答案，校验题目 ID、输入、完成原因、零前缀复用、profile 与模型 / 设备身份；长度截断的样本留在分母。
-- **主判定**：候选减基线的正确率变化，取单侧 Tango score 置信下界，必须不低于 `-margin`。答对变答错与答错变答对都计入，衡量的是正确率是否下降，不要求逐题相同。
-- **题目聚类**：同一源题的多个变体用 Rao–Scott 设计效应放大方差。
-- **变体一致性**：每个变体的点估计不得低于 `-margin`。
-- 提供基线时在 16 / 64 / 256 题的检查点做只拒绝、不提前放行的快速失败（检查点共享错误预算）。
+- Answers are extracted again from the raw text, and question IDs, input, finish reason, zero prefix reuse, profile, model and device identity are verified. Samples cut off by length stay in the denominator.
+- **Main decision.** The change in accuracy, candidate minus baseline: the one-sided lower confidence bound of the Tango score must not be below `-margin`. Both right-to-wrong and wrong-to-right changes count. The question is whether accuracy fell, not whether each answer is the same.
+- **Clusters.** Variants of one source question widen the variance through a Rao–Scott design effect.
+- **Consistency between variants.** The point estimate of each variant must not be below `-margin`.
+- With a baseline, checkpoints at 16, 64 and 256 questions can fail a candidate early but never pass it early. They share one error budget.
 
-非劣界与题量在运行候选前一起确定：`required_tasks(discordance, margin, confidence, power)` 给出所需题量（约 3% 翻转率、单侧 95%、90% 检验力下，2% 的界约需 650 题，1% 的界约需 2,600 题）。同一候选的每次质量运行都要保留，不能反复重跑直到通过。复用基线前重新核对任务集哈希、模型身份、设备与驱动、数值契约与采集设置；改变模型包后重建基线。
+The margin and the number of questions are fixed together before the candidate runs. `required_tasks(discordance, margin, confidence, power)` gives the number needed: with about 3% changed answers, one-sided 95% confidence and 90% power, a 2% margin needs about 650 questions and a 1% margin about 2,600. Every quality run of a candidate is kept; repeating until one passes is not allowed. Before reusing a baseline, check the hash of the task set, the model identity, device and driver, numerical contract and collection settings. Rebuild it when the model package changes.
 
-## 27.7 证据
+## 27.7 Evidence
 
-正式基线的 manifest、输入、原始样本与可复算汇总持久保存在 `benchmarks/`，不可覆盖；运行暂存与 profiler 输出放在 `artifacts/`（不入库）。旧证据不回写新条件，新的共同配置、算法或精度需要新 profile。
+The manifest, input, raw samples and reproducible summary of a formal baseline are kept in `benchmarks/` and are never overwritten. Temporary runs and profiler output go in `artifacts/`, which is not committed. Old evidence is not rewritten for new conditions; a new shared configuration, algorithm or precision needs a new profile.

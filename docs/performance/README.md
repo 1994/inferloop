@@ -1,10 +1,12 @@
-# 第五部分 性能调优
+# Part 6. Performance
 
-| 章 | 内容 |
+English | [简体中文](../zh/performance/README.md)
+
+| Chapter | Content |
 |---|---|
-| [27 性能测量方法](methodology.md) | 放行原则、配置对齐、计时统计、进程配对与任务质量非劣检验 |
-| [28 CUDA 性能与调优](cuda-tuning.md) | 加载期自动调优、推导项、新硬件与新模型检查表、诊断工具 |
-| [29 已验证的结论与否决方案](findings.md) | 瓶颈规律、有效手段、精度路线、容量与启动、否决档案 |
-| [30 版本性能](results.md) | 各类模型的实测数据，与 SGLang、vLLM、llama.cpp 对照 |
+| [27 Measurement methodology](methodology.md) | Release principles, aligned configurations, statistics, process pairs and quality non-inferiority |
+| [28 CUDA performance and tuning](cuda-tuning.md) *(Chinese)* | Autotuning at load, derived values, checklists for new hardware and models, diagnostic tools |
+| [29 Verified findings and rejected approaches](findings.md) *(Chinese)* | Bottleneck patterns, what worked, precision, capacity and startup, and the archive of rejected ideas |
+| [30 Measured results](results.md) | Results by kind of model, against SGLang, vLLM and llama.cpp |
 
-迭代与发布门禁见[质量门禁](../engineering/quality-gates.md#263-迭代与发布分级)，CUDA 的分层与改动入口见 [CUDA 后端](../backends/cuda.md)。新的调优结论在验证后写进第 29 章：写规律与原因，不写运行日志。
+The gates for iteration and release are in [Quality gates](../engineering/quality-gates.md#263-iteration-and-release-levels), and the layers of the CUDA backend in [CUDA backend](../backends/cuda.md) *(Chinese)*. A new tuning conclusion goes into chapter 29 once verified: the pattern and its cause, not a run log.

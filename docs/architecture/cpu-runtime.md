@@ -1,6 +1,6 @@
 # 第 5 章 CPU 控制与资源生命周期
 
-本文说明 GPU 引擎的 CPU 控制、准备、提交与交付契约。具体执行器能力见[后端契约](../backends/overview.md)，计量范围见 [CPU 性能测量](../engineering/quality-gates.md)。
+本文说明 GPU 引擎的 CPU 控制、准备、提交与交付契约。具体执行器能力见[后端契约](../backends/overview.md)，计量范围见 [CPU 性能测量](../zh/engineering/quality-gates.md)。
 
 ## Owner 与线程预算
 
@@ -107,4 +107,4 @@ Metal 的 shared/private storage 遵守 UMA 读写与完成契约，共享地址
 
 owner 有进展时处理有限工作，无工作时根据通知或 deadline park。等待前 arm、重读 wake epoch 与 lane，避免 lost wake。callback 只更新预留的原子状态并唤醒；adaptive poll 与短 spin 有预算，其延迟计入 completion detection。
 
-Linux 在继承的 cpuset 内选择不同物理核，先设置 NUMA 策略再初始化/first touch，并报告实际放置；macOS 只承诺 QoS/affinity hint。部署规则见[运行与运维](../serving/operations.md#cpu-放置与-numa)。
+Linux 在继承的 cpuset 内选择不同物理核，先设置 NUMA 策略再初始化/first touch，并报告实际放置；macOS 只承诺 QoS/affinity hint。部署规则见[运行与运维](../zh/serving/operations.md#235-cpu-放置与-numa)。

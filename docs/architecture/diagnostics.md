@@ -6,7 +6,7 @@
 
 `infer-diagnose` 为 Coding Agent 提供引擎诊断、控制与实验能力，自身不调用外部语言模型。依赖方向为 CLI → Diagnose → Runtime / SPI，核心不反向依赖 Diagnose。
 
-模型生成的工具调用属于文本服务协议，见 [OpenAI 兼容接口](../serving/openai-api.md)；服务端工具循环与会话属于 `infer-agentic`，见 [Agentic 服务层](../serving/agentic.md)。两者都与本节的诊断控制面无关。
+模型生成的工具调用属于文本服务协议，见 [OpenAI 兼容接口](../zh/serving/openai-api.md)；服务端工具循环与会话属于 `infer-agentic`，见 [Agentic 服务层](../serving/agentic.md)。两者都与本节的诊断控制面无关。
 
 ### 分层
 

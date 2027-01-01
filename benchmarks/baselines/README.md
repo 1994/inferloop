@@ -2,7 +2,7 @@
 
 本目录保存 cuTile Rust 投影算子的可复现基线。所有数字只适用于记录的合成形状与同步提交流程，不是模型吞吐，也不是自动回归阈值。
 
-新的正式测试、服务基线与 vLLM 对齐统一按 [性能基线方案](../../docs/performance/methodology.md) 执行。本目录的投影记录保持自己的历史条件，不能补齐缺失的服务矩阵；更早的 debug 样本仅保留为历史证据，不参与正式 release 对比。
+新的正式测试、服务基线与 vLLM 对齐统一按 [性能基线方案](../../docs/zh/performance/methodology.md) 执行。本目录的投影记录保持自己的历史条件，不能补齐缺失的服务矩阵；更早的 debug 样本仅保留为历史证据，不参与正式 release 对比。
 
 已验收的服务基线保存在 [serving/](serving/README.md)，由 [freeze-baseline.py](../../tools/bench/freeze-baseline.py) 写出，并可用 `--verify` 复核哈希。
 

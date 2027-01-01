@@ -78,4 +78,4 @@ pub trait ToolExecutor: Send + Sync {
 - 单元测试在 `crates/service/agentic/tests/`，使用 mock `Upstream` 与 mock `ToolExecutor`；HTTP 测试留在 frontdoor。
 - agent 回放基准 [tools/bench/agent-replay.py](../../tools/bench/agent-replay.py) 回放录制的多轮 trace（mock 工具，固定延迟），报告排队 + prefill、decode、工具等待、前缀复用与重复 prefill 占比。每次改动确认非 agentic 路由（Chat、decisions）不回退。
 
-单一 SSE 生命周期的服务端循环、后台流式回放、会话保留与上下文策略见[演进方向](../appendix/roadmap.md)。
+单一 SSE 生命周期的服务端循环、后台流式回放、会话保留与上下文策略见[演进方向](../zh/appendix/roadmap.md)。

@@ -1,53 +1,55 @@
-# 第 30 章 版本性能
+# 30. Measured results
 
-本章给出 0.1.0 版的实测性能，并与同一台机器上的其他引擎对照，包括落后的场景。数值只对应所列模型、硬件与负载；测量规则见[第 27 章](methodology.md)，各引擎版本、设置与 GGUF 的逐次汇总在 [`benchmarks/releases/0.1.0`](../../benchmarks/releases/0.1.0/README.md)。每次测量样本不多，相差 5% 以内应视为持平。
+English | [简体中文](../zh/performance/results.md)
 
-除非另行说明，两边都是默认参数、贪心采样、流式请求；“/”左边是 inferloop，右边是对照引擎。
+This chapter gives results measured with version 0.1.0, on Linux and macOS, beside other engines on the same machine, including the cases where inferloop is behind. Numbers hold only for the models, hardware and workloads named. [Chapter 27](methodology.md) has the measurement rules, and [`benchmarks/releases/0.1.0`](../../benchmarks/releases/0.1.0/README.md) the versions and settings of each engine and the per-run GGUF aggregates. Each measurement has few samples, so treat differences within 5% as a tie. Nothing has been measured on a Windows GPU.
 
-## 30.1 Safetensors 对话模型（RTX 5090，对照 SGLang）
+Unless stated otherwise, both sides use default settings, greedy sampling and streaming requests. In each cell, inferloop is left of the “/” and the other engine right of it. “—” means not recorded.
 
-约 1.8K token 的 prompt，输出 256 token，无前缀复用；三轮的中位数。NVFP4 模型两边都带 DFlash2 草稿模型。KV 精度按各自默认：27B 上 inferloop 用 4 位、SGLang 用 FP8，35B 两边都是 4 位，2B 两边都是 BF16。
+## 30.1 Safetensors chat models (RTX 5090, against SGLang)
 
-| 模型 | 并发 | tok/s | 每 token ms | 首 token ms |
+Prompts of about 1.8K tokens, 256 output tokens, no prefix reuse; median of three rounds. Both sides use the DFlash2 draft model with the NVFP4 models. KV precision is each engine's default: on 27B, 4-bit in inferloop and FP8 in SGLang; on 35B, 4-bit in both; on 2B, BF16 in both.
+
+| Model | Users | tok/s | ms per token | First token ms |
 |---|---:|---:|---:|---:|
-| Qwen3.5-2B（BF16） | 1 | 563 / 418–451 | 1.64 / — | 36 / — |
-| Qwen3.5-2B（BF16） | 32 | 3856 / 3954–4197 | 6.6 / — | 168 / — |
+| Qwen3.5-2B (BF16) | 1 | 563 / 418 to 451 | 1.64 / — | 36 / — |
+| Qwen3.5-2B (BF16) | 32 | 3856 / 3954 to 4197 | 6.6 / — | 168 / — |
 | Qwen3.8-27B NVFP4 | 1 | 162 / 159 | 5.5 / 5.6 | 190 / 196 |
-| Qwen3.8-27B NVFP4 | 16 | 708 / 496 | 16.6 / — | 1050 / 约 6200 |
+| Qwen3.8-27B NVFP4 | 16 | 708 / 496 | 16.6 / — | 1050 / about 6200 |
 | Qwen4-35B-A3B NVFP4 | 1 | 524 / 419 | 1.6 / 1.9 | 81 / 91 |
 | Qwen4-35B-A3B NVFP4 | 16 | 1554 / 1554 | 7.9 / — | 355 / — |
 
-2B 在 32 路并发下比 SGLang 慢约 2%–8%。27B 在 16 路并发下三轮为 563、708、734 tok/s，波动明显大于其他行。
+On 2B with 32 users, inferloop is about 2% to 8% slower than SGLang. The three rounds of 27B with 16 users were 563, 708 and 734 tok/s, which varies much more than the other rows.
 
-## 30.2 多轮长对话（RTX 5090，对照 SGLang）
+## 30.2 Long chats of several turns (RTX 5090, against SGLang)
 
-约 2.5 万 token 的文章问答，开启思考与前缀缓存，用模型推荐的采样参数；KV 精度同上，因此 27B 在 inferloop 上能驻留更多 token。
+Questions about articles of about 25K tokens, with thinking and the prefix cache on and the model's recommended sampling. KV precision is as above, so inferloop can keep more tokens resident on 27B.
 
-| 模型 | 用户 | 首轮首 token ms | 后续轮首 token ms | 每 token ms | 答对 |
+| Model | Users | First token, first turn ms | First token, later turns ms | ms per token | Correct |
 |---|---:|---:|---:|---:|---:|
 | 27B NVFP4 | 1 | 3093 / 2920 | 118 / 109 | 7.3 / 7.6 | 18 / 20 |
 | 27B NVFP4 | 4 | 7646 | 244 | 8.0 | 20 / 20 |
 | 35B-A3B NVFP4 | 1 | 1310 | 70 | 3.2 | 18 / 20 |
 | 35B-A3B NVFP4 | 4 | 3234 | 101 | 4.6 | 20 / 20 |
 
-“答对”一列是 inferloop 答对的题数与总题数，只有一个数的格子只列 inferloop。四个用户时，该显存下的 SGLang 一次只接纳一个对话，其余排队 13–24 秒。代价是输出中的停顿：inferloop 边处理别人的长 prompt 边输出，27B 的最长停顿中位数约 0.37 秒，SGLang 约 0.03 秒。
+“Correct” is the number of questions inferloop answered correctly out of the total; a cell with one number lists inferloop only. With four users, SGLang admitted one chat at a time at this memory size and the others waited 13 to 24 seconds. The price is pauses in the output: inferloop streams while it works through other users' long prompts, and the median longest pause on 27B was about 0.37 s, against about 0.03 s for SGLang.
 
-## 30.3 GGUF（RTX 5090，对照 llama.cpp）
+## 30.3 GGUF (RTX 5090, against llama.cpp)
 
-每个用户两段对话，每段先总结一篇约 1.4K token 的文章，再追问一次，每次回答 128 token。llama.cpp 的槽位数等于用户数，总上下文 65536 token；槽位多时每个槽位分到的上下文变小，留不住所有对话，所以 16 与 32 个用户的“已缓存”一列同时反映了缓存容量的差别。“已缓存”是同样的对话再跑一遍。首 token 与每 token 时间取自新 prompt。
+Each user holds two chats. Each chat summarizes an article of about 1.4K tokens and then asks one follow-up, with 128 tokens an answer. llama.cpp has as many slots as users and 65,536 tokens of context in total. With many slots, each gets too little context to keep every chat, so the “cached” column for 16 and 32 users also reflects cache capacity. “Cached” repeats the same chats. First-token and per-token times are from the new prompts.
 
-Qwen3.5-35B-A3B 的一个社区微调版，Q4_K_M：
+A community fine-tune of Qwen3.5-35B-A3B, Q4_K_M:
 
-| 并发用户 | 新 prompt tok/s | 已缓存 prompt tok/s | 首 token ms | 每 token ms |
+| Users | New prompts tok/s | Cached prompts tok/s | First token ms | ms per token |
 |---:|---:|---:|---:|---:|
 | 1 | 303 / 284 | 334 / 329 | 104 / 151 | 2.76 / 2.71 |
 | 4 | 578 / 529 | 778 / 718 | 437 / 532 | 4.88 / 4.64 |
 | 8 | 699 / 604 | 1020 / 898 | 543 / 837 | 7.65 / 8.57 |
 | 16 | 818 / 667 | 1355 / 772 | 1018 / 1154 | 13.60 / 16.61 |
 
-Qwen3.5-2B Q4_K_M（inferloop 默认使用模型自带的 MTP 头，llama.cpp 未开推测解码）：
+Qwen3.5-2B Q4_K_M (inferloop uses the model's own MTP head by default; llama.cpp ran without speculative decoding):
 
-| 并发用户 | 新 prompt tok/s | 已缓存 prompt tok/s | 首 token ms | 每 token ms |
+| Users | New prompts tok/s | Cached prompts tok/s | First token ms | ms per token |
 |---:|---:|---:|---:|---:|
 | 1 | 637 / 571 | 740 / 635 | 55 / 52 | 1.29 / 1.47 |
 | 4 | 1445 / 1309 | 1887 / 1613 | 152 / 175 | 1.83 / 2.14 |
@@ -55,42 +57,42 @@ Qwen3.5-2B Q4_K_M（inferloop 默认使用模型自带的 MTP 头，llama.cpp �
 | 16 | 2355 / 2044 | 3892 / 3128 | 401 / 329 | 4.33 / 5.61 |
 | 32 | 2548 / 2076 | 4318 / 2896 | 691 / 382 | 8.70 / 12.16 |
 
-16 与 32 个用户同时送来新 prompt 时，2B 的首 token 比 llama.cpp 晚，换来更短的每 token 时间。inferloop 默认预留整张卡的显存给 KV，llama.cpp 只按给定上下文分配，因此显存占用不可直接比较。
+When 16 or 32 users send new prompts at once, the first token on 2B comes later than in llama.cpp, in exchange for less time per token. inferloop reserves the whole card for KV by default and llama.cpp allocates only the given context, so memory use cannot be compared directly.
 
-## 30.4 GGUF（Apple M4，16 GB，对照 llama.cpp）
+## 30.4 GGUF (Apple M4 with 16 GB, against llama.cpp)
 
-负载同上。
+The workload is the same as above.
 
-| 模型 | 用户 | tok/s | 首轮首 token ms | 追问首 token ms | 每 token ms |
+| Model | Users | tok/s | First token, first turn ms | First token, follow-up ms | ms per token |
 |---|---:|---:|---:|---:|---:|
 | Qwen3.5-0.8B Q8_0 | 1 | 72 / 69 | 647 / 651 | 117 / 114 | 11.0 / 11.5 |
 | Qwen3.5-0.8B Q8_0 | 4 | 164 / 146 | 834 / 1980 | 185 / 357 | 18.4 / 18.2 |
 | Qwen3.5-2B Q4_K_M | 1 | 42 / 43 | 1563 / 1500 | 266 / 233 | 16.8 / 16.6 |
 | Qwen3.5-2B Q4_K_M | 4 | 85 / 82 | 2026 / 4702 | 366 / 750 | 32.5 / 27.7 |
 
-四个用户时首 token 更早，因为 prompt 与解码交错执行；代价是 2B 的每 token 时间更长。
+With four users the first token comes earlier, because prompts and decode are interleaved. The price is more time per token on 2B.
 
-## 30.5 图像输入（RTX 5090，对照 SGLang）
+## 30.5 Images (RTX 5090, against SGLang)
 
-十张图，每张问两个问题。Qwen3.5-2B 一行 inferloop 默认使用 MTP 头，SGLang 按默认未开推测解码，差距主要来自这里。
+Ten images, with two questions about each. In the Qwen3.5-2B rows inferloop uses its MTP head by default and SGLang, by its defaults, no speculative decoding; most of the difference comes from that.
 
-| 模型 | 用户 | tok/s | 每 token ms | 首问 / 追问首 token ms |
+| Model | Users | tok/s | ms per token | First token, first question / follow-up ms |
 |---|---:|---:|---:|---:|
-| Qwen3-VL-2B | 1 | — | 2.86 / 5.28 | 追问 15 / 17 |
-| Qwen3-VL-2B | 8 | 1578 / 1101 | — | 29、34 / 29、28 |
-| Qwen3.5-2B（MTP） | 1 | 323 / 149 | — | — |
-| Qwen3.5-2B（MTP） | 8 | 1841 / 828 | — | — |
+| Qwen3-VL-2B | 1 | — | 2.86 / 5.28 | follow-up 15 / 17 |
+| Qwen3-VL-2B | 8 | 1578 / 1101 | — | 29, 34 / 29, 28 |
+| Qwen3.5-2B (MTP) | 1 | 323 / 149 | — | — |
+| Qwen3.5-2B (MTP) | 8 | 1841 / 828 | — | — |
 
-Qwen3-VL-2B 在 8 个用户时追问的首 token 比 SGLang 晚约 6 ms。
+With 8 users on Qwen3-VL-2B, the first token of a follow-up comes about 6 ms later than in SGLang.
 
-## 30.6 向量模型（EmbeddingGemma 2，RTX 5090，对照 vLLM）
+## 30.6 Embeddings (EmbeddingGemma 2, RTX 5090, against vLLM)
 
-| 场景 | 并发 | 吞吐（文本/s） | 中位延迟 ms |
+| Scenario | Concurrency | Texts/s | Median latency ms |
 |---|---:|---:|---:|
-| 查询 | 1 | — | 1.7 / 3.9 |
-| 查询 | 16 | 1617 / 1604 | 8.0 / 8.8 |
-| 段落 | 1 | — | 4.1 / 5.1 |
-| 段落 | 16 | 804 / 731 | — |
-| 建索引，每请求 32 段 | 4 | 843 / 924 | — |
+| Queries | 1 | — | 1.7 / 3.9 |
+| Queries | 16 | 1617 / 1604 | 8.0 / 8.8 |
+| Passages | 1 | — | 4.1 / 5.1 |
+| Passages | 16 | 804 / 731 | — |
+| Indexing, 32 passages per request | 4 | 843 / 924 | — |
 
-检索抽查两边都是 60 题中 51 题把正确段落排在第一。查询在 16 路时的 p95 是 23.6 / 14.4 ms，建索引慢约 9%。从启动到可用 22 / 59 秒，显存 2.2 / 3.4 GB。
+In a retrieval spot check, both engines ranked the right passage first for 51 of 60 questions. With 16 concurrent queries the p95 was 23.6 / 14.4 ms, and indexing is about 9% slower. Time from start to ready was 22 / 59 s, and device memory 2.2 / 3.4 GB.

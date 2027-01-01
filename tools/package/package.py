@@ -330,10 +330,11 @@ def package(plan, out):
         executable = f"bin/{binary_name(plan)}"
         requirements = (
             (
-                f"{system}, an NVIDIA GPU and driver, and the cuBLAS library "
-                "from a CUDA Toolkit or the active Python environment (`pip install "
-                "nvidia-cublas`, or `nvidia-cublas-cu12` for a CUDA 12 driver). Without it chat "
-                "models run slower, and models with encoders or speech output do not load."
+                f"{system}, an NVIDIA GPU, a driver that supports the CUDA version this package "
+                "was built with (13.2 for published releases), and the cuBLAS library from a CUDA "
+                "Toolkit or the active Python environment (`pip install nvidia-cublas`). Without "
+                "it chat models run slower, and embedding models, speech output and models with "
+                "encoders do not load."
             )
             if backend == "cuda"
             else "Compatible macOS with a Metal-capable GPU."

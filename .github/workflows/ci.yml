@@ -479,4 +479,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_DIR: ${{ runner.temp }}/cuda-release
-        run: gh release create "$RELEASE_TAG" "$RELEASE_DIR"/* --verify-tag --generate-notes
+        run: |
+          gh release create "$RELEASE_TAG" "$RELEASE_DIR"/* --verify-tag --generate-notes \
+            --notes 'The Windows archive is a preview: running models on a Windows GPU has not been verified.'

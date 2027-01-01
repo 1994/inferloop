@@ -1,55 +1,60 @@
-# 贡献指南
+# Contributing
 
-感谢参与 inferloop。开始之前，请先阅读 [README](README.md)、[代码布局](docs/architecture/layout.md) 与 [能力边界](docs/backends/overview.md)，了解模块边界和当前能力范围。
+English | [简体中文](docs/zh/CONTRIBUTING.md)
 
-## 环境准备
+Thank you for your interest in inferloop. Before you start, read the [README](README.md) and the [overview](docs/introduction.md). The [code layout](docs/architecture/layout.md) and [backend contracts](docs/backends/overview.md) *(both Chinese)* describe module boundaries in detail, and [AGENTS.md](AGENTS.md) has the full engineering rules in English.
 
-1. 安装 `rust-toolchain.toml` 指定的 Rust 1.101.0（最低支持 1.101）与 C 编译器。
-2. 克隆仓库。无 GPU 环境运行 `make test` 做协议与单元检查；需要本机模型执行时使用 `make local-build`（Linux 启用 CUDA，macOS 使用 Metal）。
+Issues and pull requests are welcome in English or Chinese.
 
-3. 完整门禁还需要 Python 3.12+、`uv`、Go、`cargo-deny`、`cargo-audit` 等工具，版本与安装命令见[质量门禁](docs/engineering/quality-gates.md)。
+**Want to add a model?** [Adding a model](docs/models/adding-a-model.md) is a step-by-step guide. Most models need one file and no GPU kernel.
 
-## 开发流程
+## Set up
 
-1. 从最新主干创建分支，一个分支只解决一个明确问题。
-2. 在负责该功能的 crate 内修改代码，并为行为变化补充回归测试。
-3. 更新受影响的使用文档、示例或[能力边界](docs/backends/overview.md)，遵循[文档维护约定](docs/README.md#维护约定)，不新增会话日志或进度文档。
-4. 本地通过相关门禁后再提交。
+1. Install Rust 1.101.0, the version in `rust-toolchain.toml` and also the oldest supported, and a C compiler.
+2. Clone the repository. Without a GPU, `make test` runs the protocol and unit checks. To run models on your machine, use `make local-build`, which enables CUDA on Linux and Metal on macOS. On Windows, where GPU inference is a preview and still unverified, follow the [Windows section](docs/getting-started.md#windows-preview).
+3. The full gates also need Python 3.12 or newer, `uv`, Go, `cargo-deny` and `cargo-audit`; see [Quality gates](docs/engineering/quality-gates.md).
+
+## Workflow
+
+1. Branch from the latest `main`, and solve one clearly stated problem per branch.
+2. Change the crate that owns the feature, and add a regression test for any change in behavior.
+3. Update the documentation and examples you affect, following the [documentation rules](AGENTS.md#documentation). Do not add session logs or progress documents.
+4. Run the relevant gates locally before you push.
 
 ```sh
 cargo fmt --all --check
 make check-rust
 ```
 
-`make check-rust` 是提交前的最低要求；改动涉及工具、依赖、Linux 或 Metal 时，请一并运行对应的 `check-*` 门禁。
+`make check-rust` is the minimum before a pull request. Changes to tools, dependencies, Linux, CUDA or Metal also need [their own gates](docs/engineering/quality-gates.md).
 
-## 代码与提交约定
+## Code and commits
 
-- 遵循现有 crate 分组与依赖方向（见[代码布局](docs/architecture/layout.md)）：实现层不依赖服务入口，引擎只依赖 backend 合约而非具体执行器。
-- 不通过放宽 lint、`allow`/`expect` 或提高阈值绕过问题；确需局部例外时写明原因。
-- 项路径统一用 `use` 引入，不在代码中直接书写三段及以上的全限定路径；`check-rust` 通过 `clippy::absolute_paths` 强制这一约定。
-- 一个 PR 说明修改前后的行为、验证命令及其结果；未运行的硬件或工具检查要注明原因。
-- 不把“编译通过”描述为生产支持。CPU 测试不能替代 Metal / CUDA 实机验收。
-- 保留 `Cargo.lock` 与仓库内微型测试资产；不提交完整模型、凭证、`target/` 或 `artifacts/`。
-- 新增依赖说明用途；涉及设备、状态所有权或公共协议的变更要说明兼容性影响。
+- Keep the existing crate groups and dependency directions. Implementation layers do not depend on service entry points, and the engine depends on the backend contract rather than on a concrete executor.
+- Do not get around a problem by relaxing a lint, adding `allow` or `expect`, or raising a threshold. If a local exception is really needed, state the reason.
+- Bring item paths in with `use`; do not write paths of three or more segments in code. `check-rust` enforces this through `clippy::absolute_paths`.
+- A pull request states the behavior before and after, its performance impact, the commands used to verify it and their results. Give the reason for any hardware or tool check you did not run.
+- "It compiles" is not production support. CPU tests do not replace validation on a Metal or CUDA device.
+- Keep `Cargo.lock` and the tiny test assets. Do not commit full models, credentials, `target/` or `artifacts/`.
+- Explain what a new dependency is for. Describe the effect on compatibility when you change devices, state ownership or a public protocol.
 
-## 报告问题
+## Reporting problems
 
-Bug 报告请包含：
+A bug report should include:
 
-- 操作系统、Rust 版本、后端与硬件；
-- 完整执行命令；
-- 预期行为与实际结果；
-- 最小复现步骤或样例包。
+- operating system, Rust version, backend and hardware; `infer diagnose` prints most of this;
+- the complete command;
+- what you expected and what happened;
+- the smallest steps or sample package that reproduce it.
 
-模型相关问题请说明模型配置、精度与输入规模。日志请先移除凭证和私有内容。
+For a problem with a model, add its configuration, precision and input size. Remove credentials and private content from logs first.
 
-功能需求请说明使用场景、需要补齐的行为以及如何验证。大型架构变更建议先通过 Issue 讨论边界与验收条件。
+A feature request should describe the use case, the missing behavior and how to verify it. For a large architectural change, open an issue first to agree on its boundaries and acceptance criteria.
 
-## 安全问题
+## Security
 
-漏洞请不要公开提交 Issue，按[安全策略](SECURITY.md)私下报告。
+Do not report a vulnerability in a public issue. Follow the [security policy](SECURITY.md).
 
-## 许可证
+## License
 
-提交贡献即表示同意以 [Apache-2.0](LICENSE) 许可发布。
+By contributing you agree to publish your contribution under [Apache-2.0](LICENSE).

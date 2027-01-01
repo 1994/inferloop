@@ -1,71 +1,79 @@
-# inferloop 设计与实践
+# inferloop: design and practice
 
-本书说明 inferloop 的设计、使用方法与工程约定。各章描述当前实现的契约与边界；实现细节以源码为准，命令参数以 `--help` 为准。初次阅读建议从[第 1 章 概述](introduction.md)开始。
+English | [简体中文](zh/README.md)
 
-## 目录
+This book explains how inferloop is designed, used and developed. Each chapter describes the contracts and limits of the current implementation. The source is authoritative for implementation details, and `--help` for command options.
 
-**入门**
+- **Using inferloop?** Read [Build and run](getting-started.md), then the [OpenAI-compatible API](serving/openai-api.md).
+- **Adding support for a model?** Follow [Adding a model](models/adding-a-model.md).
+- **Changing the code?** Start with [CONTRIBUTING](../CONTRIBUTING.md) and [Quality gates](engineering/quality-gates.md).
 
-1. [概述](introduction.md)：定位、设计原则与整体结构
-2. [构建与运行](getting-started.md)：构建、默认启动、CLI、原生 HTTP 接口、checkpoint 与测量
+Chapters for users and contributors are in English with a [Chinese translation](zh/README.md). Chapters marked *(Chinese)* cover internals and exist only in Chinese.
 
-**第一部分 引擎架构**
+## Contents
 
-3. [代码布局与依赖](architecture/layout.md)：crate 职责、依赖方向与调用链
-4. [Runtime 执行与观测](architecture/runtime.md)：执行流水线、故障隔离与观测分层
-5. [CPU 控制与资源生命周期](architecture/cpu-runtime.md)：owner、有界队列、内存与回收
-6. [请求生命周期](architecture/request-lifecycle.md)：阶段、状态提交、取消与 checkpoint
-7. [调度、队列与资源预算](architecture/scheduling.md)：准入、批次选择与成本模型
-8. [KV Cache 与前缀复用](architecture/kv-manager.md)：页所有权、StateRecipe、COW 与前缀缓存
-9. [推测解码](architecture/speculation.md)：算法与设备分层、验证提交协议与状态回滚
-10. [诊断控制面与错误报告](architecture/diagnostics.md)：JSON-RPC 诊断、配置实验与面向人的失败报告
+**Getting started**
 
-**第二部分 设备后端**
+1. [Overview](introduction.md): purpose, design principles and structure
+2. [Build and run](getting-started.md): build, default startup, CLI, native HTTP API, checkpoints and measurement
 
-11. [后端契约与扩展](backends/overview.md)：能力、选择、执行契约、kernel ABI 与新增后端
-12. [CUDA 后端](backends/cuda.md)：分层、kernel 来源与制品、改动入口
-13. [Metal 后端](backends/metal.md)：执行模型、存储与平台层的分工
-14. [多卡并行](backends/parallelism.md)：数据并行与 rank group 张量并行
+**Part 1. Engine architecture**
 
-**第三部分 模型**
+3. [Code layout and dependencies](architecture/layout.md) *(Chinese)*: crate responsibilities, dependency direction and call paths
+4. [Runtime execution and observability](architecture/runtime.md) *(Chinese)*: execution pipeline, fault isolation and observability layers
+5. [CPU control and resource lifetimes](architecture/cpu-runtime.md) *(Chinese)*: owners, bounded queues, memory and reclamation
+6. [Request lifecycle](architecture/request-lifecycle.md) *(Chinese)*: phases, state commits, cancellation and checkpoints
+7. [Scheduling, queues and resource budgets](architecture/scheduling.md) *(Chinese)*: admission, batch selection and the cost model
+8. [KV cache and prefix reuse](architecture/kv-manager.md) *(Chinese)*: page ownership, StateRecipe, copy-on-write and the prefix cache
+9. [Speculative decoding](architecture/speculation.md) *(Chinese)*: algorithm and device layers, the verify-and-commit protocol, and rollback
+10. [Diagnostics and error reports](architecture/diagnostics.md) *(Chinese)*: JSON-RPC diagnostics, configuration experiments and human-readable failures
 
-15. [模型加载与执行](models/execution.md)：包格式、加载、精度、prefill/decode 与 MoE
-16. [接入新模型](models/adding-a-model.md)：ModelFamily、正交 ModelSpec 与验证清单
-17. [权重与 KV 编码](models/weight-formats.md)：GGUF、MLX、分组整数与低比特格式、KV 编码
-18. [多模态](models/multimodal.md)：视觉路径、视频与服务限制
+**Part 2. Device backends**
 
-**第四部分 服务**
+11. [Backend contracts and extension](backends/overview.md) *(Chinese)*: capabilities, selection, execution contracts, the kernel ABI and adding a backend
+12. [CUDA backend](backends/cuda.md) *(Chinese)*: layers, kernel sources and artifacts, and where to make a change
+13. [Metal backend](backends/metal.md) *(Chinese)*: execution model, storage and the split with the platform layer
+14. [Multiple GPUs](backends/parallelism.md) *(Chinese)*: data parallelism and rank-group tensor parallelism
 
-19. [OpenAI 兼容接口](serving/openai-api.md)：路由、参数、工具调用、Responses 与决策
-20. [Responses 状态与存储](serving/responses-and-storage.md)：ResponseStore、记录原语与存储后端
-21. [Agentic 服务层](serving/agentic.md)：工具循环、跨轮状态连续性与上下文策略
-22. [Omni 与实时语音](serving/omni.md)：多阶段流水线、阶段间链路与全双工会话接口
-23. [运行与运维](serving/operations.md)：故障半径、排队与过载、终态日志、CPU 放置
+**Part 3. Models**
 
-**第五部分 工程实践**
+15. [Loading and execution](models/execution.md): package format, loading, precision, prefill and decode, and MoE
+16. **[Adding a model](models/adding-a-model.md)**: from a checkpoint to a pull request, with a minimal family to copy
+17. [Weight and KV encodings](models/weight-formats.md) *(Chinese)*: GGUF, MLX, grouped integers, low-bit formats and KV encodings
+18. [Multimodal input](models/multimodal.md): the vision path, video and serving limits
 
-24. [构建与打包](engineering/build-and-packaging.md)：构建计划、跨平台打包与 CI
-25. [测试组织](engineering/testing.md)：测试布局、资源分类与收集门禁
-26. [质量门禁](engineering/quality-gates.md)：检查项、执行入口、CPU 分配门禁与验收口径
+**Part 4. Serving**
 
-**第六部分 [性能调优](performance/README.md)**
+19. [OpenAI-compatible API](serving/openai-api.md): routes, parameters, tool calls, Responses and decisions
+20. [Responses state and storage](serving/responses-and-storage.md): ResponseStore, record primitives and storage backends
+21. [Agentic service layer](serving/agentic.md) *(Chinese)*: the tool loop, state continuity across turns and context policy
+22. [Omni and realtime speech](serving/omni.md) *(Chinese)*: multi-stage pipelines, links between stages and the full-duplex session API
+23. [Operations](serving/operations.md): failure radius, queueing and overload, terminal logs and CPU placement
 
-27. [性能测量方法](performance/methodology.md)：放行原则、配置对齐、计时统计与质量非劣检验
-28. [CUDA 性能与调优](performance/cuda-tuning.md)：自动调优、推导项、新硬件与新模型检查表
-29. [已验证的结论与否决方案](performance/findings.md)：瓶颈规律、有效手段与否决档案
-30. [版本性能](performance/results.md)：0.1.0 的实测数据与其他引擎对照
+**Part 5. Engineering practice**
 
-**附录**
+24. [Build and packaging](engineering/build-and-packaging.md): the build plan, cross-platform packages, CI and releases
+25. [Test organization](engineering/testing.md): layout, resource categories and the collection gate
+26. [Quality gates](engineering/quality-gates.md): checks, entry points, the CPU allocation gate and acceptance terms
 
-- [A. 关键设计决策](appendix/design-decisions.md)
-- [B. 演进方向](appendix/roadmap.md)
+**Part 6. [Performance](performance/README.md)**
 
-## 相关目录
+27. [Measurement methodology](performance/methodology.md): release principles, aligned configurations, statistics and quality non-inferiority
+28. [CUDA performance and tuning](performance/cuda-tuning.md) *(Chinese)*: autotuning, derived values, and checklists for new hardware and models
+29. [Verified findings and rejected approaches](performance/findings.md) *(Chinese)*: bottleneck patterns, what worked and what did not
+30. [Measured results](performance/results.md): version 0.1.0 against other engines
 
-- [工具导航](../tools/README.md)：门禁、参考导出与基准入口
-- [Backend 分组说明](../crates/backend/README.md)：新增后端的目录与注册约定
-- [基准与基线](../benchmarks/baselines/README.md)：可复用的测量数据
+**Appendices**
 
-## 维护约定
+- [A. Key design decisions](appendix/design-decisions.md) *(Chinese)*
+- [B. Roadmap](appendix/roadmap.md)
 
-文档的写法、归属与更新规则见根目录 [AGENTS.md](../AGENTS.md#documentation) 的 Documentation 一节。
+## Related directories
+
+- [Tools](../tools/README.md) *(Chinese)*: gates, reference exporters and benchmark entry points
+- [Backend crates](../crates/backend/README.md) *(Chinese)*: layout and registration rules for a new backend
+- [Baselines](../benchmarks/baselines/README.md) *(Chinese)*: reusable measurement data
+
+## Maintaining this book
+
+The Documentation section of [AGENTS.md](../AGENTS.md#documentation) defines how chapters are written, where content belongs and when to update it.

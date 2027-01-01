@@ -31,13 +31,9 @@ SOFTWARE.
 
 ## CUDA kernel libraries
 
-The CUDA kernels are compiled from headers of these projects. Each directory holds the upstream
-license, and release archives carry a copy under `licenses/`.
-
-- [CUTLASS](crates/backend/cuda-kernels/third_party/cutlass/LICENSE.txt)
-- [DeepGEMM](crates/backend/cuda-kernels/third_party/deepgemm/LICENSE)
-- [FlashInfer](crates/backend/cuda-kernels/third_party/flashinfer/LICENSE)
-- [FlashAttention-3](crates/backend/cuda-kernels/third_party/flash-attention-3/LICENSE)
+The CUDA kernels are compiled from headers of CUTLASS, DeepGEMM, FlashInfer and FlashAttention-3.
+The source tree holds each license next to the headers, in
+`crates/backend/cuda-kernels/third_party`; CUDA release archives hold them in `licenses/`.
 
 ## ggml
 

@@ -1,22 +1,24 @@
-# 安全策略
+# Security policy
 
-## 支持范围
+English | [简体中文](docs/zh/SECURITY.md)
 
-项目处于开发阶段，只对默认分支的最新提交提供安全修复。历史提交、实验性后端（如 `test-cpu`）和本地开发配置不在支持范围内。
+## Supported versions
 
-## 报告漏洞
+The project is under active development, and security fixes land only on the latest commit of the default branch. Older commits, experimental backends such as `test-cpu` and local development configurations are not covered.
 
-请通过仓库 **Security → Report a vulnerability** 私下提交，不要创建公开 Issue，也不要在公开渠道披露细节。报告请包含：
+## Reporting a vulnerability
 
-- 受影响的版本、提交或后端；
-- 复现步骤与最小输入；
-- 影响范围（如拒绝服务、越权、数据泄漏）；
-- 已知的缓解方式。
+Report privately through **Security → Report a vulnerability** in this repository. Do not open a public issue or disclose details in public. Please include:
 
-我们会在确认后尽快评估并回复修复计划。修复发布后，可在征得报告者同意的前提下致谢。
+- the affected version, commit or backend;
+- steps to reproduce and the smallest input;
+- the impact, such as denial of service, privilege escalation or data exposure;
+- any mitigation you know of.
 
-## 已知边界
+We will assess the report and reply with a plan as soon as we have confirmed it. After a fix is published we are glad to credit you, if you agree.
 
-- HTTP 服务当前不提供身份认证、TLS 或速率限制，只能部署在受信任网络内。
-- 模型包与 journal / checkpoint 文件按可信输入处理，加载前不做过来源签名校验。
-- `agent` 通过 stdin/stdout 提供控制与实验能力，不应暴露给不可信调用方。
+## Known boundaries
+
+- The HTTP service has no authentication, TLS or rate limiting. Deploy it only inside a trusted network.
+- Model packages and journal or checkpoint files are treated as trusted input. Their origin is not verified by signature before loading.
+- `agent` offers control and experiments over stdin and stdout. Do not expose it to untrusted callers.

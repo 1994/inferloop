@@ -20,7 +20,7 @@
 `cuda-oxide`（`oxide-attention`）已退役，原有 canonical FP8 SIMT attention 及其变体
 （`simt-attention`、`shared-attention`、`vector-attention`、`vector-attention-combined`）
 全部以 CUDA C++ 源码维护，并在构建期编译为支持 `sm_80+`（Ampere / Ada / Hopper / Blackwell）
-的压缩多架构 `.fatbin`。详见 [CUDA 后端](../../../../docs/backends/cuda.md#124-制品)。
+的压缩多架构 `.fatbin`。详见 [CUDA 后端](../../../../docs/backends/cuda.md#124-制品与共享设备头)。
 
 不同 dtype、KV 布局、硬件能力和数值 profile 仍然需要不同算法。`shared`、`vector`、
 `combined` 是同一 canonical 合同下的实现变体；FlashInfer（BF16 / FP16 prefill 与 FP8/BF16 QSA）是不同数值/调度合同。
