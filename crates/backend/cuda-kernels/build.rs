@@ -337,7 +337,6 @@ fn build_cmake(cmake: &Path, generator: &str, build_dir: &Path) -> BuildResult<(
     {
         cmd.arg("--parallel").arg(jobs.trim());
     }
-    cmd.args(["--", "-k", "0"]); // TEMPORARY: report every failing kernel
     run_checked(&mut cmd, &format!("CMake + {generator} CUDA fatbin build"))
 }
 

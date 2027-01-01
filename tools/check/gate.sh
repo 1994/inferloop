@@ -8,8 +8,12 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 # Python installs on Windows have no `python3`; the name there is usually the Store's placeholder.
+# Their text encoding is the system's code page, which cannot print what the tests do.
 case "$(uname -s)" in
-    MINGW* | MSYS*) python3() { python "$@"; } ;;
+    MINGW* | MSYS*)
+        python3() { python "$@"; }
+        export PYTHONUTF8=1
+        ;;
 esac
 
 # `check-rust` in one run; CI runs the three parts as parallel jobs.

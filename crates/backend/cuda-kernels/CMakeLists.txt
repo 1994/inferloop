@@ -286,6 +286,24 @@ if(CMAKE_HOST_WIN32)
         # deprecated calls (1444) and captured bindings (3357). The Linux build checks the same
         # sources without this list.
         "-diag-suppress=177,550,1444,3357")
+
+    # MSVC has no 128-bit integer, and one DeepGEMM helper that no kernel here uses stores one. The
+    # vendored headers stay as upstream wrote them, so this build reads a copy without the helper.
+    set(INFER_DEEPGEMM_MSVC_DIR "${CMAKE_BINARY_DIR}/deepgemm-msvc")
+    set(_ld_st "deep_gemm/ptx/ld_st.cuh")
+    set(_int128_store [==[
+CUTLASS_DEVICE void st_shared(const __int128_t* ptr, __int128_t val) {
+    asm volatile("st.shared.b128 [%0], %1;" :: "l"(__cvta_generic_to_shared(ptr)), "q"(val));
+}
+]==])
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${INFER_DEEPGEMM_INCLUDE_DIR}/${_ld_st}")
+    file(READ "${INFER_DEEPGEMM_INCLUDE_DIR}/${_ld_st}" _ld_st_upstream)
+    string(REPLACE "${_int128_store}" "" _ld_st_msvc "${_ld_st_upstream}")
+    if(_ld_st_msvc STREQUAL _ld_st_upstream)
+        message(FATAL_ERROR "DeepGEMM's ${_ld_st} no longer has the 128-bit store; drop this copy")
+    endif()
+    file(CONFIGURE OUTPUT "${INFER_DEEPGEMM_MSVC_DIR}/${_ld_st}" CONTENT "${_ld_st_msvc}" @ONLY)
 else()
     set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
 endif()
@@ -385,7 +403,11 @@ function(infer_add_fatbin)
         list(APPEND _flags -isystem "${INFER_FLASH_ATTENTION_3_DIR}")
     endif()
     if(ARG_DEEPGEMM)
-        list(APPEND _flags --expt-extended-lambda -isystem "${INFER_DEEPGEMM_INCLUDE_DIR}")
+        list(APPEND _flags --expt-extended-lambda)
+        if(CMAKE_HOST_WIN32)
+            list(APPEND _flags -isystem "${INFER_DEEPGEMM_MSVC_DIR}")
+        endif()
+        list(APPEND _flags -isystem "${INFER_DEEPGEMM_INCLUDE_DIR}")
     endif()
     if(ARG_NO_ASSERT)
         # A device `assert` is a call, and `ptxas` serializes every asynchronous tensor-core
