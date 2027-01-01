@@ -93,7 +93,7 @@ infer --backend metal run --package examples/qwen-hybrid-tiny \
   --requests examples/requests.json --config examples/runtime.json
 
 # 对照 golden 验证数值
-infer --backend metal verify --package examples/qwen-hybrid-tiny \
+infer --backend metal --kv-cache-dtype f32 verify --package examples/qwen-hybrid-tiny \
   --golden examples/qwen-hybrid-tiny/golden.json --atol 0.000002 --rtol 0.00002
 
 # 启动服务与诊断控制面

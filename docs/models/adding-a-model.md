@@ -238,14 +238,14 @@ make check-rust
 
 Work from small to large, and do not start on speed before the numbers are right.
 
-1. **The tiny fixture**, on each backend you claim:
+1. **The tiny fixture.** The golden file is an F32 reference, so run Metal with an F32 KV cache instead of its F16 default:
 
    ```sh
-   target/release/infer --backend cuda verify --package examples/<fixture> \
+   target/release/infer --backend metal --kv-cache-dtype f32 verify --package examples/<fixture> \
      --golden examples/<fixture>/golden.json --atol 0.000002 --rtol 0.00002
    ```
 
-   If it differs, compare layer by layer and find the first layer that does. Do not widen the tolerance to make it pass.
+   If it differs, compare layer by layer and find the first layer that does. Do not widen the tolerance to make it pass. CUDA computes in BF16 and its recurrent kernels refuse very small heads, so a tiny fixture may not load there; check CUDA with the real checkpoint below.
 2. **The real checkpoint.** Serve it, and compare greedy output with the reference for several prompts, including one longer than a prefill chunk and one that ends exactly on a page boundary. Small differences in BF16 can make long outputs diverge after hundreds of tokens; a difference in the first few is a bug.
 3. **Behavior under load.** Run several clients at once, repeat a prompt to use the prefix cache, and cancel a request midway. `/health` must stay ready.
 4. **GGUF.** Compare a BF16 GGUF with the Safetensors weights tensor by tensor and check that greedy output agrees, before you test quantized files.

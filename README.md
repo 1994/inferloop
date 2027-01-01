@@ -32,7 +32,7 @@ inferloop is a native inference engine written in Rust. Point one binary at a Hu
 
 ### Linux
 
-Needs an NVIDIA GPU (Ampere or newer) and a driver that supports CUDA 13.2 or newer; for an older driver, [build from source](#macos-or-from-source) with a CUDA Toolkit that matches it. The archives cover `x86_64` and `aarch64` with glibc 2.28 or newer.
+Needs an NVIDIA GPU (Ampere or newer) and a driver that supports CUDA 13.2 or newer; for an older driver, [build from source](#from-source) with a CUDA Toolkit that matches it. The archives cover `x86_64` and `aarch64` with glibc 2.28 or newer.
 
 ```sh
 VERSION=0.2.0
@@ -74,9 +74,27 @@ $env:VIRTUAL_ENV = "$PWD\infer-env"      # where infer looks for cuBLAS
 & "$Name\bin\infer.exe" C:\models\Qwen3.5-2B
 ```
 
-### macOS, or from source
+### macOS (Apple silicon)
 
-There is no macOS download; build from source. The same commands build the CUDA version on Linux:
+Needs a Mac with an M1 or newer. Nothing else has to be installed:
+
+```sh
+VERSION=0.2.0
+NAME=infer-$VERSION-aarch64-apple-darwin-metal
+URL=https://github.com/1994/inferloop/releases/download/v$VERSION
+curl -fL --remote-name-all "$URL/$NAME.tar.gz" "$URL/$NAME.SHA256SUMS"
+shasum -a 256 -c "$NAME.SHA256SUMS"
+tar -xzf "$NAME.tar.gz"
+export PATH="$PWD/$NAME/bin:$PATH"
+```
+
+The binary is not notarized by Apple. macOS blocks it if you download the archive with a browser instead of `curl`; after checking the checksum, allow it with `xattr -d com.apple.quarantine "$NAME/bin/infer"`.
+
+Intel Macs are not supported: the Metal kernels need an Apple GPU.
+
+### From source
+
+The same commands build the Metal version on a Mac and the CUDA version on Linux:
 
 ```sh
 git clone https://github.com/1994/inferloop.git
@@ -134,8 +152,8 @@ infer /models/Qwen4-35B-A3B-NVFP4 --draft-model /models/Qwen4-35B-A3B-Dflash2
 | Linux `x86_64` | CUDA | yes | Supported; measured on Blackwell (`sm_120`) |
 | Linux `aarch64` | CUDA | yes | Cross-compiled in CI; not run on a device |
 | Windows `x86_64` | CUDA | yes | Preview; built and tested in CI without a GPU |
-| macOS, Apple silicon | Metal | build from source | Supported; measured on an M4 |
-| macOS, Intel | Metal | build from source | Compiled in CI; not run on a device |
+| macOS, Apple silicon | Metal | yes | Supported; measured on an M4 |
+| macOS, Intel | none | no | Not supported; the kernels need an Apple GPU |
 
 CUDA needs an Ampere (`sm_80`) GPU or newer. Kernels for Hopper (`sm_90`) are compiled in CI but have not passed the device test suite on a real Hopper GPU. nvJPEG (`nvidia-nvjpeg`) is optional and decodes JPEG on the GPU. Video input needs `ffmpeg` and `ffprobe` on the host.
 

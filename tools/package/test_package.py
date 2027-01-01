@@ -6,6 +6,7 @@ import os
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -337,6 +338,91 @@ class PackageTests(unittest.TestCase):
         self.assertNotIn(b"preview", files["README.md"])
         metal = self.published_files("aarch64-apple-darwin", b"")
         self.assertFalse([name for name in metal if name.startswith("licenses/")])
+
+    def test_macos_archives_name_the_hardware_and_the_missing_notarization(self):
+        readme = self.published_files("aarch64-apple-darwin", b"")["README.md"]
+        self.assertIn(b"Apple silicon", readme)
+        self.assertIn(b"com.apple.quarantine", readme)
+        intel = self.published_files("x86_64-apple-darwin", b"")["README.md"]
+        self.assertIn(b"cannot run models", intel)
+
+    def test_metal_acceptance_compares_with_f32_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "golden.json").write_text("{}")
+            (root / "package.tar.gz").write_bytes(b"")
+            for backend, expected in [("metal", True), ("cuda", False)]:
+                manifest = {"target": "host", "backend": backend, "platform": "test"}
+                with (
+                    patch.object(package, "rust_host", return_value="host"),
+                    patch.object(package, "inspect_archive", return_value=(root, manifest)),
+                    patch.object(package, "smoke"),
+                    patch.object(package, "is_windows", return_value=False),
+                    patch.object(package, "run") as run,
+                ):
+                    package.verify(root / "package.tar.gz", root, root / "golden.json")
+                command = run.call_args.args[0]
+                self.assertEqual("--kv-cache-dtype" in command, expected)
+
+    def release_downloads(self, root, **changes):
+        """Lay out CI artifacts of every released target, with `changes` in the last manifest."""
+        version = tomllib.loads((package.ROOT / "Cargo.toml").read_text())
+        version = version["workspace"]["package"]["version"]
+        for target, (backend, features) in package.RELEASED.items():
+            label = f"infer-{version}-{target}-{backend}"
+            directory = root / f"infer-{target}" / label
+            directory.mkdir(parents=True)
+            archive = directory / f"{label}.tar.gz"
+            archive.write_bytes(target.encode())
+            (directory / "SHA256SUMS").write_text(f"{package.digest(archive)}  {archive.name}\n")
+            manifest = {
+                "version": version,
+                "zig_target": target,
+                "backend": backend,
+                "features": features,
+                "commit": "abc",
+                "dirty": False,
+            }
+            (directory / "manifest.json").write_text(json.dumps(manifest))
+        (directory / "manifest.json").write_text(json.dumps({**manifest, **changes}))
+        return f"v{version}", directory
+
+    def test_release_publishes_every_supported_platform(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tag, _ = self.release_downloads(root / "in")
+            package.collect_release(tag, "abc", root / "in", root / "out")
+            names = {path.name for path in (root / "out").iterdir()}
+            stem = f"infer-{tag[1:]}-aarch64-apple-darwin-metal"
+            self.assertLessEqual(
+                {f"{stem}.tar.gz", f"{stem}.SHA256SUMS", f"{stem}.manifest.json"}, names
+            )
+            self.assertEqual(len(names), 3 * len(package.RELEASED))
+            self.assertFalse([name for name in names if "x86_64-apple" in name])
+
+    def test_release_refuses_packages_that_do_not_belong_to_it(self):
+        for changes in [
+            {"commit": "other"},
+            {"dirty": True},
+            {"backend": "cuda"},
+            {"features": ["cuda"]},
+            {"version": "0.0.0"},
+        ]:
+            with self.subTest(**changes), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                tag, _ = self.release_downloads(root / "in", **changes)
+                with self.assertRaisesRegex(ValueError, next(iter(changes))):
+                    package.collect_release(tag, "abc", root / "in", root / "out")
+                self.assertFalse((root / "out").exists())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tag, directory = self.release_downloads(root / "in")
+            with self.assertRaisesRegex(ValueError, "release tag"):
+                package.collect_release("v0.0.0", "abc", root / "in", root / "out")
+            next(directory.glob("*.tar.gz")).write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                package.collect_release(tag, "abc", root / "in", root / "out")
+            self.assertFalse((root / "out").exists())
 
     def test_windows_archives_say_gpu_execution_is_unverified(self):
         files = self.published_files("x86_64-pc-windows-msvc", b"")

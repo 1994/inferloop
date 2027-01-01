@@ -106,8 +106,8 @@ infer inspect-package --package examples/qwen-hybrid-tiny --host-memory-mib 3276
 infer --backend metal run --package examples/qwen-hybrid-tiny \
   --requests examples/requests.json --config examples/runtime.json
 
-# Verify numerics against a golden file
-infer --backend metal verify --package examples/qwen-hybrid-tiny \
+# Verify numerics against a golden file, an F32 reference (the KV cache is F16 by default)
+infer --backend metal --kv-cache-dtype f32 verify --package examples/qwen-hybrid-tiny \
   --golden examples/qwen-hybrid-tiny/golden.json --atol 0.000002 --rtol 0.00002
 
 # Start the service, or the diagnostic interface

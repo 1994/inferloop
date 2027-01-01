@@ -22,7 +22,7 @@ Needs the repository's Rust version, Python 3.12 or newer, Git and Zig. `setup-b
 | `x86_64-unknown-linux-gnu[.<glibc>]` | Linux x86_64 / CUDA | `--no-default-features --features cuda` |
 | `aarch64-unknown-linux-gnu[.<glibc>]` | Linux AArch64 / CUDA | same |
 | `x86_64-pc-windows-msvc` | Windows x86_64 / CUDA | same |
-| `x86_64-apple-darwin` | macOS Intel / Metal | `--no-default-features` |
+| `x86_64-apple-darwin` | macOS Intel / Metal; builds, but cannot run models | `--no-default-features` |
 | `aarch64-apple-darwin` | macOS Apple silicon / Metal | same |
 
 A Windows package can be built only on Windows, with MSVC and without Zig: run `python tools/package/package.py package`; Make is not needed. [Build and run](../getting-started.md#windows-preview) lists the requirements. The GNU ABI, ARM64 and cross-building from another system fail before Cargo starts.
@@ -94,7 +94,7 @@ sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
 
 The verifier refuses path traversal, links, duplicate names, missing files, digest mismatches and a wrong machine architecture. The startup check for the same target runs outside the repository. A checksum is not a publisher's signature; run the startup check only on packages you trust.
 
-On the **target machine**, validate GPU results against a golden file with the packaged binary:
+On the **target machine**, validate GPU results against a golden file with the packaged binary. Metal is checked with an F32 KV cache, as golden files are F32 references:
 
 ```sh
 make accept PACKAGE_FILE=/path/to/infer-....tar.gz \
@@ -107,7 +107,9 @@ A foreign host, a missing model or golden file and an unsupported device are err
 
 - [ci.yml](../../.github/workflows/ci.yml) runs on pull requests, the merge queue, version tags and manual dispatch. It covers the Rust checks on Linux and macOS, secret scanning and the CUDA header gates. On Windows it compiles the kernels, the CUDA backend and the CLI with MSVC and `nvcc` and runs the tests that need no GPU. The package matrix runs only for version tags and manual dispatch. The final `quality-gate` job combines all results and is the check that branch protection requires.
 - [security.yml](../../.github/workflows/security.yml) runs cargo-deny and cargo-audit when dependencies change, weekly and on manual dispatch. [dependency-review.yml](../../.github/workflows/dependency-review.yml) blocks known vulnerabilities when a pull request changes a dependency manifest.
-- Pushing a tag equal to the workspace version (`v<version>`) runs the full gates, then creates a GitHub Release with the Linux and Windows CUDA archives, checksums and manifests. An existing Release of that name is never overwritten. macOS archives are uploaded only as CI artifacts.
+- Pushing a tag equal to the workspace version (`v<version>`) runs the full gates, then creates a GitHub Release with the Linux and Windows CUDA archives and the Apple silicon Metal archive, each with its checksum and manifest. `package.py release` checks that every package comes from the tagged commit before any is published. An existing Release of that name is never overwritten.
 - The Windows archive is published as a preview. Until it passes golden acceptance on a Windows GPU, both its own instructions and the release notes must say that GPU execution is unverified.
+- The Apple silicon archive has only the linker's ad-hoc signature. It is neither signed with a Developer ID nor notarized, so Gatekeeper blocks a copy downloaded with a browser; `curl` does not set the quarantine mark.
+- The Intel macOS archive stays a CI artifact. The Metal backend compiles all its pipelines when it opens the device, and `simdgroup_matrix` needs GPU family Apple7 (M1) or newer, so no Intel Mac can load a model.
 - The version in the README's install commands must equal the workspace version; `layout.py` checks it.
 - Hosted CI proves nothing about correctness or performance on a real GPU, so manifests keep `gpu_inference_accepted: false`. Validate devices with `make accept`, `test-cuda` or `test-metal`, and the attention gate.

@@ -22,7 +22,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 | `x86_64-unknown-linux-gnu[.<glibc>]` | Linux x86_64 / CUDA | `--no-default-features --features cuda` |
 | `aarch64-unknown-linux-gnu[.<glibc>]` | Linux AArch64 / CUDA | 同上 |
 | `x86_64-pc-windows-msvc` | Windows x86_64 / CUDA | 同上 |
-| `x86_64-apple-darwin` | macOS Intel / Metal | `--no-default-features` |
+| `x86_64-apple-darwin` | macOS Intel / Metal；可构建，但不能运行模型 | `--no-default-features` |
 | `aarch64-apple-darwin` | macOS Apple Silicon / Metal | 同上 |
 
 Windows 包只能在 Windows 上用 MSVC 构建，不经过 Zig：直接运行 `python tools/package/package.py package`，不需要 Make。环境要求见[构建与运行](../getting-started.md#windows预览)。GNU ABI、ARM64 与从其他系统交叉构建都在启动 Cargo 前报错。
@@ -79,7 +79,7 @@ sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
 
 校验器拒绝路径穿越、链接、重名文件、遗漏文件、摘要不符和实际架构错误。同 target 上的启动验证在仓库外进行。校验和不是发行者签名；只对可信包运行启动验证。
 
-在**目标机器**上以包内二进制做 GPU golden 验收：
+在**目标机器**上以包内二进制做 GPU golden 验收。golden 是 F32 参考，因此 Metal 以 F32 KV 缓存验收：
 
 ```sh
 make accept PACKAGE_FILE=/path/to/infer-....tar.gz \
@@ -92,5 +92,5 @@ make accept PACKAGE_FILE=/path/to/infer-....tar.gz \
 
 - [ci.yml](../../../.github/workflows/ci.yml) 在 PR、merge queue、版本标签与手动触发时运行 Linux 与 macOS 的 Rust 检查、密钥扫描与 CUDA 头文件门禁，并在 Windows 上用 MSVC 与 `nvcc` 编译 kernel、CUDA 后端和 CLI，运行不需要 GPU 的测试；打包矩阵只在版本标签与手动触发时运行。最终的 `quality-gate` job 汇总全部检查，用作分支保护的必需检查。
 - [security.yml](../../../.github/workflows/security.yml) 在依赖变更、每周与手动触发时运行 cargo-deny 与 cargo-audit；[dependency-review.yml](../../../.github/workflows/dependency-review.yml) 在 PR 变更依赖清单时拦截已知漏洞。
-- 推送与 workspace 版本一致的标签（`v<version>`）运行完整门禁，通过后创建 GitHub Release 并附上 Linux 与 Windows 的 CUDA 归档、校验和与 manifest；已有同名 Release 不覆盖。Windows 归档以预览发布：在 Windows GPU 上通过 golden 验收前，包内说明与发布说明都须写明 GPU 执行未经验证。macOS 归档只作为 CI 产物上传。README 安装命令里的版本号须与 workspace 版本一致，由 `layout.py` 检查。
+- 推送与 workspace 版本一致的标签（`v<version>`）运行完整门禁，通过后创建 GitHub Release 并附上 Linux 与 Windows 的 CUDA 归档和 Apple Silicon 的 Metal 归档，各带校验和与 manifest；发布前由 `package.py release` 核对每个包都来自该标签的提交。已有同名 Release 不覆盖。Windows 归档以预览发布：在 Windows GPU 上通过 golden 验收前，包内说明与发布说明都须写明 GPU 执行未经验证。Apple Silicon 归档只有链接器的 ad-hoc 签名，没有 Developer ID 签名，也没有公证，用浏览器下载的副本会被 Gatekeeper 拦截（`curl` 不会加隔离标记）。Intel macOS 归档只作为 CI 产物：Metal 后端打开设备时会编译全部 pipeline，而 `simdgroup_matrix` 需要 Apple7（M1）及以上的 GPU，Intel Mac 无法加载模型。README 安装命令里的版本号须与 workspace 版本一致，由 `layout.py` 检查。
 - hosted CI 不证明真实 GPU 的正确性或性能，manifest 保留 `gpu_inference_accepted: false`；设备验收使用 `make accept`、`test-cuda` / `test-metal` 与 attention 门禁。
