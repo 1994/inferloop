@@ -48,13 +48,14 @@ Output tokens per second on one RTX 5090, version 0.1.0, greedy:
 
 | Model and workload | Users | inferloop | Compared with |
 |---|---:|---:|---:|
-| Qwen3.8-27B NVFP4, `DFlash2` on both (A) | 16 | 713 | SGLang 496 |
-| Qwen4-35B-A3B NVFP4, `DFlash2` on both (A) | 1 | 517 | SGLang 419 |
-| Qwen4-35B-A3B NVFP4, `DFlash2` on both (A) | 16 | 1558 | SGLang 1554 |
-| Qwen3.5-2B BF16 (A) | 32 | 3868 | SGLang 3954 to 4197 |
+| Qwen3.8-27B NVFP4, `DFlash2` on both (A) | 16 | 708 | SGLang 496 |
+| Qwen4-35B-A3B NVFP4, `DFlash2` on both (A) | 1 | 524 | SGLang 419 |
+| Qwen4-35B-A3B NVFP4, `DFlash2` on both (A) | 16 | 1554 | SGLang 1554 |
+| Qwen3.5-2B BF16 (A) | 32 | 3856 | SGLang 3954 to 4197 |
 | Qwen3.5-35B-A3B fine-tune, Q4_K_M (B) | 16 | 818 | llama.cpp 667 |
-| Qwen3.5-2B Q4_K_M, with its MTP head (B) | 8 | 1658 | llama.cpp without MTP 1763 |
-| Qwen3.5-2B Q4_K_M, with its MTP head (B) | 16 | 2329 | llama.cpp without MTP 2017 |
+| Qwen3.5-2B Q4_K_M, with its MTP head (B) | 8 | 1922 | llama.cpp without MTP 1768 |
+| Qwen3.5-2B Q4_K_M, with its MTP head (B) | 16 | 2355 | llama.cpp without MTP 2044 |
+| Qwen3-VL-2B, photos, two questions each | 8 | 1578 | SGLang 1101 |
 
 A: one prompt of about 1.8K tokens, 256 tokens out. B: chats of two turns about a 1.4K-token article, 128 tokens an answer. The two are not comparable with each other.
 
@@ -91,7 +92,7 @@ Unsupported architectures fail explicitly at load. Validate a checkpoint before 
 
 | Route | Capabilities |
 |---|---|
-| `POST /v1/chat/completions` | Chat completions with SSE streaming, tool calls (with `strict` JSON schemas), reasoning parsing, images and video |
+| `POST /v1/chat/completions` | Chat completions with SSE streaming, tool calls (with `strict` JSON schemas), reasoning parsing and the `chat_template_kwargs.enable_thinking` switch, images and video |
 | `POST /v1/completions` | Text completion |
 | `POST /v1/responses` | OpenAI Responses text and function-tool subset; optional persistence with `--storage responses=memory`, `responses=sqlite:PATH` or `responses=postgres://...` |
 | `POST /v1/embeddings` | Single/batched text & token embeddings and multimodal `messages` (`image_url` + `text`) with Matryoshka `dimensions` and `float`/`base64` encoding |
