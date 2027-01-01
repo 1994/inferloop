@@ -9,7 +9,7 @@ use infer_ir::{ExecutionProfileInspection, ExecutionProgram, ExecutionTask, Mode
 use view::View;
 
 pub struct CudaBackend {
-    ready: Option<Box<CudaExecutor>>,
+    pub(in crate::executor) ready: Option<Box<CudaExecutor>>,
     running: Option<Submission>,
     view: View,
     pub(super) flight: CompletionFlight,

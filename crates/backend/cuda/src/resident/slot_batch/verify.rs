@@ -562,12 +562,8 @@ impl BatchBuilder<'_> {
         Ok(())
     }
 
-    fn verification_mode(&self) -> CaptureMode {
-        self.graph
-            .features
-            .map_or(CaptureMode::Batched, |_| CaptureMode::Verification {
-                slots: self.width,
-            })
+    const fn verification_mode(&self) -> CaptureMode {
+        CaptureMode::Verification { slots: self.width }
     }
 
     /// Record a per-lane row operation across every verification lane, checkpointing

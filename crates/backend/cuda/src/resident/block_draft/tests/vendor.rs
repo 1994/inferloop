@@ -91,9 +91,9 @@ fn check_projection(
 #[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn wide_dense_draft_projections_match_reference_on_either_path() -> TestResult {
     let device = CudaDevice::new(0)?;
-    // 128 rows take the vendor GEMM; the head and a 24-row batch stay on the draft kernel.
+    // 128 rows take the vendor GEMM, the head included; a 24-row batch stays on the draft kernel.
     check_projection(&device, 128, false, true)?;
-    check_projection(&device, 128, true, false)?;
+    check_projection(&device, 128, true, true)?;
     check_projection(&device, 24, false, false)
 }
 
