@@ -349,6 +349,10 @@ fn check_dense_group(
         return 0;
     }
     let columns = input_len / rows;
+    // The launches of several rows read whole vectors; one row has a kernel for any width.
+    if rows > 1 && !columns.is_multiple_of(DENSE_GEMV_VECTOR) {
+        return 0;
+    }
     if layout.is_bf16(run.input) {
         let members = bf16_members(graph, &run.outputs, &run.weights, rows, layout, model);
         if members.is_empty() {

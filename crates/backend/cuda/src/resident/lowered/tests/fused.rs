@@ -464,11 +464,31 @@ fn prompt_quantized_norm_folds_preceding_residual_add_via_norm_consumer() -> Res
 
 #[test]
 fn verification_groups_projections_of_one_input_without_target_features() -> Result<()> {
+    let grouped = lower_verified_pair(HIDDEN)?;
+    assert_eq!(
+        grouped.nodes(),
+        &[
+            NodePlan::Fused(FusedLaunch::DenseGroup { nodes: 2 }),
+            NodePlan::Covered { by: 0 },
+            NodePlan::Batched,
+        ]
+    );
+    // No grouped launch of several rows reads a partial vector.
+    let apart = lower_verified_pair(HIDDEN + 1)?;
+    assert!(matches!(
+        apart.node(0),
+        Some(NodePlan::Projection(ProjectionPlan::Slots { .. }))
+    ));
+    Ok(())
+}
+
+/// Two projections of one `columns`-wide input in a verification graph without target features.
+fn lower_verified_pair(columns: usize) -> Result<LoweredGraph> {
     let mut fixture = GraphFixture::new();
-    let input = fixture.input_activation(HIDDEN)?;
+    let input = fixture.input_activation(columns)?;
     let weights = [
-        fixture.constant(&[NARROW_OUT, HIDDEN])?,
-        fixture.constant(&[NARROW_OUT, HIDDEN])?,
+        fixture.constant(&[NARROW_OUT, columns])?,
+        fixture.constant(&[NARROW_OUT, columns])?,
     ];
     let outputs = [
         fixture.activation(NARROW_OUT)?,
@@ -486,9 +506,9 @@ fn verification_groups_projections_of_one_input_without_target_features() -> Res
         model.constants.insert(weight);
         model
             .projections
-            .insert(weight, dense_fact(NARROW_OUT, HIDDEN));
+            .insert(weight, dense_fact(NARROW_OUT, columns));
     }
-    let verify = LoweredGraph::lower(
+    LoweredGraph::lower(
         &graph,
         &model,
         &default_prepared(),
@@ -500,16 +520,7 @@ fn verification_groups_projections_of_one_input_without_target_features() -> Res
             section: VerifySection::all(graph.nodes.len()),
             fused_recurrent: true,
         },
-    )?;
-    assert_eq!(
-        verify.nodes(),
-        &[
-            NodePlan::Fused(FusedLaunch::DenseGroup { nodes: 2 }),
-            NodePlan::Covered { by: 0 },
-            NodePlan::Batched,
-        ]
-    );
-    Ok(())
+    )
 }
 
 #[test]
