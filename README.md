@@ -5,31 +5,72 @@
 
 **A GPU inference server written in Rust. One native binary serves Safetensors and GGUF models behind an OpenAI-compatible API, on NVIDIA GPUs and Apple silicon.**
 
-Point `infer` at a Hugging Face model directory or a `.gguf` file and it serves. There is no Python in the serving path, no conversion step and no config file. Memory budget, KV capacity, batch widths, KV precision, speculation depth and kernel choice follow from the device and the checkpoint, so the defaults are meant to be the fast settings.
+- **Point it at a model and it serves.** `infer` takes a Hugging Face model directory or a `.gguf` file. There is no Python in the serving path, no conversion step and no config file.
+- **Fast by default.** Memory budget, KV capacity, batch widths, KV precision, speculation depth and kernel choice follow from the device and the checkpoint.
+- **Chat, vision and embeddings.** Streaming, tool calls, reasoning parsing, images and video, text and image embeddings.
+- **Speculative decoding.** A model's own MTP head, or a separate `DFlash2` draft model.
 
-## Quick start
+[Install](#install) · [Quick start](#quick-start) · [Platforms](#platforms) · [Performance](#performance) · [Models](#models-and-formats) · [API](#api) · [Limits](#limits) · [Documentation](#documentation)
 
-Download `infer` for Linux and CUDA from the [releases](https://github.com/1994/inferloop/releases), or build it for this host's GPU:
+## Install
+
+### Linux
+
+Needs an NVIDIA GPU (Ampere or newer) and its driver. The archives cover `x86_64` and `aarch64` with glibc 2.28 or newer.
+
+```sh
+VERSION=0.2.0
+NAME=infer-$VERSION-$(uname -m)-unknown-linux-gnu.2.28-cuda
+URL=https://github.com/1994/inferloop/releases/download/v$VERSION
+curl -fLO "$URL/$NAME.tar.gz" -fLO "$URL/$NAME.SHA256SUMS"
+sha256sum -c "$NAME.SHA256SUMS"
+tar -xzf "$NAME.tar.gz"
+export PATH="$PWD/$NAME/bin:$PATH"
+```
+
+`infer` also uses cuBLAS. If no CUDA Toolkit is installed, get it with pip and keep that Python environment active when `infer` starts:
+
+```sh
+pip install nvidia-cublas        # nvidia-cublas-cu12 if the driver supports only CUDA 12
+```
+
+Without cuBLAS, chat models run slower, and embedding models and models with image, video or audio encoders do not load. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` loads a chat model without its encoders.
+
+### Windows (preview)
+
+> [!WARNING]
+> No model has been run on a Windows GPU yet. CI builds the archive on Windows and runs the tests that need no GPU, so correctness and speed are unverified. Reports are welcome.
+
+Needs 64-bit Windows 10 or newer and an `x86_64` CPU, with the GPU in WDDM or MCDM driver mode, not TCC. WSL is not needed. In PowerShell:
+
+```powershell
+$Version = "0.2.0"
+$Name = "infer-$Version-x86_64-pc-windows-msvc-cuda"
+curl.exe -fLO "https://github.com/1994/inferloop/releases/download/v$Version/$Name.tar.gz"
+tar -xzf "$Name.tar.gz"
+pip install nvidia-cublas
+& "$Name\bin\infer.exe" C:\models\Qwen3.5-2B
+```
+
+### macOS, or from source
+
+There is no macOS download; build from source. The same commands build the CUDA version on Linux:
 
 ```sh
 git clone https://github.com/1994/inferloop.git
 cd inferloop
-make local-build
+make local-build                 # writes target/release/infer
 ```
+
+The [build guide](docs/getting-started.md) covers the tools each platform needs, and building on Windows.
+
+## Quick start
 
 Serve a Safetensors directory or a GGUF file:
 
 ```sh
-target/release/infer /models/Qwen3.5-2B
-target/release/infer /models/Qwen3.5-35B-A3B-Q4_K_M.gguf
-```
-
-Add a `DFlash2` draft model for block speculative decoding (CUDA):
-
-```sh
-target/release/infer /models/Qwen4-35B-A3B-NVFP4 \
-  --draft-model /models/Qwen4-35B-A3B-Dflash2 \
-  --served-model-name qwen4
+infer /models/Qwen3.5-2B --served-model-name qwen
+infer /models/Qwen3.5-35B-A3B-Q4_K_M.gguf --served-model-name qwen
 ```
 
 Send a request:
@@ -37,14 +78,43 @@ Send a request:
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'content-type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
+  -d '{"model":"qwen","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
-`model` must match the ID that `GET /v1/models` returns; `--served-model-name` sets it.
+`model` must match the ID that `GET /v1/models` returns; `--served-model-name` sets it. On CUDA, the first start with a model measures the kernels on your GPU and can take a few minutes; later starts reuse the result.
+
+Add a `DFlash2` draft model for block speculative decoding (CUDA):
+
+```sh
+infer /models/Qwen4-35B-A3B-NVFP4 --draft-model /models/Qwen4-35B-A3B-Dflash2
+```
+
+`infer doctor` shows the detected GPUs, and `infer inspect-package --package <path>` checks a checkpoint without serving it.
+
+## Platforms
+
+| Platform | Backend | Download | Status |
+|---|---|---|---|
+| Linux `x86_64` | CUDA | yes | Supported; measured on Blackwell (`sm_120`) |
+| Linux `aarch64` | CUDA | yes | Cross-compiled in CI; not run on a device |
+| Windows `x86_64` | CUDA | yes | Preview; built and tested in CI without a GPU |
+| macOS, Apple silicon | Metal | build from source | Supported; measured on an M4 |
+| macOS, Intel | Metal | build from source | Compiled in CI; not run on a device |
+
+CUDA needs an Ampere (`sm_80`) GPU or newer. Kernels for Hopper (`sm_90`) are compiled in CI but have not passed the device test suite on a real Hopper GPU. nvJPEG (`nvidia-nvjpeg`) is optional and decodes JPEG on the GPU. Video input needs `ffmpeg` and `ffprobe` on the host.
+
+| To build | Needs |
+|---|---|
+| All platforms | Rust `1.101.0`, pinned by `rust-toolchain.toml` |
+| Linux / CUDA | CUDA Toolkit 12.4+, CMake 3.20+, Ninja or Make, a C++ compiler, Python 3 |
+| Windows / CUDA | CUDA Toolkit 12.4+, CMake 3.20+, Ninja, Visual Studio 2022 C++ tools, Python 3 |
+| macOS / Metal | Xcode or its command line tools |
+
+A host without a supported GPU can build and run the host tests, but cannot execute models. [Release archives](docs/engineering/build-and-packaging.md) are built with `tools/package`.
 
 ## Performance
 
-Output tokens per second on one RTX 5090, version 0.1.0, greedy:
+Output tokens per second on one RTX 5090 under Linux, measured with version 0.1.0, greedy:
 
 | Model and workload | Users | inferloop | Compared with |
 |---|---:|---:|---:|
@@ -86,7 +156,7 @@ A: one prompt of about 1.8K tokens, 256 tokens out. B: chats of two turns about 
 - **KV cache precision follows the weights** on CUDA devices with FP8 tensor cores (Ada and newer): NVFP4 checkpoints keep 4-bit KV and FP8 checkpoints FP8 KV. Everything else uses what the checkpoint declares, or BF16 on CUDA and F16 on Metal. `--kv-cache-dtype` overrides it.
 - Per-layer embedding tables that do not fit the device stay memory-mapped on the host, and only the rows of active tokens are sent over, so Qwen4-35B-A3B with its 20B-parameter tables and a draft model fits a 32 GB card.
 
-Unsupported architectures fail explicitly at load. Validate a checkpoint before serving with `infer inspect-package --package <path>`.
+Unsupported architectures fail explicitly at load.
 
 ## API
 
@@ -101,14 +171,6 @@ Unsupported architectures fail explicitly at load. Validate a checkpoint before 
 | `/native/v1/*` | Native generate, embed, rerank, and decision endpoints plus runtime inspection and device timelines |
 
 Unsupported request fields are rejected with typed errors rather than silently ignored. See the [OpenAI API guide](docs/serving/openai-api.md) and [vision guide](docs/models/multimodal.md).
-
-## How it works
-
-- **Continuous batching over paged KV.** Requests share a pool of slots; common prefixes, including those with images, are reused through copy-on-write pages.
-- **Captured GPU graphs.** Decode steps, prompt chunks, verification and drafts replay as CUDA graphs, so the host launches whole steps rather than single kernels.
-- **Kernels chosen by measurement.** Where several kernels fit an operator, loading measures them on the actual GPU and caches the winner per device, driver and model. There are no tuning environment variables.
-- **Speculation that has to pay.** Draft depth is chosen from the measured cost and acceptance of each depth; when drafting does not help, it stops.
-- **Bounded and observable.** Admission, queues and host memory are bounded, cancellation reaches the device, and traces, OTLP and per-step device timings are built in.
 
 ## Common options
 
@@ -128,34 +190,15 @@ None of these is needed for good performance.
 | `--limit-mm-per-prompt JSON` | Media items per prompt, e.g. `{"image":4}`; by default any number of images and one video. All zero skips loading the vision tower (CUDA) |
 | `--backend auto\|cuda\|metal` | Backend selection; `auto` fails explicitly if no supported GPU is present |
 
-Run `infer --help` for the full CLI reference and `infer doctor` to inspect detected GPUs and toolchains.
+Run `infer --help` for the full CLI reference.
 
-## Requirements
+## How it works
 
-| Component | Requirement |
-|---|---|
-| Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver + cuBLAS to run; CUDA Toolkit 12.4+, CMake 3.20+, Ninja or Make, a C++ compiler and Python 3 to build |
-| Windows / CUDA (preview) | 64-bit Windows 10 or newer, otherwise as on Linux; Visual Studio 2022 C++ tools to build. CI compiles it and runs the tests that need no GPU; running models on a Windows GPU is not yet verified |
-| macOS / Metal | Metal-capable Apple Silicon / Apple GPU |
-| Rust | `1.101.0`, pinned by `rust-toolchain.toml` (MSRV `1.101`) |
-| Checks and packaging | Python 3.12+, and Zig for release archives |
-| Video input | `ffmpeg` and `ffprobe` on the host |
-
-cuBLAS comes with a CUDA Toolkit, or from `pip install nvidia-cublas` (`nvidia-cublas-cu12` if the driver supports only CUDA 12) in the Python environment that is active when `infer` starts. Without it, chat models run slower, and models with image, video or audio encoders, embedding models and speech output do not load. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` loads a chat model without its encoders. nvJPEG (`nvidia-nvjpeg`) is optional and decodes JPEG on the GPU.
-
-Hosts without a supported GPU can still build, lint, and run host reference tests, but cannot execute models.
-
-## Release packages
-
-`make package-linux-cuda` and `make package-macos-metal` build self-contained release archives for Linux CUDA (`x86_64`, `AArch64`) and macOS Metal (`x86_64`, Apple Silicon) containing `bin/infer`, run instructions, `SHA256SUMS`, and a verification manifest:
-
-```sh
-./bin/infer --backend cuda serve --package /path/to/model
-```
-
-On Windows, `python tools/package/package.py package` builds the x86_64 CUDA archive with `bin/infer.exe`.
-
-See the [packaging guide](docs/engineering/build-and-packaging.md).
+- **Continuous batching over paged KV.** Requests share a pool of slots; common prefixes, including those with images, are reused through copy-on-write pages.
+- **Captured GPU graphs.** Decode steps, prompt chunks, verification and drafts replay as CUDA graphs, so the host launches whole steps rather than single kernels.
+- **Kernels chosen by measurement.** Where several kernels fit an operator, loading measures them on the actual GPU and caches the winner per device, driver and model. There are no tuning environment variables.
+- **Speculation that has to pay.** Draft depth is chosen from the measured cost and acceptance of each depth; when drafting does not help, it stops.
+- **Bounded and observable.** Admission, queues and host memory are bounded, cancellation reaches the device, and traces, OTLP and per-step device timings are built in.
 
 ## Architecture
 
@@ -170,13 +213,13 @@ Model providers own topology, weight semantics, and draft graphs. The compiler l
 
 ## Limits
 
-- Only the model families above, and an early Qwen3-Omni pipeline, load; anything else is refused with an error.
+- Only the model families above, and an early Qwen3-Omni pipeline, load; anything else is refused with an error. Inkling 2 serves text only.
+- One GPU per model, and no CPU execution backend.
+- The API has no `stop`, `response_format`, `logprobs` or `n > 1`.
+- There is no authentication, TLS or rate limiting. Keep the server on a trusted network or behind a gateway.
 - Images and speculative decoding on Metal are tested on small synthetic checkpoints only.
-- No structured output through `response_format`, no `stop`, no authentication.
-- Inkling 2 serves text only.
-- One GPU per model. NVIDIA Hopper (`sm_90`) kernels are built and tested by CI for compilation, but the published measurements are from Blackwell.
-- Windows has no release download yet and needs a GPU in WDDM or MCDM driver mode, not TCC. CPU placement is Linux only.
-- No CPU execution backend.
+- CPU placement is Linux only.
+- Windows is a [preview](#windows-preview), and [some devices](#platforms) are compiled for but not tested.
 
 ## Documentation
 

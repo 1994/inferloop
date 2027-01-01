@@ -300,6 +300,48 @@ class PackageTests(unittest.TestCase):
                 package.package(plan, out)
             self.assertEqual(list(out.iterdir()), [])
 
+    def published_files(self, target, binary):
+        """Package a stand-in binary and return the archived text files by name."""
+        plan = package.resolve("auto", target)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "infer"
+            source.write_bytes(binary)
+            source.chmod(0o755)
+            with (
+                patch.object(package, "target_validation", return_value="target-checks"),
+                patch.object(package, "build", return_value=source),
+                patch.object(package, "output", return_value="host: test-host"),
+                patch.object(package, "verify"),
+            ):
+                package.package(plan, root / "out")
+            (archive,) = (root / "out").rglob("*.tar.gz")
+            with tarfile.open(archive) as bundle:
+                return {
+                    member.name.split("/", 1)[1]: bundle.extractfile(member).read()
+                    for member in bundle.getmembers()
+                }
+
+    def test_cuda_archives_carry_the_licenses_of_the_kernel_libraries(self):
+        files = self.published_files("x86_64-unknown-linux-gnu", elf())
+        self.assertIn("THIRD_PARTY_NOTICES.md", files)
+        self.assertEqual(
+            {name for name in files if name.startswith("licenses/")},
+            {
+                "licenses/cutlass.txt",
+                "licenses/deepgemm.txt",
+                "licenses/flash-attention-3.txt",
+                "licenses/flashinfer.txt",
+            },
+        )
+        self.assertNotIn(b"preview", files["README.md"])
+        metal = self.published_files("aarch64-apple-darwin", b"")
+        self.assertFalse([name for name in metal if name.startswith("licenses/")])
+
+    def test_windows_archives_say_gpu_execution_is_unverified(self):
+        files = self.published_files("x86_64-pc-windows-msvc", b"")
+        self.assertIn(b"has not been verified", files["README.md"])
+
     def test_symlinks_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

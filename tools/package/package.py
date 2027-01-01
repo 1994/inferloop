@@ -14,6 +14,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+KERNEL_LIBRARIES = ROOT / "crates/backend/cuda-kernels/third_party"
 
 
 def run(command, **kwargs):
@@ -296,6 +297,16 @@ def verify(archive, model=None, golden=None):
     print(f"Verified: {archive}", flush=True)
 
 
+def copy_kernel_licenses(destination):
+    """Copy the license of every library whose headers are compiled into the CUDA kernels."""
+    destination.mkdir()
+    for library in sorted(path for path in KERNEL_LIBRARIES.iterdir() if path.is_dir()):
+        licenses = list(library.glob("LICENSE*"))
+        if len(licenses) != 1:
+            raise ValueError(f"{library} must hold exactly one license file")
+        shutil.copy2(licenses[0], destination / f"{library.name}.txt")
+
+
 def package(plan, out):
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     out = out.resolve()
@@ -310,9 +321,11 @@ def package(plan, out):
         stage = Path(temporary) / label
         (stage / "bin").mkdir(parents=True)
         shutil.copy2(binary, stage / "bin" / binary_name(plan))
-        for source in ("LICENSE", "Cargo.lock"):
+        for source in ("LICENSE", "THIRD_PARTY_NOTICES.md", "Cargo.lock"):
             shutil.copy2(ROOT / source, stage / Path(source).name)
         backend = plan["backend"]
+        if backend == "cuda":
+            copy_kernel_licenses(stage / "licenses")
         system = "64-bit Windows 10 or newer" if is_windows(plan) else "Linux with compatible libc"
         executable = f"bin/{binary_name(plan)}"
         requirements = (
@@ -325,8 +338,15 @@ def package(plan, out):
             if backend == "cuda"
             else "Compatible macOS with a Metal-capable GPU."
         )
+        preview = (
+            "Windows support is a preview: running models on a Windows GPU has not been verified. "
+            "The GPU must use the WDDM or MCDM driver model.\n\n"
+            if is_windows(plan)
+            else ""
+        )
         (stage / "README.md").write_text(
             f"# infer {version} ({plan['zig_target']}, {backend})\n\n"
+            f"{preview}"
             f"Requirements: {requirements}\n"
             "Models, drivers and toolchains are not bundled.\n\n"
             f"```sh\n./{executable} --help\n"

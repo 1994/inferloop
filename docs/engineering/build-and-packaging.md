@@ -64,7 +64,7 @@ Zig 提供 C/C++ 交叉编译和链接，不提供 NVIDIA 或 Apple SDK。CUDA b
 
 ## 产物与验证
 
-默认输出 `artifacts/packages/infer-<version>-<zig-target>-<backend>/`，包含 `.tar.gz`、`SHA256SUMS` 与外部 `manifest.json`。包内包含 `bin/infer`（Windows 为 `bin/infer.exe`）、独立运行说明、LICENSE、Cargo.lock 和 manifest。
+默认输出 `artifacts/packages/infer-<version>-<zig-target>-<backend>/`，包含 `.tar.gz`、`SHA256SUMS` 与外部 `manifest.json`。包内包含 `bin/infer`（Windows 为 `bin/infer.exe`）、独立运行说明、LICENSE、第三方声明、Cargo.lock 和 manifest；CUDA 包另在 `licenses/` 附上编入 kernel 的各第三方库许可证。
 
 manifest schema 2 合并 `build.rs` 生成的 target/arch/backend/features/ABI 请求，附加宿主信息、Rust/Zig/cargo-zigbuild 版本、Git commit/dirty 状态、文件摘要和实际验证范围。target 字段来自 Cargo 目标，不使用宿主 `platform.machine()` 冒充目标架构。
 
@@ -90,5 +90,5 @@ make accept PACKAGE_FILE=/path/to/infer-....tar.gz \
 
 - [ci.yml](../../.github/workflows/ci.yml) 在 PR、merge queue、版本标签与手动触发时运行 Linux 与 macOS 的 Rust 检查、密钥扫描与 CUDA 头文件门禁，并在 Windows 上用 MSVC 与 `nvcc` 编译 kernel、CUDA 后端和 CLI，运行不需要 GPU 的测试；打包矩阵只在版本标签与手动触发时运行。最终的 `quality-gate` job 汇总全部检查，用作分支保护的必需检查。
 - [security.yml](../../.github/workflows/security.yml) 在依赖变更、每周与手动触发时运行 cargo-deny 与 cargo-audit；[dependency-review.yml](../../.github/workflows/dependency-review.yml) 在 PR 变更依赖清单时拦截已知漏洞。
-- 推送与 workspace 版本一致的标签（`v<version>`）运行完整门禁，通过后创建 GitHub Release 并附上 Linux CUDA 归档、校验和与 manifest；已有同名 Release 不覆盖。Windows 归档只作为 CI 产物上传，在 Windows GPU 上通过 golden 验收前不发布。
+- 推送与 workspace 版本一致的标签（`v<version>`）运行完整门禁，通过后创建 GitHub Release 并附上 Linux 与 Windows 的 CUDA 归档、校验和与 manifest；已有同名 Release 不覆盖。Windows 归档以预览发布：在 Windows GPU 上通过 golden 验收前，包内说明与发布说明都须写明 GPU 执行未经验证。macOS 归档只作为 CI 产物上传。README 安装命令里的版本号须与 workspace 版本一致，由 `layout.py` 检查。
 - hosted CI 不证明真实 GPU 的正确性或性能，manifest 保留 `gpu_inference_accepted: false`；设备验收使用 `make accept`、`test-cuda` / `test-metal` 与 attention 门禁。
