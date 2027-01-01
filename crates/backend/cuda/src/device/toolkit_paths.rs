@@ -276,7 +276,9 @@ fn collect_python_and_conda_dirs(
             target_os = "windows" => {
                 push_wheel_libs(&root.join(r"Lib\site-packages\nvidia"), out, seen);
             }
-            _ => push_nvidia_wheel_libs_under(&root.join("lib"), &["site-packages"], out, seen),
+            _ => {
+                push_nvidia_wheel_libs_under(&root.join("lib"), &["site-packages"], out, seen);
+            }
         }
     }
     for prefix in system_lib_prefixes {

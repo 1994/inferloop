@@ -287,7 +287,8 @@ jobs:
               --retry 3 --retry-all-errors "$FFMPEG_URL" --output "$archive"
             echo "$FFMPEG_SHA256 *$archive" | sha256sum -c -
             mkdir -p "$bin"
-            unzip -q -j "$archive" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' -d "$bin"
+            python -m zipfile -e "$archive" "$RUNNER_TEMP/ffmpeg"
+            mv "$RUNNER_TEMP"/ffmpeg/*/bin/{ffmpeg,ffprobe}.exe "$bin/"
           fi
           cygpath -w "$bin" >> "$GITHUB_PATH"
           "$bin/ffmpeg" -version >/dev/null

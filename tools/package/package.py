@@ -153,9 +153,9 @@ def native():
 
 def test(plan):
     """`make test`: run the host checks and suites, plus a target test compile for cross targets."""
-    run(["python3", "tools/check/layout.py"])
-    run(["python3", "tools/check/policy.py"])
-    run(["python3", "-m", "unittest", "discover", "-s", "tools/package", "-p", "test_*.py"])
+    run([sys.executable, "tools/check/layout.py"])
+    run([sys.executable, "tools/check/policy.py"])
+    run([sys.executable, "-m", "unittest", "discover", "-s", "tools/package", "-p", "test_*.py"])
     run(["cargo", "fmt", "--all", "--check"])
     if plan["target"] == rust_host():
         run([*cargo("clippy", plan), "--all-targets", "--", "-D", "warnings"], env=build_env(plan))
