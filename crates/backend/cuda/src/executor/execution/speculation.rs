@@ -313,6 +313,12 @@ pub(in crate::executor) struct Pace {
 }
 
 impl Pace {
+    /// Forget what was measured, so that two runs over the same requests draft the same depths.
+    #[cfg(test)]
+    pub(in crate::executor) fn forget(&mut self) {
+        *self = Self::default();
+    }
+
     /// Record a round planned over `slots` slots at `depth`, with each sequence's proposed and
     /// accepted candidates. One without room for the planned depth does not price it.
     fn record_round(

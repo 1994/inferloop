@@ -672,6 +672,8 @@ mod gpu {
             .capture_execution_state()?
             .ok_or_else(|| Error::invariant("checkpoint payload missing"))?;
         let saved = cursors.clone();
+        // The measured draft depth is no part of a checkpoint.
+        backend.ready.as_mut().unwrap().pace.forget();
         let mut expected = Vec::with_capacity(POOLED_STEPS);
         for step in 0..POOLED_STEPS {
             expected.push(speculate(
@@ -682,6 +684,7 @@ mod gpu {
             )?);
         }
         backend.restore_execution_state(Some(&snapshot))?;
+        backend.ready.as_mut().unwrap().pace.forget();
         let mut resumed = saved;
         for (step, want) in expected.iter().enumerate() {
             let got = speculate(&mut backend, &program, 30 + step as u64, &mut resumed)?;

@@ -13,6 +13,7 @@ use infer_core::OpId;
 use infer_ir::{DType, DeviceTimingMode, TensorNode, TensorOp, TensorSpec};
 use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::once;
 use std::sync::Arc;
 
 /// Embedding, one attention layer and a residual add over a 32-wide hidden state.
@@ -564,10 +565,12 @@ fn paged_verify_matches_serial(verify: usize, rounds: Vec<VerifyRound>) -> Resul
             serial[*slot].rewind_attention(start + accepted + 1)?;
             expected.push(output);
         }
+        let chain = plans.iter().map(|(_, tokens, _)| tokens.len()).max();
+        let shape = pool.round_shape(plans.iter().map(|plan| plan.0), chain.unwrap_or(1));
         let actual = pool.run_verify(&device, &lanes)?;
         for ((slot, tokens, accepted), expected) in plans.into_iter().zip(expected) {
             for (row, expected) in expected.iter().enumerate() {
-                close(&actual[slot * verify + row], expected);
+                close(&actual[slot * shape.lanes + row], expected);
             }
             assert_eq!(tokens.len(), expected.len());
             pool.commit_verify(&device, slot, accepted)?;
@@ -580,9 +583,13 @@ fn paged_verify_matches_serial(verify: usize, rounds: Vec<VerifyRound>) -> Resul
     assert!(pool.take_slot(1));
     assert!(pool.assign(1, 4, &device)?);
     pool.bind(1, serial[1].states(), serial[1].fp8_states(), 1, &device)?;
+    let shape = pool.round_shape(once(1), 2);
     let actual = pool.run_verify(&device, &[(1, 0, 2, 1, 1), (1, 1, 28, 2, 2)])?;
-    close(&actual[verify], &serial[1].step(2, 1, 1, None, true)?);
-    close(&actual[verify + 1], &serial[1].step(28, 2, 2, None, true)?);
+    close(&actual[shape.lanes], &serial[1].step(2, 1, 1, None, true)?);
+    close(
+        &actual[shape.lanes + 1],
+        &serial[1].step(28, 2, 2, None, true)?,
+    );
     pool.commit_verify(&device, 1, 1)?;
     Ok(())
 }

@@ -292,6 +292,7 @@ fn compare(depth: usize, readouts: &[OutputReadout]) -> TestResult {
         for &state in &states {
             backend.reset_state(state)?;
         }
+        backend.ready.as_mut().unwrap().pace.forget();
         for round in 0..5 {
             // Leave the other states unprimed in round zero. The next flight mixes
             // one decode with two prefills, then all three continue through decode.
