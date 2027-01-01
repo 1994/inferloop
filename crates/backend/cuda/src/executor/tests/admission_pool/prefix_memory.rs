@@ -101,3 +101,41 @@ fn a_parked_prefix_continues_like_the_device_snapshot() -> Result<()> {
     assert_eq!(resumed[0], resumed[1]);
     Ok(())
 }
+
+/// Media is freed with its prompt, so its charge presses on cached prefixes only until then.
+#[test]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+fn encoded_media_stops_pressing_on_prefixes_with_its_prompt() -> Result<()> {
+    let mut backend = fixture()?;
+    backend.capture_funded_pool();
+    let prompt = TokenBuffer::from((1000_u32..).take(PROMPT).collect::<Vec<u32>>());
+    let boundary = (PROMPT / KV_BLOCK_TOKENS - 1) * KV_BLOCK_TOKENS;
+    let first = StateId::ONE;
+    backend.reserve_state_for(first, CAPACITY, OutputReadout::Logits)?;
+    let whole = ExecutionInput::Prefill {
+        span: prompt.span(0..PROMPT)?,
+        readout: OutputReadout::Logits,
+    };
+    chunk(&mut backend, first, whole, Some(boundary))?;
+    backend.sync_ledger_dynamic();
+    let available = backend.ledger.available_bytes();
+    let media = available + LEFT;
+    let state = backend
+        .states
+        .get_mut(&first)
+        .ok_or_else(|| Error::invariant("reserved state"))?;
+    state.budget += media;
+    state.media_budget = media;
+    backend.sync_ledger_dynamic();
+    assert!(available > 0);
+    assert_eq!(backend.ledger.available_bytes(), available);
+
+    let state = backend
+        .states
+        .get_mut(&first)
+        .ok_or_else(|| Error::invariant("reserved state"))?;
+    state.media_pending = media;
+    backend.sync_ledger_dynamic();
+    assert_eq!(backend.ledger.available_bytes(), 0);
+    backend.release_state(first)
+}

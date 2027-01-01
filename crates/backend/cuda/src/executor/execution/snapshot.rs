@@ -437,7 +437,9 @@ impl CudaExecutor {
         self.sync_ledger_dynamic();
         while !self.ledger.within_ceiling() {
             let freed_shell = self.slots.is_some() && self.pool.evict();
-            let freed_prefix = !freed_shell && self.prefix.evict_hot_under_pressure();
+            // Snapshots held only in slot-pool pages own no memory to give up.
+            let freed_prefix =
+                !freed_shell && self.prefix.bytes() > 0 && self.prefix.evict_hot_under_pressure();
             if !freed_shell && !freed_prefix {
                 return;
             }
