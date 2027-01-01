@@ -533,6 +533,10 @@ impl CudaExecutor {
         state.rotary_base = 0;
         state.media_prompt_len = 0;
         state.poisoned = false;
+        if state.media_pending > 0 {
+            // Prefixes may hold what the encoded media gave back with its prompt.
+            self.enforce_driver_memory_budget();
+        }
         Ok(())
     }
     /// Release a sequence whose request finished on its own, first keeping its whole history

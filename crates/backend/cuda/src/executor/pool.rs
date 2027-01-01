@@ -34,6 +34,16 @@ impl Sequence {
                 .as_ref()
                 .map_or(0, |s| s.program.reclaimable_bytes)
     }
+
+    /// Charged bytes that are in use or still to be allocated. Encoded media is freed with the
+    /// prompt, while its charge stays until the request ends: a reset encodes it again.
+    const fn held_bytes(&self) -> u64 {
+        if self.media.is_some() || self.media_pending > 0 {
+            self.budget
+        } else {
+            self.budget.saturating_sub(self.media_budget)
+        }
+    }
 }
 
 /// How many times a fresh program's charge a retained shell may charge and still serve a
@@ -147,7 +157,7 @@ impl CudaExecutor {
         let active: u64 = self
             .states
             .values()
-            .fold(0_u64, |sum, state| sum.saturating_add(state.budget));
+            .fold(0_u64, |sum, state| sum.saturating_add(state.held_bytes()));
         self.ledger.set_sequence_bytes(active, self.pool.bytes);
         self.ledger.set_hot_prefix_bytes(self.prefix.bytes());
     }
