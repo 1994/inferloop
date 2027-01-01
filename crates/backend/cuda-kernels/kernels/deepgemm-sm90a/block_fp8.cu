@@ -13,6 +13,12 @@ static __device__ __forceinline__ float2 infer_fmul2_rn(float2 left, float2 righ
 }
 #define __fmul2_rn infer_fmul2_rn
 
+// MSVC has no 128-bit integer. Upstream stores one in another helper no kernel here uses; a use would
+// fail to compile, because its `q` operand does not take this type.
+#ifdef _MSC_VER
+#define __int128_t long long
+#endif
+
 #include "deepgemm-sm90a/cutlass_subset.cuh"
 
 // Upstream's host code names the cluster of every launch. Here the kernel carries it, so a launch
@@ -24,6 +30,9 @@ static __device__ __forceinline__ float2 infer_fmul2_rn(float2 left, float2 righ
 #pragma pop_macro("CUTLASS_GLOBAL")
 
 #undef __fmul2_rn
+#ifdef _MSC_VER
+#undef __int128_t
+#endif
 
 // `CLUSTER` blocks share each input tile, or each weight tile when `SHARES_INPUT` is false. The block
 // count is upstream's schedule stride: a grid must have exactly as many blocks.

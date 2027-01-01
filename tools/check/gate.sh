@@ -125,7 +125,7 @@ test_windows_checks() {
     python3 tools/check/release-dependencies.py
     python3 -m unittest discover -s tools/package -p 'test_*.py'
     python3 tools/check/test-report.py --entry windows -- \
-        cargo test --locked --workspace --exclude infer-backend-cuda --lib --bins --tests
+        cargo test --locked --no-fail-fast --workspace --exclude infer-backend-cuda --lib --bins --tests
 }
 
 # The Windows half of `cuda_hosted_checks`: MSVC and `nvcc` compile the kernels, and the host code

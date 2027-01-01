@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common/convert.cuh"
+#include "common/reduce.cuh"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
 #define INFER_HAS_BLACKWELL_FP4 1
@@ -11,7 +12,8 @@
 
 namespace proj_ops {
 
-inline constexpr int WARP_SIZE = 32;
+// The same entity, not an equal one: some sources open both namespaces.
+using infer_cuda::WARP_SIZE;
 inline constexpr int FP4_GROUP = 16;
 inline constexpr int SWIZZLE_ROWS = 128;
 inline constexpr int SWIZZLE_GROUPS = 4;

@@ -280,7 +280,12 @@ if(CMAKE_HOST_WIN32)
     # and a truthful `__cplusplus`.
     set(_infer_host_strict_flag "")
     list(APPEND _infer_common_nvcc_flags "-Xcompiler=/Zc:preprocessor,/Zc:__cplusplus"
-        -include "${INFER_KERNELS_DIR}/common/msvc.h")
+        -include "${INFER_KERNELS_DIR}/common/msvc.h"
+        # With MSVC as the host compiler nvcc also reports these inside instantiated templates:
+        # names only an untaken `if constexpr` branch uses (177, 550), and CUTLASS's and FlashInfer's
+        # deprecated calls (1444) and captured bindings (3357). The Linux build checks the same
+        # sources without this list.
+        "-diag-suppress=177,550,1444,3357")
 else()
     set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
 endif()

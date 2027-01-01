@@ -82,7 +82,7 @@ impl Probe for FakeProbe {
 
     fn run(&self, program: &Path, args: &[&str]) -> Result<CommandOutput, String> {
         let key = (
-            program.to_string_lossy().into_owned(),
+            program.to_string_lossy().replace('\\', "/"),
             args.iter().map(|s| (*s).to_owned()).collect(),
         );
         self.commands
@@ -119,6 +119,13 @@ impl Probe for FakeProbe {
     }
 }
 
+/// Environment values with `/` in paths, which the code under test joins with the host's separator.
+fn posix(env: Vec<(String, String)>) -> BTreeMap<String, String> {
+    env.into_iter()
+        .map(|(key, value)| (key, value.replace('\\', "/")))
+        .collect()
+}
+
 #[test]
 fn prepare_native_linux_cuda_auto_discovers_toolkit_nvcc_headers_and_libclang() {
     let mut probe = FakeProbe::default();
@@ -143,7 +150,7 @@ fn prepare_native_linux_cuda_auto_discovers_toolkit_nvcc_headers_and_libclang() 
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
 
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("INFER_PACKAGE_BUILD").map(String::as_str),
         Some("1")
@@ -187,7 +194,7 @@ fn prepare_native_linux_cuda_falls_back_to_clang_when_gcc_is_absent() {
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
 
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert!(!envs.contains_key("CUDA_HOME"));
     assert_eq!(
         envs.get("CUDA_TOOLKIT_PATH").map(String::as_str),
@@ -223,7 +230,7 @@ fn prepare_native_linux_cuda_syncs_cuda_home_and_toolkit_path() {
     let plan = Plan::new("aarch64-unknown-linux-gnu", "auto").expect("aarch64 plan");
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("CUDA_HOME").map(String::as_str),
         Some("/opt/cuda-12.8")
@@ -256,7 +263,7 @@ fn prepare_native_linux_cuda_propagates_cuda_path_to_cuda_home() {
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
 
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("CUDA_HOME").map(String::as_str),
         Some("/opt/cuda-13.2")
@@ -407,7 +414,7 @@ fn prepare_native_linux_cuda_discovers_conda_prefix() {
     let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("CUDA_HOME").map(String::as_str),
         Some("/opt/conda/envs/cuda")
@@ -466,7 +473,7 @@ fn prepare_native_macos_metal_never_probes_gcc_or_cuda() {
     let plan = Plan::new("aarch64-apple-darwin", "auto").expect("mac plan");
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("INFER_PACKAGE_BUILD").map(String::as_str),
         Some("1")
@@ -539,7 +546,7 @@ fn prepare_native_windows_finds_exe_tools_and_needs_msvc_but_no_bindgen_or_zig()
     probe.add_file("/tools/cl.exe", "");
     let report = prepare_native(&plan, &probe);
     assert!(!report.has_errors(), "{}", report.format_errors());
-    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    let envs = posix(report.env_updates);
     assert_eq!(
         envs.get("CUDA_NVCC").map(PathBuf::from),
         Some(Path::new("/cuda").join("bin/nvcc.exe"))
