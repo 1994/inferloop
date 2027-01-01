@@ -17,7 +17,7 @@
 
 ## 构建与运行
 
-需要 Linux、Rust 与 CUDA Toolkit（含 `nvcc`）；执行只需要 NVIDIA driver。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件已验收。
+需要 Linux、Rust 与 CUDA Toolkit（含 `nvcc`）；执行需要 NVIDIA driver，以及 cuBLAS 动态库（见[构建与打包](../../../docs/engineering/build-and-packaging.md#cuda-与-metal-的边界)）。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件已验收。
 
 ```sh
 export CUDA_TOOLKIT_PATH=/path/to/cuda

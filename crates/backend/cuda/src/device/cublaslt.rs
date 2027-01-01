@@ -20,7 +20,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{DType, Element};
 use crate::strategy::projection::vendor_dense;
 use infer_core::Result;
-use infer_core::{Error, ErrorCode};
+use infer_core::{Error, ErrorCode, Fault};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Foreign, ForeignTrace, Kernels, NARROW_GRANULE, Owner, Recording,
 };
@@ -199,6 +199,28 @@ pub fn context_for(device: &CudaDevice) -> Option<Arc<Context>> {
     let built = Arc::new(build(device)?);
     cache.lock().ok()?.insert(key, Arc::clone(&built));
     Some(built)
+}
+
+/// The context of products that have no native kernel: BF16 encoder towers, text encoders and
+/// speech output.
+fn required_context(device: &CudaDevice) -> Result<Arc<Context>> {
+    context_for(device).ok_or_else(|| {
+        probe_status().error.map_or_else(
+            || {
+                Error::new(
+                    ErrorCode::Backend,
+                    "cuBLAS was found but could not be used on this device; its CUDA version may \
+                     not match the driver",
+                )
+            },
+            |reason| {
+                Error::from_fault(Fault::LibraryMissing {
+                    library: "cuBLAS".to_owned(),
+                    reason,
+                })
+            },
+        )
+    })
 }
 
 /// Destroy a handle, reporting nothing: every caller is already on an error path.
@@ -384,8 +406,7 @@ pub fn gemm_bf16(
     weights: Buffer<'_, Bf16>,
     out: Buffer<'_, f32>,
 ) -> Result<()> {
-    let context = context_for(device)
-        .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
+    let context = required_context(device)?;
     let product = Product::new(extents, activations, weights, out)?;
     launch(&context, &product, DATATYPE_F32, false)
 }
@@ -402,8 +423,7 @@ pub fn gemm_bf16_out(
     weights: Buffer<'_, Bf16>,
     out: Buffer<'_, Bf16>,
 ) -> Result<()> {
-    let context = context_for(device)
-        .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
+    let context = required_context(device)?;
     let product = Product::checked(extents, activations, weights, out)?;
     launch(&context, &product, DATATYPE_BF16, false)
 }

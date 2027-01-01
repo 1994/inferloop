@@ -63,6 +63,7 @@ fn explain_fault(fault: &Fault, context: Vec<String>) -> Report {
             ],
         ),
         Fault::ToolMissing { tool, found_at } => tool_missing(tool, found_at.as_deref()),
+        Fault::LibraryMissing { library, reason } => library_missing(library, reason),
         Fault::TensorMissing { tensor } => (
             format!("the model files have no tensor {tensor}"),
             vec![fact("tensor", tensor.clone())],
@@ -132,6 +133,28 @@ fn tool_missing(tool: &str, found_at: Option<&str>) -> Parts {
             "install CUDA Toolkit 13.2+ and add its `bin` directory to PATH, or run the ",
             "`fix:` line above when an install was found",
         )],
+    )
+}
+
+/// A vendor library that the model cannot run without.
+fn library_missing(library: &str, reason: &str) -> Parts {
+    (
+        format!("{library} was not found, and this model needs it"),
+        vec![fact("reason", reason.to_owned())],
+        "image, video and audio encoders, embedding models and speech output multiply their \
+         matrices with a CUDA runtime library that neither the release package nor the GPU \
+         driver contains",
+        vec![
+            concat!(
+                "install it in the Python environment that is active when infer starts: ",
+                "`pip install nvidia-cublas`, or `pip install nvidia-cublas-cu12` if the driver ",
+                "supports only CUDA 12; a CUDA Toolkit also has it",
+            ),
+            concat!(
+                "to use a chat model for text only, add ",
+                r#"--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'"#,
+            ),
+        ],
     )
 }
 

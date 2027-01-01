@@ -80,6 +80,7 @@ JSON-RPC 2.0：通知不回复，显式 `id:null` 才回复；batch 按输入顺
 | `DeviceOutOfMemory { requested, driver }` | Capacity | 驱动边界的分配失败 |
 | `DeviceUnavailable { device, reason }` | Backend | 打开设备 |
 | `ToolMissing { tool, found_at }` | Backend | 工具链预检 |
+| `LibraryMissing { library, reason }` | Backend | 编码器、嵌入模型与语音输出缺少 cuBLAS |
 | `TensorMissing { tensor }` | InvalidInput | 权重索引与绑定 |
 
 `Fault` 不加 `#[non_exhaustive]`：文案、重试判断都对它穷尽匹配，新增一种失败时编译器列出每个必须表态的地方。没有真实产生点与消费方的候选不收录。

@@ -55,7 +55,7 @@ make test-package TARGET=aarch64-unknown-linux-gnu
 
 ## CUDA 与 Metal 的边界
 
-Zig 提供 C/C++ 交叉编译和链接，不提供 NVIDIA 或 Apple SDK。CUDA build 仍需可用的 CUDA Toolkit；必要时以 `CUDA_TOOLKIT_TARGET_DIR` 选择目标 Toolkit 的 `targets/` 子树。运行设备只需驱动，具体设置见 [CUDA 后端说明](../../crates/backend/cuda/README.md)。不把构建机的 CUDA 动态库复制进包。
+Zig 提供 C/C++ 交叉编译和链接，不提供 NVIDIA 或 Apple SDK。CUDA build 仍需可用的 CUDA Toolkit；必要时以 `CUDA_TOOLKIT_TARGET_DIR` 选择目标 Toolkit 的 `targets/` 子树。运行设备需要驱动与 cuBLAS 动态库：从 CUDA Toolkit 目录或启动时激活的 Python 环境（`pip install nvidia-cublas`，仅支持 CUDA 12 的驱动用 `nvidia-cublas-cu12`）自动查找。缺少 cuBLAS 时聊天模型改用自带 kernel，速度较慢；图像、视频与音频编码器、嵌入模型和语音输出没有自带的矩阵乘 kernel，加载会明确报错。nvJPEG 可选，缺少时在 CPU 上解码 JPEG。具体设置见 [CUDA 后端说明](../../crates/backend/cuda/README.md)。不把构建机的 CUDA 动态库复制进包。
 
 从非 macOS 主机构建 Metal，必须设置有效的 `SDKROOT`，其中需有 Metal/Foundation frameworks；缺少 SDK 会在启动 Cargo 前明确失败。macOS 主机可使用 Xcode Command Line Tools 自动发现 SDK。SDK 链接成功也不等于已经在目标 GPU 完成验收。
 

@@ -134,11 +134,13 @@ Run `infer --help` for the full CLI reference and `infer doctor` to inspect dete
 
 | Component | Requirement |
 |---|---|
-| Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver to run; CUDA Toolkit 12.4+, CMake 3.20+, Ninja or Make, a C++ compiler and Python 3 to build |
+| Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver + cuBLAS to run; CUDA Toolkit 12.4+, CMake 3.20+, Ninja or Make, a C++ compiler and Python 3 to build |
 | macOS / Metal | Metal-capable Apple Silicon / Apple GPU |
 | Rust | `1.101.0`, pinned by `rust-toolchain.toml` (MSRV `1.101`) |
 | Checks and packaging | Python 3.12+, and Zig for release archives |
 | Video input | `ffmpeg` and `ffprobe` on the host |
+
+cuBLAS comes with a CUDA Toolkit, or from `pip install nvidia-cublas` (`nvidia-cublas-cu12` if the driver supports only CUDA 12) in the Python environment that is active when `infer` starts. Without it, chat models run slower, and models with image, video or audio encoders, embedding models and speech output do not load. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` loads a chat model without its encoders. nvJPEG (`nvidia-nvjpeg`) is optional and decodes JPEG on the GPU.
 
 Hosts without a supported GPU can still build, lint, and run host reference tests, but cannot execute models.
 
