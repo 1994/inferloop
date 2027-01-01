@@ -3,12 +3,12 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-/// Backend identifier for Linux CUDA builds.
+/// Backend identifier for Linux and Windows CUDA builds.
 pub const BACKEND_CUDA: &str = "cuda";
 /// Backend identifier for macOS Metal builds.
 pub const BACKEND_METAL: &str = "metal";
 /// Comma-separated list of supported production Rust target triples.
-pub const SUPPORTED_TARGETS_HINT: &str = "x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, aarch64-apple-darwin";
+pub const SUPPORTED_TARGETS_HINT: &str = "x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, aarch64-apple-darwin, x86_64-pc-windows-msvc";
 
 const DEFAULT_GLIBC_BASELINE: &str = "2.28";
 const CUDA_FEATURES: &[&str] = &[BACKEND_CUDA];
@@ -21,7 +21,7 @@ pub struct Plan<'a> {
     pub target: &'a str,
     /// Zig target triple (with `.glibc` suffix on Linux CUDA).
     pub zig_target: String,
-    /// Platform alias (`linux-cuda` or `macos-metal`).
+    /// Platform alias (`linux-cuda`, `windows-cuda` or `macos-metal`).
     pub platform: &'static str,
     /// Backend identifier (`cuda` or `metal`).
     pub backend: &'static str,
@@ -45,6 +45,7 @@ impl<'a> Plan<'a> {
             "aarch64-unknown-linux-gnu" => ("linux-cuda", BACKEND_CUDA, "aarch64"),
             "x86_64-apple-darwin" => ("macos-metal", BACKEND_METAL, "x86_64"),
             "aarch64-apple-darwin" => ("macos-metal", BACKEND_METAL, "aarch64"),
+            "x86_64-pc-windows-msvc" => ("windows-cuda", BACKEND_CUDA, "x86_64"),
             _ => {
                 return Err(format!(
                     "unsupported production target '{target}' (supported: {SUPPORTED_TARGETS_HINT}). \
@@ -58,8 +59,9 @@ impl<'a> Plan<'a> {
                 "{platform} conflicts with {target}; set TARGET explicitly"
             ));
         }
+        let has_glibc = target.ends_with("-linux-gnu");
         if let Some(version) = glibc
-            && (backend != BACKEND_CUDA
+            && (!has_glibc
                 || !matches!(
                     version,
                     "2.17" | "2.28" | "2.31" | "2.34" | "2.35" | "2.36" | "2.39" | "2.41"
@@ -75,12 +77,18 @@ impl<'a> Plan<'a> {
             platform: selected,
             backend,
             arch,
-            zig_target: if backend == BACKEND_CUDA {
+            zig_target: if has_glibc {
                 format!("{target}.{}", glibc.unwrap_or(DEFAULT_GLIBC_BASELINE))
             } else {
                 target.to_owned()
             },
         })
+    }
+
+    /// Whether this plan targets Windows, which builds natively with MSVC and never through Zig.
+    #[must_use]
+    pub fn is_windows(&self) -> bool {
+        self.target.ends_with("-windows-msvc")
     }
 
     /// Returns the Cargo features required for this plan's backend.
@@ -147,8 +155,15 @@ impl<'a> Plan<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error when cross-building Metal from a non-macOS host without a valid `SDKROOT`.
+    /// Returns an error when cross-building Metal from a non-macOS host without a valid `SDKROOT`,
+    /// or when building for Windows from another system.
     pub fn preflight(&self, host: &str) -> Result<(), String> {
+        if self.is_windows() && host != self.target {
+            return Err(format!(
+                "{} builds need the MSVC linker and run on a {} host only",
+                self.target, self.target
+            ));
+        }
         if self.backend == BACKEND_METAL && !host.ends_with("apple-darwin") {
             let sdk = PathBuf::from(env::var("SDKROOT").map_err(|_| {
                 "cross-building Metal requires SDKROOT pointing to a macOS SDK".to_owned()

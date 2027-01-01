@@ -47,12 +47,26 @@ fn target_drives_backend_not_host() {
 }
 
 #[test]
+fn windows_is_a_cuda_target_built_only_on_its_own_host() {
+    let plan = Plan::new("x86_64-pc-windows-msvc", "auto").expect("resolve windows cuda");
+    assert_eq!(
+        plan.json(),
+        r#"{"schema":2,"target":"x86_64-pc-windows-msvc","zig_target":"x86_64-pc-windows-msvc","platform":"windows-cuda","backend":"cuda","arch":"x86_64","features":["cuda"]}"#
+    );
+    assert!(plan.preflight("x86_64-pc-windows-msvc").is_ok());
+    assert!(plan.preflight("x86_64-unknown-linux-gnu").is_err());
+}
+
+#[test]
 fn invalid_platforms_and_abi_fail_closed() {
     for (target, platform) in [
         ("x86_64-unknown-linux-gnu", "macos-metal"),
         ("aarch64-apple-darwin.2.28", "auto"),
         ("x86_64-unknown-linux-gnu.99.99", "auto"),
-        ("x86_64-pc-windows-msvc", "auto"),
+        ("x86_64-pc-windows-msvc", "linux-cuda"),
+        ("x86_64-pc-windows-msvc.2.28", "auto"),
+        ("aarch64-pc-windows-msvc", "auto"),
+        ("x86_64-pc-windows-gnu", "auto"),
         ("aarch64-unknown-linux-musl", "auto"),
     ] {
         assert!(

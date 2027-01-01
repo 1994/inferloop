@@ -5,7 +5,7 @@
     reason = "Typed views of page-locked memory this buffer owns, for element types that promise every bit pattern is valid"
 )]
 use super::super::driver::{self, Function};
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
+#[cfg(fatbin_kernels)]
 use super::super::fatbin::embedded;
 use super::{Device, DeviceCopy};
 use infer_core::{Error, Result};
@@ -136,7 +136,7 @@ impl<T: DeviceCopy> PinnedHostBuffer<T> {
 #[must_use]
 pub const fn image_preprocess_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::IMAGE_PREPROCESS),
+        fatbin_kernels => Some(embedded::IMAGE_PREPROCESS),
         _ => None,
     }
 }
@@ -145,7 +145,7 @@ pub const fn image_preprocess_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn simt_attention_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::SIMT_ATTENTION),
+        fatbin_kernels => Some(embedded::SIMT_ATTENTION),
         _ => None,
     }
 }
@@ -154,7 +154,7 @@ pub const fn simt_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn shared_attention_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::SHARED_ATTENTION),
+        fatbin_kernels => Some(embedded::SHARED_ATTENTION),
         _ => None,
     }
 }
@@ -163,7 +163,7 @@ pub const fn shared_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn vector_attention_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::VECTOR_ATTENTION),
+        fatbin_kernels => Some(embedded::VECTOR_ATTENTION),
         _ => None,
     }
 }
@@ -172,7 +172,7 @@ pub const fn vector_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn combined_attention_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::COMBINED_ATTENTION),
+        fatbin_kernels => Some(embedded::COMBINED_ATTENTION),
         _ => None,
     }
 }
@@ -181,7 +181,7 @@ pub const fn combined_attention_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::FLASHINFER_PREFILL),
+        fatbin_kernels => Some(embedded::FLASHINFER_PREFILL),
         _ => None,
     }
 }
@@ -190,7 +190,7 @@ pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn cutlass_fmha_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::CUTLASS_FMHA),
+        fatbin_kernels => Some(embedded::CUTLASS_FMHA),
         _ => None,
     }
 }
@@ -199,7 +199,7 @@ pub const fn cutlass_fmha_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::FLASHINFER_QSA),
+        fatbin_kernels => Some(embedded::FLASHINFER_QSA),
         _ => None,
     }
 }
@@ -208,7 +208,7 @@ pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn flashinfer_fa3_sm90a_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::FLASHINFER_FA3_SM90A),
+        fatbin_kernels => Some(embedded::FLASHINFER_FA3_SM90A),
         _ => None,
     }
 }
@@ -217,7 +217,7 @@ pub const fn flashinfer_fa3_sm90a_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn flash_attention_3_sm90a_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::FLASH_ATTENTION_3_SM90A),
+        fatbin_kernels => Some(embedded::FLASH_ATTENTION_3_SM90A),
         _ => None,
     }
 }
@@ -226,7 +226,7 @@ pub const fn flash_attention_3_sm90a_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn deepgemm_sm90a_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::DEEPGEMM_SM90A),
+        fatbin_kernels => Some(embedded::DEEPGEMM_SM90A),
         _ => None,
     }
 }
@@ -235,7 +235,7 @@ pub const fn deepgemm_sm90a_image() -> Option<&'static [u8]> {
 #[must_use]
 pub const fn cutlass_fmha_sm90a_image() -> Option<&'static [u8]> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => Some(embedded::CUTLASS_FMHA_SM90A),
+        fatbin_kernels => Some(embedded::CUTLASS_FMHA_SM90A),
         _ => None,
     }
 }

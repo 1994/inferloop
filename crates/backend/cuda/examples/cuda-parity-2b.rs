@@ -342,7 +342,7 @@ fn load_reference(path: &str) -> Result<Reference, Box<dyn StdError>> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA parity checks require Linux");
+    eprintln!("CUDA parity checks require Linux or Windows");
     exit(1);
 }
 

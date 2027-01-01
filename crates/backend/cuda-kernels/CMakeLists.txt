@@ -275,7 +275,14 @@ if(_infer_has_compress_mode)
     list(APPEND _infer_common_nvcc_flags "--compress-mode=size")
 endif()
 
-set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
+if(CMAKE_HOST_WIN32)
+    # MSVC only preprocesses device code here. Vendored headers need its conforming preprocessor
+    # and a truthful `__cplusplus`.
+    set(_infer_host_strict_flag "")
+    list(APPEND _infer_common_nvcc_flags "-Xcompiler=/Zc:preprocessor,/Zc:__cplusplus")
+else()
+    set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
+endif()
 set(_infer_strict_fp_flags --fmad=false --ftz=false --prec-div=true --prec-sqrt=true)
 set(_infer_compile_db_entries "")
 set(_infer_all_outputs "")
@@ -344,16 +351,16 @@ function(infer_add_fatbin)
     set(_flags ${_infer_common_nvcc_flags})
     set(_target_spill_limit "${INFER_ALLOW_SPILL_BYTES}")
     if(ARG_FP_MODE STREQUAL "STRICT")
-        list(APPEND _flags ${_infer_strict_fp_flags} "-Xptxas=-v,--warn-on-spills" "${_infer_host_strict_flag}")
+        list(APPEND _flags ${_infer_strict_fp_flags} "-Xptxas=-v,--warn-on-spills" ${_infer_host_strict_flag})
     elseif(ARG_FP_MODE STREQUAL "FAST_MATH")
         # Third-party vendored FlashInfer (`d64` on `sm_100a`) allocates a single 8B local reload slot.
         set(_target_spill_limit "8")
         list(APPEND _flags --use_fast_math "-Xptxas=-v")
     elseif(ARG_FP_MODE STREQUAL "PROD" AND ARG_SPILL_BYTES)
         # Warnings are errors here, so a target with a stated spill limit leaves it to the script.
-        list(APPEND _flags "-Xptxas=-v" "${_infer_host_strict_flag}")
+        list(APPEND _flags "-Xptxas=-v" ${_infer_host_strict_flag})
     elseif(ARG_FP_MODE STREQUAL "PROD")
-        list(APPEND _flags "-Xptxas=-v,--warn-on-spills" "${_infer_host_strict_flag}")
+        list(APPEND _flags "-Xptxas=-v,--warn-on-spills" ${_infer_host_strict_flag})
     else()
         message(FATAL_ERROR "Unknown FP_MODE `${ARG_FP_MODE}` for ${ARG_NAME}")
     endif()
@@ -481,7 +488,7 @@ _infer_build_gencode(75 TRUE _check_common_gencode)
 set(_check_common_flags
     ${_infer_common_nvcc_flags}
     "-Xptxas=-v,--warn-on-spills"
-    "${_infer_host_strict_flag}"
+    ${_infer_host_strict_flag}
     -I "${INFER_KERNELS_DIR}"
     ${_check_common_gencode}
 )

@@ -1,7 +1,7 @@
 [graph]
 all-features = true
-# Check both deployment platforms, including dependencies hidden on this host.
-targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+# Check every deployment platforms, including dependencies hidden on this host.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 
 [advisories]
 unmaintained = "all"
@@ -55,6 +55,9 @@ skip = [
     { crate = "shlex@1.3.0", reason = "CUDA bindgen 0.69 requires 1.x; cc uses 2.x. Remove after the upstream bindgen upgrade." },
     { crate = "syn@2.0.119", reason = "tokenizers derive_builder still uses syn 2 while current serde and thiserror macros use syn 3; remove after upstream migration" },
     { crate = "thiserror@1.0.69", reason = "cutile IR and cuda-async require 1.x; the engine uses 2.x. Remove after the CUDA crates migrate." },
+    { crate = "windows-link@0.2.1", reason = "Paired with windows-sys 0.61 for tokio and libloading; clap's console crates and reqwest's system-proxy use 0.101. Remove together with the windows-sys 0.61 skip." },
+    { crate = "windows-sys@0.59.0", reason = "cuda-bindings uses bindgen 0.69, whose which 4 requires rustix 0.38. Only resolved with the Linux-only cuTile feature. Remove after the upstream bindgen upgrade." },
+    { crate = "windows-sys@0.61.2", reason = "tokio, mio and the CUDA backend use 0.61 while clap's console crates use 0.101. Remove when tokio and mio move." },
     { crate = "thiserror-impl@1.0.69", reason = "Macro paired with CUDA's thiserror 1.0.69. Remove together with the thiserror 1.x exception." },
 ]
 

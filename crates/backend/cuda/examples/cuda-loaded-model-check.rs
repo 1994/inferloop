@@ -131,6 +131,6 @@ fn generate(
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA model check requires Linux and an NVIDIA device");
+    eprintln!("CUDA model check requires Linux or Windows and an NVIDIA device");
     exit(1);
 }

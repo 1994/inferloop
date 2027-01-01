@@ -1,6 +1,6 @@
 //! Identities of candidate kernels, which tuning results are keyed by.
 //!
-//! Under `--features fatbin` on Linux, AOT kernels are fixed precompiled artifacts, so each
+//! Under `--features fatbin`, AOT kernels are fixed precompiled artifacts, so each
 //! query returns a deterministic `"fatbin:<digest>:..."` string keyable by `infer-cuda` tuning
 //! caches. The digest covers the fatbins the family's kernels load from, so a record measured
 //! against other kernel binaries never matches, while a change to an unrelated fatbin keeps it.
@@ -12,7 +12,7 @@ use infer_core::{Error, Result};
 pub use crate::contract::{AttentionShape, DenseSearch, Fp4Search, SwigluSearch};
 
 cfg_select! {
-    all(feature = "fatbin", target_os = "linux") => {
+    fatbin_kernels => {
         use sha2::{Digest, Sha256};
         use std::any::type_name;
 
@@ -82,7 +82,7 @@ pub fn recurrent_wy(
     splits: &[usize],
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(RECURRENT)?;
             Ok(splits
                 .iter()
@@ -107,7 +107,7 @@ pub fn fp8_candidates(
     aux_tile: usize,
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(PROJECTION)?;
             let mut out = Vec::with_capacity(row_tiles.len() * column_tiles.len() + 1);
             out.push(format!("{binaries}:fp8_quant:{shape:?}:{aux_tile}"));
@@ -134,7 +134,7 @@ pub fn fp4_candidates(
     search: Fp4Search<'_>,
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(PROJECTION)?;
             let mut out = Vec::with_capacity(search.tile_m.len() * search.tile_n.len() + 1);
             out.push(format!(
@@ -164,7 +164,7 @@ pub fn dense_prompt_candidates(
     tiles: &[[usize; 2]],
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(PROJECTION)?;
             Ok(tiles
                 .iter()
@@ -187,7 +187,7 @@ pub fn dense_candidates(
     search: DenseSearch<'_>,
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(PROJECTION)?;
             Ok(vec![format!(
                 "{binaries}:dense:{shape:?}:{}x{}:{}:{:?}:{}:{:?}",
@@ -215,7 +215,7 @@ pub fn swiglu_candidates(
     search: SwigluSearch<'_>,
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(PROJECTION)?;
             let mut out = Vec::with_capacity(search.tiles.len() + 1);
             out.push(format!(
@@ -244,7 +244,7 @@ pub fn gated_norm_candidates(
     occupancies: &[Option<i32>],
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(CORE)?;
             Ok(occupancies
                 .iter()
@@ -274,7 +274,7 @@ pub fn exact_recurrence(
     metadata_fields: usize,
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(RECURRENT)?;
             Ok(vec![format!(
                 "{binaries}:exact_recurrence:{shape:?}:{key_run}:{value_columns}:{metadata_fields}"
@@ -296,7 +296,7 @@ pub fn attention_candidates<E: DType>(
     query_tile: Option<usize>,
 ) -> Result<Vec<String>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(ATTENTION)?;
             Ok(vec![format!(
                 "{binaries}:attention:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{query_tile:?}",
@@ -325,7 +325,7 @@ pub fn attention_candidates<E: DType>(
 /// Fails when `fatbin` is unavailable on this build.
 pub fn greedy_reductions(_device: &Device, plan: &GreedyPlan) -> Result<String> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let binaries = binaries(CORE)?;
             Ok(format!(
                 "{binaries}:greedy:{}:{}:{}:{}",

@@ -132,7 +132,7 @@ pub fn execute(command: Command, backend_choice: backend::Selection) -> Result<(
         #[cfg(not(native_backend))]
         _ => Err(Error::unsupported(match backend_choice.kind {
             backend::BackendChoice::Cuda => {
-                "CUDA execution requires Linux and a build with --features cuda"
+                "CUDA execution requires Linux or Windows and a build with --features cuda"
             }
             backend::BackendChoice::Metal => {
                 "Metal backend requires macOS and a supported Metal device"

@@ -1,0 +1,27 @@
+name: Windows CUDA build environment
+description: Put MSVC on PATH and install the CUDA compiler and headers; no GPU is required.
+runs:
+  using: composite
+  steps:
+    # `nvcc` finds its host compiler on PATH. CUDA 13.2 supports Visual Studio 2022, not newer ones.
+    - name: Put MSVC on PATH
+      shell: pwsh
+      run: |
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $studio = & $vswhere -version '[17,18)' -products '*' -latest -property installationPath
+        $vars = "$studio\VC\Auxiliary\Build\vcvars64.bat"
+        cmd /c "`"$vars`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH)=' } |
+          Out-File -Append $env:GITHUB_ENV
+        $cl = cmd /c "`"$vars`" >nul && where cl" | Select-Object -First 1
+        if (-not $cl) { throw 'cl.exe not found' }
+        Split-Path $cl | Out-File -Append $env:GITHUB_PATH
+    - name: Cache CUDA toolkit
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/cuda
+        key: cuda-windows-${{ hashFiles('tools/cuda/windows_toolkit.py') }}
+    - name: Install CUDA compiler and headers
+      shell: bash
+      run: |
+        python tools/cuda/windows_toolkit.py "$HOME/cuda"
+        echo "CUDA_PATH=$(cygpath -m "$HOME/cuda")" >> "$GITHUB_ENV"

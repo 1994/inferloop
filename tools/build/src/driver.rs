@@ -194,7 +194,7 @@ pub struct LocalBuildOptions {
 /// Options for `infer-build build`.
 #[derive(Debug, Clone)]
 pub struct TargetBuildOptions {
-    /// Platform selector (`auto`, `linux-cuda`, or `macos-metal`).
+    /// Platform selector (`auto`, `linux-cuda`, `windows-cuda`, or `macos-metal`).
     pub platform: String,
     /// Optional target triple (with optional `.glibc` baseline).
     pub target: String,
@@ -233,7 +233,7 @@ impl Default for TargetBuildOptions {
 /// Options for `infer-build check-env` and `infer-build plan`.
 #[derive(Debug, Clone)]
 pub struct TargetQueryOptions {
-    /// Platform selector (`auto`, `linux-cuda`, or `macos-metal`).
+    /// Platform selector (`auto`, `linux-cuda`, `windows-cuda`, or `macos-metal`).
     pub platform: String,
     /// Optional target triple (with optional `.glibc` baseline).
     pub target: String,
@@ -416,7 +416,7 @@ fn collect_target_checks(
     let mut checks = Vec::new();
     let needs_native_probe = plan.target == host
         || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"))
-        || (plan.backend == BACKEND_CUDA && host.contains("-linux-"));
+        || (plan.backend == BACKEND_CUDA && !plan.is_windows() && host.contains("-linux-"));
     if needs_native_probe {
         let native = prepare_native(plan, probe);
         for (key, value) in native.env_updates {
@@ -425,7 +425,7 @@ fn collect_target_checks(
             }
         }
         checks.extend(native.checks);
-    } else if plan.backend == BACKEND_METAL {
+    } else {
         plan.preflight(host)?;
     }
 
@@ -558,9 +558,16 @@ fn gather_env_checks(
     let mut checks = Vec::new();
     let probe_native = plan.target == host
         || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"))
-        || (plan.backend == BACKEND_CUDA && host.contains("-linux-"));
+        || (plan.backend == BACKEND_CUDA && !plan.is_windows() && host.contains("-linux-"));
     if probe_native {
         checks.extend(prepare_native(plan, probe).checks);
+    } else if plan.is_windows() {
+        checks.push(CheckEntry {
+            severity: CheckSeverity::Error,
+            component: "windows-host",
+            detail: plan.preflight(host).err().unwrap_or_default(),
+            fix: Some("Run this on Windows with Visual Studio 2022 and a CUDA Toolkit".to_owned()),
+        });
     } else if plan.backend == BACKEND_METAL {
         match plan.preflight(host) {
             Ok(()) => checks.push(CheckEntry {

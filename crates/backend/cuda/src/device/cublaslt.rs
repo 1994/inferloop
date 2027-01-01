@@ -90,11 +90,15 @@ static PROBE: OnceLock<LibraryProbeStatus> = OnceLock::new();
     reason = "Audited loader: opening the toolkit library the build already targets by its soname"
 )]
 fn open_library() -> Option<libloading::Library> {
-    // Ensure `libcublasLt` is probed first in case `libcublas` sits alongside it without global ld cache.
+    // cuBLAS depends on cuBLASLt. Loaded first, it is found even when the system's own search
+    // covers neither directory.
     let _ = vendor_fp8::available();
     let (library, status) = open_toolkit_library(
         "cublas",
-        &["libcublas.so.13", "libcublas.so.12", "libcublas.so"],
+        cfg_select! {
+            target_os = "windows" => &["cublas64_13.dll", "cublas64_12.dll"],
+            _ => &["libcublas.so.13", "libcublas.so.12", "libcublas.so"],
+        },
         |path| {
             // SAFETY: dlopen of a toolkit soname or discovered library path; stays alive in `Api`.
             unsafe { libloading::Library::new(path) }

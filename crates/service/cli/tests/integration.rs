@@ -24,7 +24,10 @@ fn cuda_remains_primary_and_explicit_unavailable_backend_does_not_fallback() {
     // Check the built binary against target/feature facts, independently of its cfg aliases.
     assert_eq!(
         report["backends"]["cuda"]["implemented"],
-        cfg!(all(target_os = "linux", feature = "cuda"))
+        cfg!(all(
+            any(target_os = "linux", target_os = "windows"),
+            feature = "cuda"
+        ))
     );
     assert_eq!(
         report["backends"]["metal"]["implemented"],
@@ -49,7 +52,10 @@ fn cuda_remains_primary_and_explicit_unavailable_backend_does_not_fallback() {
     );
     let last = stderr.lines().last().unwrap_or_default();
     let error: Value = serde_json::from_str(last).unwrap();
-    let expected_code = if cfg!(all(target_os = "linux", feature = "cuda")) {
+    let expected_code = if cfg!(all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "cuda"
+    )) {
         "Backend"
     } else {
         "Unsupported"
@@ -58,7 +64,7 @@ fn cuda_remains_primary_and_explicit_unavailable_backend_does_not_fallback() {
     if cfg!(target_os = "macos") {
         assert_eq!(
             error["message"],
-            "CUDA execution requires Linux and a build with --features cuda"
+            "CUDA execution requires Linux or Windows and a build with --features cuda"
         );
     }
     assert!(

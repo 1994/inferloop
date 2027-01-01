@@ -12,6 +12,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA provider check requires Linux");
+    eprintln!("CUDA provider check requires Linux or Windows");
     exit(1);
 }

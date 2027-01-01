@@ -10,9 +10,9 @@ infer-build: native and cross-platform build driver for infer-cli
 
 USAGE:
   infer-build local-build [--profile <release|dev|NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--package <PKG>] [--example <NAME>] [--dry-run] [-- <cargo-args>...]
-  infer-build build [--platform <auto|linux-cuda|macos-metal>] [--target <TRIPLE[.GLIBC]>] [--profile <NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--package <PKG>] [--example <NAME>] [--dry-run] [-- <cargo-args>...]
-  infer-build check-env [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|macos-metal>]
-  infer-build plan [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|macos-metal>]
+  infer-build build [--platform <auto|linux-cuda|windows-cuda|macos-metal>] [--target <TRIPLE[.GLIBC]>] [--profile <NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--package <PKG>] [--example <NAME>] [--dry-run] [-- <cargo-args>...]
+  infer-build check-env [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|windows-cuda|macos-metal>]
+  infer-build plan [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|windows-cuda|macos-metal>]
   infer-build help
 
 NOTES:
@@ -44,7 +44,7 @@ pub enum Command {
     },
     /// Native or cross-target build.
     Build {
-        /// Platform selector (`auto`, `linux-cuda`, `macos-metal`).
+        /// Platform selector (`auto`, `linux-cuda`, `windows-cuda`, `macos-metal`).
         platform: String,
         /// Target triple with optional `.glibc`.
         target: String,

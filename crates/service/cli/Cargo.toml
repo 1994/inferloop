@@ -59,7 +59,7 @@ infer-workloads.workspace = true
 infer-kernel-api.workspace = true
 half.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 infer-frontdoor = { workspace = true, optional = true }
 infer-storage-sql = { workspace = true, optional = true }
 infer-diagnose = { workspace = true, optional = true }

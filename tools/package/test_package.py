@@ -143,9 +143,6 @@ class PackageTests(unittest.TestCase):
             ]
             for binary in [str(package.planner()), cuda]:
                 for target, target_os in targets:
-                    # The packaging contract still rejects Windows production packages.
-                    if binary != cuda and target_os == "windows":
-                        continue
                     for feature in [False, True]:
                         with self.subTest(binary=binary, target=target, feature=feature):
                             env = {
@@ -167,7 +164,7 @@ class PackageTests(unittest.TestCase):
                             )
                             flags = set(result.stdout.splitlines())
                             expected = set()
-                            if target_os == "linux" and feature:
+                            if target_os in ("linux", "windows") and feature:
                                 expected = {"cuda_backend", "native_backend"}
                             elif target_os == "macos":
                                 expected = {"metal_backend", "native_backend"}
@@ -245,6 +242,29 @@ class PackageTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"SDKROOT has no Metal.framework", result.stderr)
+
+    def test_windows_packages_hold_a_pe_built_by_msvc(self):
+        plan = package.resolve("auto", "x86_64-pc-windows-msvc")
+        self.assertEqual(plan["platform"], "windows-cuda")
+        self.assertEqual(package.binary_name(plan), "infer.exe")
+        for system in ("Windows", "Linux", "Darwin"):
+            with patch.object(package.platform, "system", return_value=system):
+                self.assertEqual(package.cargo("zigbuild", plan)[:2], ["cargo", "build"])
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "infer.exe"
+            image = bytearray(0x86)
+            image[:2] = b"MZ"
+            image[60:64] = (0x80).to_bytes(4, "little")
+            image[0x80:0x86] = b"PE\0\0" + (0x8664).to_bytes(2, "little")
+            binary.write_bytes(image)
+            package.check_binary(binary, plan)
+            image[0x84:0x86] = (0xAA64).to_bytes(2, "little")
+            binary.write_bytes(image)
+            with self.assertRaisesRegex(ValueError, "architecture"):
+                package.check_binary(binary, plan)
+            binary.write_bytes(elf("x86_64"))
+            with self.assertRaisesRegex(ValueError, "PE executable"):
+                package.check_binary(binary, plan)
 
     def test_corruption_traversal_duplicates_and_unlisted_files_fail(self):
         for corrupt, extra in [

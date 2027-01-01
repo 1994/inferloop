@@ -72,12 +72,15 @@ static PROBE: OnceLock<LibraryProbeStatus> = OnceLock::new();
 fn open_library() -> Option<libloading::Library> {
     let (library, status) = open_toolkit_library(
         "nvjpeg",
-        &[
-            "libnvjpeg.so.13",
-            "libnvjpeg.so.12",
-            "libnvjpeg.so.11",
-            "libnvjpeg.so",
-        ],
+        cfg_select! {
+            target_os = "windows" => &["nvjpeg64_13.dll", "nvjpeg64_12.dll", "nvjpeg64_11.dll"],
+            _ => &[
+                "libnvjpeg.so.13",
+                "libnvjpeg.so.12",
+                "libnvjpeg.so.11",
+                "libnvjpeg.so",
+            ],
+        },
         |path| {
             // SAFETY: these are standard nvJPEG sonames or discovered paths; Api keeps it alive.
             unsafe { libloading::Library::new(path) }

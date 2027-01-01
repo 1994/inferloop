@@ -3,6 +3,8 @@
 //! Linux binaries often run in containers or virtual environments where `libcublas.so.*`,
 //! `libcublasLt.so.*`, or `libnvjpeg.so.*` live under `/usr/local/cuda`, `/opt/cuda`, Conda, or
 //! Python `nvidia/*` wheel directories that are absent from `LD_LIBRARY_PATH` and `/etc/ld.so.cache`.
+//! On Windows the installer puts the toolkit's `bin` on `PATH`, but Conda and wheel directories are
+//! as invisible to the loader there.
 //! Keeping path discovery here lets each audited FFI loader retain its minimal `unsafe` `dlopen`
 //! call without duplicating search logic.
 
@@ -21,20 +23,42 @@ const ENV_TOOLKIT_VARS: [&str; 4] = [
     "CUDA_ROOT",
     "CUDA_TOOLKIT_ROOT_DIR",
 ];
-const STANDARD_TOOLKIT_ROOTS: [&str; 2] = ["/usr/local/cuda", "/opt/cuda"];
-const VERSIONED_PARENT_DIRS: [&str; 2] = ["/usr/local", "/opt"];
-const SYSTEM_DISTRO_LIB_DIRS: [&str; 3] = [
-    "/usr/lib/x86_64-linux-gnu",
-    "/usr/lib/aarch64-linux-gnu",
-    "/usr/lib64",
-];
-const PYTHON_SYSTEM_PREFIXES: [&str; 2] = ["/usr/local/lib", "/usr/lib"];
-const TOOLKIT_SUBDIRS: [&str; 4] = [
-    "lib64",
-    "targets/x86_64-linux/lib",
-    "targets/aarch64-linux/lib",
-    "lib",
-];
+
+cfg_select! {
+    target_os = "windows" => {
+        const STANDARD_TOOLKIT_ROOTS: &[&str] = &[];
+        const VERSIONED_PARENT_DIRS: &[&str] =
+            &[r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"];
+        /// What precedes the version in the name of an installed toolkit's directory.
+        pub const VERSIONED_DIR_PREFIX: &str = "v";
+        const SYSTEM_LIB_DIRS: &[&str] = &[];
+        const PYTHON_SYSTEM_PREFIXES: &[&str] = &[];
+        /// CUDA 13 moved its libraries below `bin` into one directory per architecture.
+        const TOOLKIT_SUBDIRS: &[&str] = &[r"bin\x64", "bin"];
+        const CONDA_LIB_DIR: &str = r"Library\bin";
+        const WHEEL_LIB_DIRS: &[&str] = &[r"bin\x86_64", "bin"];
+    }
+    _ => {
+        const STANDARD_TOOLKIT_ROOTS: &[&str] = &["/usr/local/cuda", "/opt/cuda"];
+        const VERSIONED_PARENT_DIRS: &[&str] = &["/usr/local", "/opt"];
+        /// What precedes the version in the name of an installed toolkit's directory.
+        pub const VERSIONED_DIR_PREFIX: &str = "cuda-";
+        const SYSTEM_LIB_DIRS: &[&str] = &[
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+        ];
+        const PYTHON_SYSTEM_PREFIXES: &[&str] = &["/usr/local/lib", "/usr/lib"];
+        const TOOLKIT_SUBDIRS: &[&str] = &[
+            "lib64",
+            "targets/x86_64-linux/lib",
+            "targets/aarch64-linux/lib",
+            "lib",
+        ];
+        const CONDA_LIB_DIR: &str = "lib";
+        const WHEEL_LIB_DIRS: &[&str] = &["lib"];
+    }
+}
 
 /// Resolution outcome for one runtime-loaded CUDA vendor shared library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -47,6 +71,12 @@ pub struct LibraryProbeStatus {
     pub searched_dirs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Where Windows keeps the driver's libraries.
+#[cfg(target_os = "windows")]
+pub fn system_directory() -> Option<PathBuf> {
+    Some(PathBuf::from(var_os("SystemRoot")?).join("System32"))
 }
 
 /// Candidate library directories discovered from the active environment, ordered by priority.
@@ -68,11 +98,11 @@ pub fn search_directories() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     collect_toolkit_env_and_standard(&env_roots, &mut out, &mut seen);
-    collect_versioned_under_parents(&VERSIONED_PARENT_DIRS, &mut out, &mut seen);
-    for dir in SYSTEM_DISTRO_LIB_DIRS {
+    collect_versioned_under_parents(VERSIONED_PARENT_DIRS, &mut out, &mut seen);
+    for dir in SYSTEM_LIB_DIRS {
         push_existing_dir(&mut out, &mut seen, Path::new(dir));
     }
-    collect_python_and_conda_dirs(&conda_roots, &PYTHON_SYSTEM_PREFIXES, &mut out, &mut seen);
+    collect_python_and_conda_dirs(&conda_roots, PYTHON_SYSTEM_PREFIXES, &mut out, &mut seen);
     out
 }
 
@@ -204,7 +234,7 @@ pub fn versioned_cuda_roots(parent: &Path) -> Vec<PathBuf> {
     let mut matches: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(version_str) = name.strip_prefix("cuda-")
+        if let Some(version_str) = name.strip_prefix(VERSIONED_DIR_PREFIX)
             && entry.path().is_dir()
         {
             matches.push((parse_version_key(version_str), name, entry.path()));
@@ -240,8 +270,14 @@ fn collect_python_and_conda_dirs(
     seen: &mut BTreeSet<PathBuf>,
 ) {
     for root in conda_roots {
-        push_existing_dir(out, seen, &root.join("lib"));
-        push_nvidia_wheel_libs_under(&root.join("lib"), &["site-packages"], out, seen);
+        push_existing_dir(out, seen, &root.join(CONDA_LIB_DIR));
+        cfg_select! {
+            // One interpreter per environment, so its packages are not below a version.
+            target_os = "windows" => {
+                push_wheel_libs(&root.join(r"Lib\site-packages\nvidia"), out, seen);
+            }
+            _ => push_nvidia_wheel_libs_under(&root.join("lib"), &["site-packages"], out, seen),
+        }
     }
     for prefix in system_lib_prefixes {
         push_nvidia_wheel_libs_under(
@@ -268,19 +304,22 @@ fn push_nvidia_wheel_libs_under(
             continue;
         }
         for pkg_dir in package_dirs {
-            let nvidia_dir = entry.path().join(pkg_dir).join("nvidia");
-            let Ok(wheels) = read_dir(&nvidia_dir) else {
-                continue;
-            };
-            let mut wheel_libs: Vec<PathBuf> = wheels
-                .flatten()
-                .map(|wheel| wheel.path().join("lib"))
-                .filter(|dir| dir.is_dir())
-                .collect();
-            wheel_libs.sort();
-            for dir in wheel_libs {
-                push_existing_dir(out, seen, &dir);
-            }
+            push_wheel_libs(&entry.path().join(pkg_dir).join("nvidia"), out, seen);
         }
+    }
+}
+
+/// The library directories of the NVIDIA wheels installed below `nvidia_dir`.
+fn push_wheel_libs(nvidia_dir: &Path, out: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>) {
+    let Ok(wheels) = read_dir(nvidia_dir) else {
+        return;
+    };
+    let mut wheel_libs: Vec<PathBuf> = wheels
+        .flatten()
+        .flat_map(|wheel| WHEEL_LIB_DIRS.iter().map(move |dir| wheel.path().join(dir)))
+        .collect();
+    wheel_libs.sort();
+    for dir in wheel_libs {
+        push_existing_dir(out, seen, &dir);
     }
 }

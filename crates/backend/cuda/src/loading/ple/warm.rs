@@ -4,8 +4,7 @@ use crate::device::host_memory::available_bytes;
 use infer_core::{Error, ErrorCode, Result};
 use infer_models::PleHostTable;
 use std::fs::File;
-use std::io;
-use std::os::unix::fs::FileExt;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
@@ -81,15 +80,17 @@ fn read_through(table: &PleHostTable, stop: &AtomicBool) -> io::Result<usize> {
     let mut covered = 0;
     let mut mapping = true;
     for (index, range) in table.file_ranges().iter().enumerate() {
-        let file = File::open(&range.path)?;
+        let mut file = File::open(&range.path)?;
+        file.seek(SeekFrom::Start(
+            u64::try_from(range.offset).map_err(io::Error::other)?,
+        ))?;
         let mut done = 0;
         while done < range.byte_len {
             if stop.load(Ordering::Relaxed) {
                 return Ok(covered);
             }
             let want = (range.byte_len - done).min(chunk.len());
-            let at = u64::try_from(range.offset + done).map_err(io::Error::other)?;
-            file.read_exact_at(&mut chunk[..want], at)?;
+            file.read_exact(&mut chunk[..want])?;
             // A host that cannot map ahead refuses the first chunk; the read alone still helps.
             mapping = mapping && table.map_ahead(index, done, want);
             done += want;

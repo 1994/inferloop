@@ -222,6 +222,6 @@ fn synthetic_image(kind: u8) -> infer_model_input::RawImage {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA multimodal generation requires Linux");
+    eprintln!("CUDA multimodal generation requires Linux or Windows");
     exit(1);
 }

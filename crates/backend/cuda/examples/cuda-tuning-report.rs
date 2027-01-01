@@ -21,5 +21,5 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
 #[cfg(not(cuda_backend))]
 fn main() {
-    eprintln!("This diagnostic requires Linux and the cuda feature.");
+    eprintln!("This diagnostic requires Linux or Windows and the cuda feature.");
 }

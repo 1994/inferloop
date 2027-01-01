@@ -5,6 +5,6 @@ use std::path::Path;
 
 pub fn load(_path: &Path, _memory_bytes: u64, _selection: &Selection) -> Result<SelectedBackend> {
     Err(Error::unsupported(
-        "CUDA execution requires Linux and a build with --features cuda",
+        "CUDA execution requires Linux or Windows and a build with --features cuda",
     ))
 }

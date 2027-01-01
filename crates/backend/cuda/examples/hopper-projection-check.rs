@@ -78,5 +78,5 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
 #[cfg(not(cuda_backend))]
 fn main() {
-    eprintln!("This verification binary requires Linux and the cuda-aot feature.");
+    eprintln!("This verification binary requires Linux or Windows and the cuda-aot feature.");
 }

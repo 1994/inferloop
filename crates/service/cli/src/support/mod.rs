@@ -10,7 +10,7 @@ pub use engine::{config, configured_engine, selected_engine};
 mod json;
 pub use json::{print, read_json, write_json};
 mod logging;
-#[cfg(any(all(test, unix), cuda_backend))]
+#[cfg(any(test, cuda_backend))]
 pub use logging::is_interactive_tty;
 pub use logging::{flush as flush_logs, init as init_logging};
 #[cfg(native_backend)]

@@ -3,7 +3,7 @@
 use crate::contract::Kernels;
 
 cfg_select! {
-    all(feature = "fatbin", target_os = "linux") => {
+    fatbin_kernels => {
         use super::{
             attention::{FatbinAttention, preload as preload_attention},
             block_residual::FatbinBlockResidual,
@@ -56,7 +56,7 @@ cfg_select! {
 #[must_use]
 pub fn kernels(ordinal: usize) -> Kernels {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             let _ = core_entries(ordinal);
             preload_attention(ordinal);
             preload_vision(ordinal);

@@ -61,17 +61,23 @@ serde.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 infer-speculation = { workspace = true, optional = true }
 infer-cuda-kernels = { workspace = true, optional = true }
 infer-state = { workspace = true, optional = true }
 infer-executor = { workspace = true, optional = true }
-infer-cuda-cutile = { workspace = true, optional = true }
-cutile = { workspace = true, optional = true }
-cuda-core = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 futures-channel = { workspace = true, optional = true }
+
+# cuTile has no Windows toolchain.
+[target.'cfg(target_os = "linux")'.dependencies]
+infer-cuda-cutile = { workspace = true, optional = true }
+cutile = { workspace = true, optional = true }
+cuda-core = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 infer-backend-conformance.workspace = true

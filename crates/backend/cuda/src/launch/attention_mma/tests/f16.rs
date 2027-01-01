@@ -27,10 +27,9 @@ fn fp16_selection_identity_is_distinct_from_bf16_and_canonical() {
 
 #[test]
 fn fp16_support_matches_flashinfer_geometry_bounds() {
-    let compiled = cfg!(target_os = "linux");
     for arch in ["sm_80", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120"] {
-        assert_eq!(supported(arch, HEADS, KV_HEADS, DIM, 128, 0), compiled);
-        assert_eq!(supported(arch, 16, 2, 128, 128, 2048), compiled);
+        assert!(supported(arch, HEADS, KV_HEADS, DIM, 128, 0));
+        assert!(supported(arch, 16, 2, 128, 128, 2048));
     }
     assert!(!supported("sm_75", HEADS, KV_HEADS, DIM, 128, 0));
     assert!(!supported("sm_120", 7, 4, DIM, 128, 0));

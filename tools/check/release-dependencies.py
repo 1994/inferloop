@@ -43,11 +43,16 @@ def load_package_tools():
 
 
 # The production graphs the plan names. Each runner checks the one it can resolve from a warm
-# cache; `--all` checks both, which is what a record refresh and a local run use.
-PRODUCTION_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
+# cache; `--all` checks every one, which is what a record refresh and a local run use.
+PRODUCTION_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+)
 HOST_TARGET = {
     "linux": "x86_64-unknown-linux-gnu",
     "darwin": "aarch64-apple-darwin",
+    "win32": "x86_64-pc-windows-msvc",
 }
 
 

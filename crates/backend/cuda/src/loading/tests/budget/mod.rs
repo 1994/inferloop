@@ -371,10 +371,7 @@ fn half_precision_kv_only_excludes_fp16_attention_profile() -> Result<()> {
         }
         weights.attention_profile = crate::AttentionProfile::Bf16;
         for architecture in ["sm_100", "sm_120"] {
-            assert_eq!(
-                eligible(architecture, &graph, &weights, 128),
-                cfg!(target_os = "linux")
-            );
+            assert!(eligible(architecture, &graph, &weights, 128));
         }
     }
     Ok(())
@@ -650,7 +647,6 @@ fn attention_graph(lanes: usize) -> Result<(DataflowGraph, TensorId)> {
 #[test]
 fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
     let (graph, state) = attention_graph(128)?;
-    let compiled = cfg!(target_os = "linux");
     for architecture in ["sm_80", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120"] {
         for fp8 in [false, true] {
             let mut weights = fixture_weights();
@@ -664,12 +660,11 @@ fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
                 crate::AttentionProfile::Fp16,
             ] {
                 weights.attention_profile = profile;
-                let target = compiled
-                    && match profile {
-                        crate::AttentionProfile::Canonical => false,
-                        crate::AttentionProfile::Bf16 => true,
-                        crate::AttentionProfile::Fp16 => fp8,
-                    };
+                let target = match profile {
+                    crate::AttentionProfile::Canonical => false,
+                    crate::AttentionProfile::Bf16 => true,
+                    crate::AttentionProfile::Fp16 => fp8,
+                };
                 assert_eq!(eligible(architecture, &graph, &weights, 128,), target);
                 for draft in [false, true] {
                     assert_eq!(
@@ -703,7 +698,6 @@ fn target_attention_profile_eligibility_matrix_is_explicit() -> Result<()> {
 #[test]
 fn mixed_fp8_and_f32_graph_is_decided_per_attention_node() -> Result<()> {
     let (mut graph, fp8_state) = attention_graph(128)?;
-    let compiled = cfg!(target_os = "linux");
     // Keep the FP8 node (index 3) and add a sibling F32 target node. Under `Bf16`, both nodes
     // are eligible (`FlashInfer` runs the model's own KV dtype). Under `Fp16`, only the FP8
     // node is eligible.
@@ -718,21 +712,30 @@ fn mixed_fp8_and_f32_graph_is_decided_per_attention_node() -> Result<()> {
     weights.prefill_width = 128;
     weights.attention_profile = crate::AttentionProfile::Bf16;
     weights.kv_scales.insert(fp8_state, [1.0, 1.0]);
-    assert_eq!(eligible("sm_120", &graph, &weights, 128), compiled);
-    assert_eq!(
-        node_eligible("sm_120", &graph.nodes[3], &weights, false, 128),
-        compiled
-    );
-    assert_eq!(
-        node_eligible("sm_120", &graph.nodes[4], &weights, false, 128),
-        compiled
-    );
+    assert!(eligible("sm_120", &graph, &weights, 128));
+    assert!(node_eligible(
+        "sm_120",
+        &graph.nodes[3],
+        &weights,
+        false,
+        128
+    ));
+    assert!(node_eligible(
+        "sm_120",
+        &graph.nodes[4],
+        &weights,
+        false,
+        128
+    ));
     weights.attention_profile = crate::AttentionProfile::Fp16;
-    assert_eq!(eligible("sm_120", &graph, &weights, 128), compiled);
-    assert_eq!(
-        node_eligible("sm_120", &graph.nodes[3], &weights, false, 128),
-        compiled
-    );
+    assert!(eligible("sm_120", &graph, &weights, 128));
+    assert!(node_eligible(
+        "sm_120",
+        &graph.nodes[3],
+        &weights,
+        false,
+        128
+    ));
     assert!(!node_eligible(
         "sm_120",
         &graph.nodes[4],
@@ -743,7 +746,7 @@ fn mixed_fp8_and_f32_graph_is_decided_per_attention_node() -> Result<()> {
     // The draft proposal keeps its existing F32-KV behavior in the same graph.
     weights.attention_profile = crate::AttentionProfile::Bf16;
     for node in &graph.nodes[3..] {
-        assert_eq!(node_eligible("sm_120", node, &weights, true, 128), compiled);
+        assert!(node_eligible("sm_120", node, &weights, true, 128));
     }
     // Canonical never routes either node to the BF16 target path, even with FP8 KV.
     weights.attention_profile = crate::AttentionProfile::Canonical;

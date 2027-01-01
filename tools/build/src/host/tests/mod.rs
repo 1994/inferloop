@@ -509,3 +509,32 @@ fn zig_toolchain_reports_clear_fix_hints_when_absent() {
             .contains("make local-build")
     );
 }
+
+#[test]
+fn prepare_native_windows_finds_exe_tools_and_needs_msvc_but_no_bindgen_or_zig() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_PATH".to_owned(), "/cuda".to_owned());
+    probe.add_file("/cuda/include/cuda.h", "#define CUDA_VERSION 13020\n");
+    probe.add_file("/cuda/bin/nvcc.exe", "");
+    for tool in ["cmake.exe", "ninja.exe", "python.exe"] {
+        probe.add_file(Path::new("/tools").join(tool), "");
+    }
+    probe.path_entries.push(PathBuf::from("/tools"));
+
+    let plan = Plan::new("x86_64-pc-windows-msvc", "auto").expect("windows plan");
+    assert!(!needs_zig(&plan, "x86_64-pc-windows-msvc", true));
+    let report = prepare_native(&plan, &probe);
+    assert!(report.format_errors().contains("cl.exe"));
+
+    probe.add_file("/tools/cl.exe", "");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_NVCC").map(PathBuf::from),
+        Some(Path::new("/cuda").join("bin/nvcc.exe"))
+    );
+    assert!(!envs.contains_key("LIBCLANG_PATH"));
+}

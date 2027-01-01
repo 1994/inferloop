@@ -90,6 +90,6 @@ fn main() -> infer_core::Result<()> {
 fn main() {
     use std::process::exit;
 
-    eprintln!("CUDA correctness checks require Linux");
+    eprintln!("CUDA correctness checks require Linux or Windows");
     exit(1);
 }

@@ -14,7 +14,7 @@ const METADATA_FIELDS: usize = 4;
 const ROTARY_AXES: usize = 3;
 
 cfg_select! {
-    all(feature = "fatbin", target_os = "linux") => {
+    fatbin_kernels => {
         use super::projection::{
             dense_matvec_direct, fp8_matvec_direct, initialize_fp4_probe_direct,
             load_rotary_direct, nvfp4_matvec_direct, update_metadata_direct, update_rotary_direct,
@@ -42,7 +42,7 @@ pub fn dense_matvec<T: DType>(
     geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => dense_matvec_direct(device, x, w, geometry),
+        fatbin_kernels => dense_matvec_direct(device, x, w, geometry),
         _ => {
             let _ = (device, x, w, geometry);
             unsupported("dense_matvec")
@@ -60,7 +60,7 @@ pub fn fp8_matvec(
     geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => fp8_matvec_direct(device, x, weights, geometry),
+        fatbin_kernels => fp8_matvec_direct(device, x, weights, geometry),
         _ => {
             let _ = (device, x, weights, geometry);
             unsupported("fp8_matvec")
@@ -79,7 +79,7 @@ pub fn nvfp4_matvec(
     geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             nvfp4_matvec_direct(device, x, weights, scaling, geometry)
         }
         _ => {
@@ -100,7 +100,7 @@ pub fn initialize_fp4_probe(
     geometry: ProbeGeometry,
 ) -> Result<()> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             initialize_fp4_probe_direct(device, input, quantized, scale, geometry)
         }
         _ => {
@@ -120,7 +120,7 @@ pub fn pack_parameters(
     bias: Buffer<'_, f32>,
 ) -> Result<()> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             pack_parameters_direct(device, parameters, rate, bias)
         }
         _ => {
@@ -139,7 +139,7 @@ pub fn update_metadata(
     values: [i32; METADATA_FIELDS],
 ) -> Result<()> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             update_metadata_direct(graph, output, values)
         }
         _ => {
@@ -159,7 +159,7 @@ pub fn update_rotary(
     position: [usize; ROTARY_AXES],
 ) -> Result<()> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => {
+        fatbin_kernels => {
             update_rotary_direct(graph, output, values, position)
         }
         _ => {
@@ -174,7 +174,7 @@ pub fn update_rotary(
 /// Fails when buffer extents disagree or the launch fails.
 pub fn load_rotary(device: &Device, output: Buffer<'_, i32>) -> Result<()> {
     cfg_select! {
-        all(feature = "fatbin", target_os = "linux") => load_rotary_direct(device, output),
+        fatbin_kernels => load_rotary_direct(device, output),
         _ => {
             let _ = (device, output);
             unsupported("load_rotary")
