@@ -1,6 +1,6 @@
 use super::error::RequestError;
 use super::ids;
-use super::request::OpaqueJson;
+use super::request::{OpaqueJson, RequestedOutput};
 use super::{ApiResult, GenerationRequest, TextState, ToolPolicy};
 use crate::constants::TOKEN_STAGING_BYTES;
 use crate::cpu::CpuContext;
@@ -9,7 +9,7 @@ use axum::http::HeaderMap;
 use infer_core::{Error, ErrorCode, FinishReason, RequestId, SessionId};
 use infer_ir::{CanonicalRequest, FinishedState, RequestInput, Workload, WorkloadOutput};
 use infer_observe::trace::TraceContext;
-use infer_runtime::{CompletedRequest, EngineOutput};
+use infer_runtime::{CompletedRequest, EngineOutput, ResolvedLengthLimits};
 use serde::Serialize;
 use std::mem::take;
 use std::result::Result as StdResult;
@@ -58,7 +58,8 @@ struct Encoding {
     id: RequestId,
     model: infer_core::ModelId,
     session: Option<SessionId>,
-    max_new_tokens: usize,
+    output: RequestedOutput,
+    limits: ResolvedLengthLimits,
     sampling: infer_ir::Sampling,
 }
 
@@ -117,6 +118,12 @@ impl Encoding {
             )
         };
         self.count.store(tokens.len(), Ordering::Relaxed);
+        let max_new_tokens = match self.output {
+            RequestedOutput::Explicit(budget) => budget,
+            RequestedOutput::Default(budget) => {
+                budget.min(self.limits.remaining_output(tokens.len())?)
+            }
+        };
         let constraint = self
             .constraint
             .as_ref()
@@ -152,9 +159,7 @@ impl Encoding {
                     tokens: tokens.into(),
                     media,
                 },
-                workload: Workload::Generate {
-                    max_new_tokens: self.max_new_tokens,
-                },
+                workload: Workload::Generate { max_new_tokens },
                 qos: infer_ir::Qos::default(),
                 sampling: self.sampling,
                 prefix_boundary,
@@ -237,9 +242,11 @@ pub(super) async fn prepare(
     validate_capabilities(state, &request, &policy)?;
     let inspection = state.handle.inspect().await?;
     let limits = inspection.lengths;
-    // An explicit budget over the service cap is a parameter error; an omitted budget uses the
-    // bounded default and is only lowered by the cap. Neither silently truncates the prompt.
-    if requested.explicit && requested.tokens > limits.output_cap {
+    // An explicit budget over the service cap is a parameter error; an omitted budget is only
+    // lowered by the cap. Neither silently truncates the prompt.
+    if let RequestedOutput::Explicit(tokens) = requested
+        && tokens > limits.output_cap
+    {
         let param = if request.max_completion_tokens.is_some() {
             "max_completion_tokens"
         } else {
@@ -248,13 +255,13 @@ pub(super) async fn prepare(
         return Err(RequestError::value(
             param,
             format!("at most {} tokens", limits.output_cap),
-            requested.tokens,
+            tokens,
         )
         .into());
     }
-    let max_new_tokens = requested.tokens.min(limits.output_cap);
+    let (RequestedOutput::Explicit(budget) | RequestedOutput::Default(budget)) = requested;
     let bytes = request
-        .preparation_bytes(max_new_tokens)?
+        .preparation_bytes(budget.min(limits.output_cap))?
         .checked_add(if policy.constraint().is_some() {
             infer_model_input::CONSTRAINT_REQUEST_BYTES
         } else {
@@ -292,7 +299,8 @@ pub(super) async fn prepare(
         sources = ?resolved.sources,
         "resolved sampling parameters"
     );
-    let encoding = Encoding {
+    // Boxed: it lives across the submission and would otherwise size the whole request future.
+    let encoding = Box::new(Encoding {
         constraint: policy.take_constraint(),
         vocabulary: state.handle.vocabulary(),
         assets,
@@ -308,9 +316,10 @@ pub(super) async fn prepare(
         id,
         model,
         session,
-        max_new_tokens,
+        output: requested,
+        limits,
         sampling: resolved.sampling,
-    };
+    });
     let trace = super::super::trace_parent(headers);
     let receiver = submit_encoding(state, id, bytes, trace, encoding).await?;
     Ok(Prepared {
@@ -342,7 +351,7 @@ fn resolve_generation(
         presence_penalty: request.presence_penalty,
         repetition_penalty: request.repetition_penalty,
         seed: request.seed,
-        enable_thinking: request.enable_thinking,
+        enable_thinking: request.thinking(),
         ..Default::default()
     };
     if chat {
@@ -387,7 +396,7 @@ async fn submit_encoding(
     id: RequestId,
     bytes: usize,
     trace: Option<TraceContext>,
-    encoding: Encoding,
+    encoding: Box<Encoding>,
 ) -> infer_core::Result<mpsc::Receiver<infer_core::Result<EngineOutput>>> {
     if encoding.media_requests.is_empty() {
         return state

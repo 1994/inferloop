@@ -418,6 +418,23 @@ async fn an_explicit_output_budget_over_the_service_cap_is_a_parameter_error() {
 }
 
 #[tokio::test]
+async fn a_chat_without_a_limit_runs_to_the_end_of_a_short_context() {
+    let (handle, assets) = fixture_with(RuntimeConfig {
+        max_model_len: Some(32),
+        ..Default::default()
+    });
+    let app = FrontdoorServer::new(handle.clone())
+        .with_text(assets)
+        .into_router();
+    let payload = json!({"model":"1", "messages":[{"role":"user","content":"hello"}]});
+    let (status, body) = call(app, "/v1/chat/completions", Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["finish_reason"], "length", "{body}");
+    assert_eq!(body["usage"]["total_tokens"], 32, "{body}");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn prompt_plus_output_over_the_total_context_is_rejected_after_tokenization() {
     let (handle, assets) = fixture_with(RuntimeConfig {
         max_model_len: Some(8),

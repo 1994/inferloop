@@ -65,6 +65,29 @@ fn chat_accepts_and_validates_image_processor_options() {
 }
 
 #[test]
+fn thinking_is_read_from_either_form_and_must_agree() {
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    let nested = json!({"chat_template_kwargs": {"enable_thinking": false}});
+    let request = chat(&messages, &nested);
+    request.validate(true).unwrap();
+    assert_eq!(request.thinking(), Some(false));
+    assert_eq!(chat(&messages, &json!({})).thinking(), None);
+    let both = json!({
+        "enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}
+    });
+    let Err(error) = chat(&messages, &both).validate(true) else {
+        panic!("contradicting modes must be rejected");
+    };
+    assert_eq!(rejected(error).param, "chat_template_kwargs");
+    assert!(
+        serde_json::from_value::<GenerationRequest>(json!({
+            "model": "1", "messages": messages, "chat_template_kwargs": {"other": 1}
+        }))
+        .is_err()
+    );
+}
+
+#[test]
 fn declared_tools_enable_auto_parsing_and_reach_the_template() {
     let request = chat(
         &json!([{"role": "user", "content": "weather?"}]),
