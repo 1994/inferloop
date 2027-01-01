@@ -10,6 +10,8 @@ use infer_models::gguf::{GgufArchitecture, GgufPackage, LayerPlan, MappedTensor,
 use std::fs::{create_dir_all, write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as symlink;
 
 /// A complete `dflash` draft declaration with no tensors: the smallest file every platform stage
 /// accepts, and an architecture that takes no mmproj.
@@ -191,8 +193,7 @@ impl GgufArchitecture for TakesVision {
 
 static TAKES_VISION: TakesVision = TakesVision;
 
-// Windows lets only administrators create symbolic links.
-#[cfg(unix)]
+// Windows needs developer mode or an administrator to create the link.
 #[test]
 fn the_mmproj_is_found_beside_a_linked_model_not_its_target() {
     let root = scratch();

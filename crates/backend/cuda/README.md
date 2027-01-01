@@ -17,7 +17,7 @@
 
 ## 构建与运行
 
-需要 Linux、Rust 与 CUDA Toolkit（含 `nvcc`）；执行需要 NVIDIA driver，以及 cuBLAS 动态库（见[构建与打包](../../../docs/engineering/build-and-packaging.md#cuda-与-metal-的边界)）。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件已验收。
+需要 Linux 或 Windows（x86_64、MSVC）、Rust 与 CUDA Toolkit（含 `nvcc`）；执行需要 NVIDIA driver，以及 cuBLAS 动态库（见[构建与打包](../../../docs/engineering/build-and-packaging.md#cuda-与-metal-的边界)）。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件已验收。
 
 ```sh
 export CUDA_TOOLKIT_PATH=/path/to/cuda
@@ -33,7 +33,7 @@ make check-cuda-tile    # 可选 cuTile 源码的编译与 Clippy，按需运行
 
 CLI 与 CUDA crate 的 build script 共用 [backend_cfg.rs](../../../tools/build/backend_cfg.rs)，
 按 Cargo 目标平台和当前 crate 的 `cuda` feature 生成 `cuda_backend`、`metal_backend` 与
-`native_backend` 条件。CUDA 当前仍只在 Linux 启用，整个库在 `lib.rs` 用
+`native_backend` 条件。CUDA 在 Linux 与 Windows 启用，可选 cuTile 源码只在 Linux 构建，整个库在 `lib.rs` 用
 `#![cfg(cuda_backend)]` 一次性控制，内部模块不再重复判断 CUDA 是否启用。
 CLI 在模块入口选择完整 CUDA 加载实现或不可用实现，已受父模块保护的代码不再重复条件。
 
@@ -44,7 +44,7 @@ CLI 在模块入口选择完整 CUDA 加载实现或不可用实现，已受父�
 
 新增平台时先补齐依赖与平台适配，再更新共享能力条件和 Cargo 的 target 依赖。
 FlashInfer multi-arch fatbins (`flashinfer-prefill`、`flashinfer-qsa`) 随构建内嵌进二进制，不再依赖离线 FA4 动态库；FFI 与进程管理等真实 OS/ABI 限制仍留在各自边界，
-不能仅扩大 `cuda_backend` 条件就声明支持 Windows。
+不能仅扩大 `cuda_backend` 条件就声明支持新平台。
 
 ## 执行边界
 

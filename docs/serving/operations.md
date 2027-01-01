@@ -107,7 +107,7 @@ grep 'infer::request' server.log | grep 'cancel="client_disconnected"' | grep -o
 
 ## 23.5 CPU 放置与 NUMA
 
-`RuntimeConfig.cpu.placement` 分别配置 `scheduler`、`device` 与 `output` 三类 owner，frontdoor 的准备 worker 使用 `CpuConfig.placement`。默认不指定核号，不猜测机器拓扑。
+`RuntimeConfig.cpu.placement` 分别配置 `scheduler`、`device` 与 `output` 三类 owner，frontdoor 的准备 worker 使用 `CpuConfig.placement`。默认不指定核号，不猜测机器拓扑。Windows 不支持放置，显式配置会报错。
 
 ```json
 {
