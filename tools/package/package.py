@@ -293,7 +293,12 @@ def package(plan, out):
             shutil.copy2(ROOT / source, stage / Path(source).name)
         backend = plan["backend"]
         requirements = (
-            "Linux with compatible libc, NVIDIA driver and CUDA/cuTile JIT toolchain."
+            (
+                "Linux with compatible libc, an NVIDIA GPU and driver, and the cuBLAS library "
+                "from a CUDA Toolkit or the active Python environment (`pip install "
+                "nvidia-cublas`, or `nvidia-cublas-cu12` for a CUDA 12 driver). Without it chat "
+                "models run slower, and models with encoders or speech output do not load."
+            )
             if backend == "cuda"
             else "Compatible macOS with a Metal-capable GPU."
         )

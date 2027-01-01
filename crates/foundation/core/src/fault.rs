@@ -50,6 +50,13 @@ pub enum Fault {
         /// An installed copy found outside `PATH`, if any.
         found_at: Option<String>,
     },
+    /// A vendor library that the model needs could not be opened.
+    LibraryMissing {
+        /// Library name, such as "cuBLAS".
+        library: String,
+        /// The loader's reason for the last candidate.
+        reason: String,
+    },
     /// The model files do not contain a tensor the model needs.
     TensorMissing {
         /// Checkpoint name of the tensor.
@@ -65,7 +72,9 @@ impl Fault {
             Self::HostStagingExceeded { .. }
             | Self::DeviceMemoryShort { .. }
             | Self::DeviceOutOfMemory { .. } => ErrorCode::Capacity,
-            Self::DeviceUnavailable { .. } | Self::ToolMissing { .. } => ErrorCode::Backend,
+            Self::DeviceUnavailable { .. }
+            | Self::ToolMissing { .. }
+            | Self::LibraryMissing { .. } => ErrorCode::Backend,
             Self::TensorMissing { .. } => ErrorCode::InvalidInput,
         }
     }
@@ -79,6 +88,7 @@ impl Fault {
             Self::DeviceOutOfMemory { .. } => "device_out_of_memory",
             Self::DeviceUnavailable { .. } => "device_unavailable",
             Self::ToolMissing { .. } => "tool_missing",
+            Self::LibraryMissing { .. } => "library_missing",
             Self::TensorMissing { .. } => "tensor_missing",
         }
     }
@@ -92,6 +102,7 @@ impl Fault {
             Self::HostStagingExceeded { .. }
             | Self::DeviceUnavailable { .. }
             | Self::ToolMissing { .. }
+            | Self::LibraryMissing { .. }
             | Self::TensorMissing { .. } => false,
         }
     }
@@ -131,6 +142,9 @@ impl Fault {
                 tool,
                 found_at: None,
             } => format!("`{tool}` is not on PATH"),
+            Self::LibraryMissing { library, reason } => {
+                format!("{library} is not available: {reason}")
+            }
             Self::TensorMissing { tensor } => format!("missing tensor {tensor}"),
         }
     }

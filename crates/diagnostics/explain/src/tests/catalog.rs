@@ -83,6 +83,13 @@ fn every_fault() -> Vec<(Fault, &'static str)> {
             "tileiras",
         ),
         (
+            Fault::LibraryMissing {
+                library: "cuBLAS".to_owned(),
+                reason: "libcublas.so: dlopen failed".to_owned(),
+            },
+            "cuBLAS",
+        ),
+        (
             Fault::TensorMissing {
                 tensor: "lm_head.weight".to_owned(),
             },
@@ -109,7 +116,7 @@ fn every_fault_names_its_object_and_says_what_to_do() {
 
 #[test]
 fn memory_reports_show_both_sizes_and_a_found_tool_gets_a_runnable_fix() {
-    let [_, short, _, _, tool, _] = every_fault().try_into().unwrap();
+    let [_, short, _, _, tool, _, _] = every_fault().try_into().unwrap();
     let text = explain(&Error::from_fault(short.0)).to_string();
     assert!(
         text.contains("needs:  3.0 GiB") && text.contains("budget: 1.0 GiB"),

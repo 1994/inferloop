@@ -82,6 +82,10 @@ fn a_fault_kind_is_its_serialized_tag() -> serde_json::Result<()> {
             tool: "t".to_owned(),
             found_at: None,
         },
+        Fault::LibraryMissing {
+            library: "l".to_owned(),
+            reason: "r".to_owned(),
+        },
         Fault::TensorMissing {
             tensor: "t".to_owned(),
         },
