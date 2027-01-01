@@ -279,7 +279,8 @@ if(CMAKE_HOST_WIN32)
     # MSVC only preprocesses device code here. Vendored headers need its conforming preprocessor
     # and a truthful `__cplusplus`.
     set(_infer_host_strict_flag "")
-    list(APPEND _infer_common_nvcc_flags "-Xcompiler=/Zc:preprocessor,/Zc:__cplusplus")
+    list(APPEND _infer_common_nvcc_flags "-Xcompiler=/Zc:preprocessor,/Zc:__cplusplus"
+        -include "${INFER_KERNELS_DIR}/common/msvc.h")
 else()
     set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
 endif()

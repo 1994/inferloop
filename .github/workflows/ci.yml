@@ -276,7 +276,7 @@ jobs:
         with:
           path: ~/ffmpeg
           key: ffmpeg-windows-${{ env.FFMPEG_SHA256 }}
-      - name: Install media subprocesses (ffmpeg, ffprobe)
+      - name: Install FFmpeg for the video tests
         if: matrix.part == 'test-windows'
         timeout-minutes: 5
         run: |
