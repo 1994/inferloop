@@ -273,6 +273,10 @@ its established location.
 
 ## Documentation
 
+- English is the primary language of user and contributor documents: the README, the community
+  files and the chapters listed without *(Chinese)* in the index. `docs/zh/` holds their
+  Chinese translations at the same paths. A change to one updates the other in the same change;
+  `layout.py` checks that every translation has an English page and that both link to each other.
 - `docs/` is a book with one table of contents in [docs/README.md](docs/README.md). It
   describes the current contracts, usage, and settled design direction. Every chapter
   must help a developer understand or change the project; leave out common knowledge.

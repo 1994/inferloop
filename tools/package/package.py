@@ -14,6 +14,16 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+KERNEL_LIBRARIES = ROOT / "crates/backend/cuda-kernels/third_party"
+# The downloads of a release, with the backend and features each must be built with. The Intel
+# macOS package is built but left out: every Metal pipeline is compiled when the device opens, and
+# `simdgroup_matrix` needs an Apple GPU, so it cannot load a model on an Intel Mac.
+RELEASED = {
+    "x86_64-unknown-linux-gnu.2.28": ("cuda", ["cuda"]),
+    "aarch64-unknown-linux-gnu.2.28": ("cuda", ["cuda"]),
+    "x86_64-pc-windows-msvc": ("cuda", ["cuda"]),
+    "aarch64-apple-darwin": ("metal", []),
+}
 
 
 def run(command, **kwargs):
@@ -284,6 +294,8 @@ def verify(archive, model=None, golden=None):
                 str(root / "bin" / binary_name(manifest)),
                 "--backend",
                 manifest["backend"],
+                # Golden files are F32 references; the KV cache on Metal is F16 by default.
+                *(["--kv-cache-dtype", "f32"] if manifest["backend"] == "metal" else []),
                 "verify",
                 "--package",
                 str(Path(model).resolve()),
@@ -294,6 +306,16 @@ def verify(archive, model=None, golden=None):
                 command = ["bash", "tools/bench/safe-run.sh", *command]
             run(command)
     print(f"Verified: {archive}", flush=True)
+
+
+def copy_kernel_licenses(destination):
+    """Copy the license of every library whose headers are compiled into the CUDA kernels."""
+    destination.mkdir()
+    for library in sorted(path for path in KERNEL_LIBRARIES.iterdir() if path.is_dir()):
+        licenses = list(library.glob("LICENSE*"))
+        if len(licenses) != 1:
+            raise ValueError(f"{library} must hold exactly one license file")
+        shutil.copy2(licenses[0], destination / f"{library.name}.txt")
 
 
 def package(plan, out):
@@ -310,23 +332,40 @@ def package(plan, out):
         stage = Path(temporary) / label
         (stage / "bin").mkdir(parents=True)
         shutil.copy2(binary, stage / "bin" / binary_name(plan))
-        for source in ("LICENSE", "Cargo.lock"):
+        for source in ("LICENSE", "THIRD_PARTY_NOTICES.md", "Cargo.lock"):
             shutil.copy2(ROOT / source, stage / Path(source).name)
         backend = plan["backend"]
+        if backend == "cuda":
+            copy_kernel_licenses(stage / "licenses")
         system = "64-bit Windows 10 or newer" if is_windows(plan) else "Linux with compatible libc"
         executable = f"bin/{binary_name(plan)}"
         requirements = (
             (
-                f"{system}, an NVIDIA GPU and driver, and the cuBLAS library "
-                "from a CUDA Toolkit or the active Python environment (`pip install "
-                "nvidia-cublas`, or `nvidia-cublas-cu12` for a CUDA 12 driver). Without it chat "
-                "models run slower, and models with encoders or speech output do not load."
+                f"{system}, an NVIDIA GPU, a driver that supports the CUDA version this package "
+                "was built with (13.2 for published releases), and the cuBLAS library from a CUDA "
+                "Toolkit or the active Python environment (`pip install nvidia-cublas`). Without "
+                "it chat models run slower, and embedding models, speech output and models with "
+                "encoders do not load."
             )
             if backend == "cuda"
-            else "Compatible macOS with a Metal-capable GPU."
+            else (
+                "a Mac with Apple silicon (M1 or newer). The binary is not signed with an Apple "
+                "Developer ID or notarized: macOS blocks it if a browser downloaded the archive, "
+                "until `xattr -d com.apple.quarantine bin/infer` removes the mark."
+                if plan["arch"] == "aarch64"
+                else "a Mac with Apple silicon. This Intel build cannot run models: the kernels "
+                "need an Apple GPU."
+            )
+        )
+        preview = (
+            "Windows support is a preview: running models on a Windows GPU has not been verified. "
+            "The GPU must use the WDDM or MCDM driver model.\n\n"
+            if is_windows(plan)
+            else ""
         )
         (stage / "README.md").write_text(
             f"# infer {version} ({plan['zig_target']}, {backend})\n\n"
+            f"{preview}"
             f"Requirements: {requirements}\n"
             "Models, drivers and toolchains are not bundled.\n\n"
             f"```sh\n./{executable} --help\n"
@@ -386,10 +425,49 @@ def package(plan, out):
     print(f"Package: {final / archive.name}", flush=True)
 
 
+def collect_release(tag, commit, downloads, out):
+    """Check every package of a release against its tag and commit, then lay out its assets.
+
+    Nothing is written unless all packages in `RELEASED` are present and valid.
+    """
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    if tag != f"v{version}":
+        raise ValueError(f"release tag {tag} must match the workspace version (v{version})")
+    assets = []
+    for target, (backend, features) in RELEASED.items():
+        label = f"infer-{version}-{target}-{backend}"
+        directory = downloads / f"infer-{target}" / label
+        archive = directory / f"{label}.tar.gz"
+        manifest = json.loads((directory / "manifest.json").read_text())
+        expected = {
+            "version": version,
+            "zig_target": target,
+            "backend": backend,
+            "features": features,
+            "commit": commit,
+            "dirty": False,
+        }
+        for key, value in expected.items():
+            if manifest.get(key) != value:
+                raise ValueError(f"{label}: {key} is {manifest.get(key)!r}, expected {value!r}")
+        if (directory / "SHA256SUMS").read_text() != f"{digest(archive)}  {archive.name}\n":
+            raise ValueError(f"{label}: checksum mismatch")
+        assets += [
+            (archive, archive.name),
+            (directory / "SHA256SUMS", f"{label}.SHA256SUMS"),
+            (directory / "manifest.json", f"{label}.manifest.json"),
+        ]
+    out.mkdir(parents=True)
+    for source, name in assets:
+        shutil.copy2(source, out / name)
+        print(f"Release asset: {name}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=["build", "test", "package", "verify", "accept", "native"]
+        "action",
+        choices=["build", "test", "package", "verify", "accept", "native", "release"],
     )
     parser.add_argument("--platform", default="auto")
     parser.add_argument("--target", default="")
@@ -397,11 +475,18 @@ def main():
     parser.add_argument("--archive")
     parser.add_argument("--model")
     parser.add_argument("--golden")
+    parser.add_argument("--tag", help="release: the version tag")
+    parser.add_argument("--commit", help="release: the commit every package must be built from")
+    parser.add_argument("--downloads", type=Path, help="release: directory of the CI artifacts")
     args = parser.parse_args()
     if args.action in ("verify", "accept"):
         if args.action == "accept" and (not args.model or not args.golden):
             raise ValueError("GPU acceptance requires --model and --golden")
         verify(args.archive, args.model if args.action == "accept" else None, args.golden)
+    elif args.action == "release":
+        if not (args.tag and args.commit and args.downloads):
+            raise ValueError("release requires --tag, --commit and --downloads")
+        collect_release(args.tag, args.commit, args.downloads, args.out)
     elif args.action == "native":
         print(native())
     else:

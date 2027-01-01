@@ -19,8 +19,8 @@
 ## 使用
 
 ```sh
-# 数值验证（CUDA 或 Metal）
-target/release/infer verify --package examples/qwen-hybrid-tiny \
+# 数值验证（Metal；golden 是 F32 参考，KV 缓存默认 F16，因此指定 F32）
+target/release/infer --backend metal --kv-cache-dtype f32 verify --package examples/qwen-hybrid-tiny \
   --golden examples/qwen-hybrid-tiny/golden.json --atol 0.000002 --rtol 0.00002
 
 # 执行样例请求
@@ -28,7 +28,7 @@ target/release/infer run --package examples/qwen-hybrid-tiny \
   --requests examples/requests.json --config examples/runtime.json
 ```
 
-模型执行需要 CUDA 或 Metal；无 GPU 的 `make test` 覆盖标量参考算子、协议与不依赖设备的测试。构建见[开发指南](../../docs/getting-started.md)。
+模型执行需要 Metal；CUDA 的 recurrent kernel 不支持这么小的 head 与卷积宽度，加载时会报错。无 GPU 的 `make test` 覆盖标量参考算子、协议与不依赖设备的测试。构建见[开发指南](../../docs/zh/getting-started.md)。
 
 ## 重新导出
 

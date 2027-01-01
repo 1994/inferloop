@@ -21,7 +21,8 @@ pub trait GgufArchitecture: Sync {
     fn name(&self) -> &'static str;                       // general.architecture
     fn config(&self, text: &Metadata, tensors: &[TensorSpec], vision: Option<&Metadata>)
         -> Result<Vec<u8>>;                               // HF config.json
-    fn tensor(&self, tensor: &TensorSpec, layers: &LayerPlan) -> Option<MappedTensor>;
+    fn tensor(&self, tensor: &TensorSpec, layers: &LayerPlan, text: &Metadata)
+        -> Option<MappedTensor>;
     fn validate(&self, text: &Metadata, tensors: &[TensorSpec]) -> Result<()> { Ok(()) }
     fn accepts_vision(&self) -> bool { false }
 }

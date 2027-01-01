@@ -39,3 +39,6 @@ name = "gguf-vision"
 
 [[example]]
 name = "gguf-graph"
+
+[[example]]
+name = "acme-family"

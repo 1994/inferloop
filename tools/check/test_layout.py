@@ -27,9 +27,39 @@ from layout import (
     check_resident_order,
     check_sequence_record,
     check_single_public_paths,
+    check_translations,
     check_workload_blindness,
     production_dependencies,
 )
+
+
+class TranslationTests(unittest.TestCase):
+    def check(self, pages):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in pages.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            check_translations(root)
+
+    def test_pages_that_link_to_each_other_pass(self):
+        self.check(
+            {
+                "docs/a/b.md": "[zh](../zh/a/b.md)",
+                "docs/zh/a/b.md": "[English](../../a/b.md)",
+                "SECURITY.md": "[zh](docs/zh/SECURITY.md)",
+                "docs/zh/SECURITY.md": "[English](../../SECURITY.md)",
+            }
+        )
+
+    def test_a_translation_without_an_english_page_fails(self):
+        with self.assertRaisesRegex(SystemExit, "translates no English page"):
+            self.check({"docs/zh/a.md": "text"})
+
+    def test_a_missing_language_switch_fails(self):
+        with self.assertRaisesRegex(SystemExit, "no link to"):
+            self.check({"docs/a.md": "text", "docs/zh/a.md": "[English](../a.md)"})
 
 
 class OwnershipTests(unittest.TestCase):

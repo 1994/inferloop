@@ -1,35 +1,37 @@
-# 第 18 章 多模态
+# 18. Multimodal input
 
-视觉路径由模型 provider 的模态声明（`ModalityPlan`）、图像 / 视频预处理、后端的视觉塔和文本侧位置编码组成。provider 声明权重、几何、模态与占位 token；通用 attention API 不包含模型名或硬件型号。目前视觉执行在 CUDA 上实现。
+English | [简体中文](../zh/models/multimodal.md)
 
-## 18.1 执行
+The vision path consists of the modality plan that a model provider declares (`ModalityPlan`), image and video preprocessing, the backend's vision tower and the position encoding on the text side. The provider declares weights, geometry, modalities and placeholder tokens; the common attention API contains no model names or hardware models. This chapter describes the CUDA implementation.
 
-- **视觉塔。** patch embed、LayerNorm、QKV / MLP / merger 投影、轴向 RoPE、按图 / 帧隔离的非因果 attention、tanh / erf GELU。视觉投影与 attention 使用补偿精度；head padding 必须配合 mask。
-- **MRoPE。** 图像与视频位置来自合并后的 `(t, h, w)` 网格，decode 使用 rotary delta；普通文本三轴使用相同位置。
-- **预处理。** 图像与视频共用一套 patch 布局：静帧在每个 temporal tap 上重复；视频按参考 processor 的 `fps` / `min_frames` / `max_frames` 抽帧、按整段像素预算缩放、补齐到 `temporal_patch_size` 的整数倍。RGB8 预处理对齐定点 bicubic、抗混叠与几何舍入。视频 prompt 的每个 temporal group 带 `<t seconds>` 与各自的 vision 边界，作为独立 media item 编码，与官方 processor 逐 token 一致。
-- **融合 prefill。** 每个 media 行在设备流上拷入 lane 的外部 embedding 槽，embedding kernel 按每个 token 的 override 标志选择词表或外部向量，三轴位置写入 prefill 的 MRoPE 表。一个媒体 prompt 只需 `ceil(tokens / prefill_width)` 次图重放；没有 prompt 图时退回逐 token 路径，对齐合同不变。
-- **槽位。** 媒体请求与文本请求共用槽位池：prompt 在池的 prompt 工作程序上重放，decode 与其他序列同批，三轴位置由每条 lane 自己给出。准入只为该请求的媒体行与编码峰值计费；放不进池旁边的显存、或上下文超过槽位容量时，才捕获私有执行图。
-- **推测解码。** 块草稿只读目标模型的特征行，因此照常跟随媒体 prompt。草稿头要自己嵌入每个 prompt token，不能跟随：这样的序列在共享的验证步里只验证已提交的 token，其他序列照常成批起草。
-- **前缀复用。** 媒体 token 以条目内容摘要派生的键参与前缀匹配，内容不同的 prompt 不会互相命中。前缀可以止于一个条目内部，后续的行与位置由新请求自己的 `MediaPlan` 给出。编码结果另按同一组键留在主机内存（空闲内存的 1/64，按最近使用淘汰），同一图片再次出现时不必重新编码。
-- **DeepStack。** 视觉塔中 `deepstack_visual_indexes` 指定层的特征注入文本侧对应层的 media 行。
-- **设备解码。** CUDA 检测到 nvJPEG 硬解能力时，支持的 JPEG 保留压缩字节在设备上解码，resize、归一化和 patch 布局也在设备上完成；其他图片在 CPU 工作池解码。
+## 18.1 Execution
 
-## 18.2 服务路径
+- **Vision tower.** Patch embedding, LayerNorm, QKV, MLP and merger projections, axial RoPE, non-causal attention isolated by image or frame, and tanh or erf GELU. Vision projections and attention use compensated precision, and head padding must be paired with a mask.
+- **MRoPE.** Image and video positions come from the merged `(t, h, w)` grid, and decode uses the rotary delta. Plain text has the same position on all three axes.
+- **Preprocessing.** Images and video share one patch layout. A still frame is repeated on every temporal tap. Video frames are sampled by the reference processor's `fps`, `min_frames` and `max_frames`, scaled to a pixel budget for the whole clip and padded to a multiple of `temporal_patch_size`. RGB8 preprocessing matches fixed-point bicubic scaling, antialiasing and geometric rounding. Each temporal group in a video prompt carries `<t seconds>` and its own vision boundaries and is encoded as a separate media item, token for token the same as the official processor.
+- **Merged prefill.** Each media row is copied on the device stream into the lane's external embedding slot. The embedding kernel takes the vocabulary or the external vector according to each token's override flag, and three-axis positions are written to the prefill's MRoPE table. A media prompt needs only `ceil(tokens / prefill_width)` graph replays. Without a prompt graph it runs token by token under the same alignment contract.
+- **Slots.** Media and text requests share one slot pool. The prompt replays on the pool's prompt program, and decode is batched with other sequences, each lane supplying its own three-axis positions. Admission charges a request only for its media rows and its encoding peak. A private graph is captured only when these do not fit in memory beside the pool, or when the context exceeds a slot.
+- **Speculative decoding.** A block draft reads only the target model's feature rows, so it follows media prompts as usual. A draft head has to embed every prompt token itself and cannot follow: in the shared verification step such a sequence verifies only its committed token, while the others are still drafted in batch.
+- **Prefix reuse.** Media tokens match prefixes by keys derived from a digest of the item's content, so prompts with different content never hit each other. A prefix may end inside an item; the new request's `MediaPlan` supplies the rows and positions that follow. Encodings are also kept in host memory under the same keys (1/64 of free memory, least recently used evicted first), so an image that appears again is not encoded again.
+- **DeepStack.** Features from the vision tower layers named by `deepstack_visual_indexes` are injected into the media rows of the matching text layers.
+- **Decoding on the device.** When CUDA reports nvJPEG hardware decoding, supported JPEGs stay compressed until they are decoded on the device, where resizing, normalization and patch layout also run. Other images are decoded in the CPU worker pool.
 
-OpenAI chat 的 `image_url` / `video_url` 与 Responses 的 `input_image` 进入服务路径：公开入口接受 `data:` 与 `http(s)`，拒绝 `file://` 与服务端绝对路径。每个 media item 随 `MediaPlan` 经过准入、调度与 `ExecutionTask`，在 prompt prefill 时编码；媒体 span、位置与 token 计数在编码前校验，不匹配时报错。
+## 18.2 Serving
 
-| 选项 | 说明 |
+`image_url` and `video_url` in OpenAI chat, and `input_image` in Responses, enter the serving path. Public routes accept `data:` and `http(s)` and refuse `file://` and absolute paths on the server. Each media item passes admission, scheduling and `ExecutionTask` with its `MediaPlan` and is encoded during prompt prefill. Media spans, positions and token counts are validated before encoding, and a mismatch is an error.
+
+| Option | Meaning |
 |---|---|
-| `--limit-mm-per-prompt '{"image":N,"video":M}'` | 每个 prompt 的上限；全零只服务文本并跳过视觉塔；默认图片不限、视频 1 段 |
-| `--mm-processor-kwargs` | 图片选项 JSON（`min_pixels` / `max_pixels` 或 `size`）；请求可用同名字段覆盖，`do_resize=false` 保留原尺寸（须能按 patch 与 merge 网格整除） |
-| `--image-decoder auto\|cpu` | `auto` 在可用时用 nvJPEG；需要与 CPU 解码逐位一致时选 `cpu` |
+| `--limit-mm-per-prompt '{"image":N,"video":M}'` | Limits per prompt. All zero serves text only and skips the vision tower. By default any number of images and one video |
+| `--mm-processor-kwargs` | Image options as JSON (`min_pixels` and `max_pixels`, or `size`). A request can override them with fields of the same name. `do_resize=false` keeps the original size, which must be divisible by the patch and merge grid |
+| `--image-decoder auto\|cpu` | `auto` uses nvJPEG when available; choose `cpu` when the result must match CPU decoding bit for bit |
 
-限制（均为显式错误，不静默降级）：
+Limits, all of them explicit errors rather than silent degradation:
 
-- 同一 prompt 只支持一种媒体模态；
-- media 状态存活期间拒绝 checkpoint；
-- 视频解码依赖宿主 `ffmpeg` / `ffprobe`；
-- 文本部署收到媒体时返回 `unsupported_feature`；
-- 音频不在视觉路径范围内。
+- A prompt may contain only one media modality.
+- Checkpoints are refused while media state is alive.
+- Decoding video needs `ffmpeg` and `ffprobe` on the host.
+- A text-only deployment answers media with `unsupported_feature`.
+- Audio is not part of the vision path.
 
-`cuda-multimodal-generate`、`cuda-multimodal-media`、`cuda-parity-2b` 是独立的数值与示例入口。
+`cuda-multimodal-generate`, `cuda-multimodal-media` and `cuda-parity-2b` are separate entry points for numerics and examples.

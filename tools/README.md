@@ -1,6 +1,6 @@
 # 工具导航
 
-统一入口是仓库根目录的 `make check`，各分项见[质量门禁](../docs/engineering/quality-gates.md)。运行暂存写入 `artifacts/`，不进入产品运行依赖；已验收基线按 [性能基线方案](../docs/performance/methodology.md) 持久保存。
+统一入口是仓库根目录的 `make check`，各分项见[质量门禁](../docs/zh/engineering/quality-gates.md)。运行暂存写入 `artifacts/`，不进入产品运行依赖；已验收基线按 [性能基线方案](../docs/zh/performance/methodology.md) 持久保存。
 
 | 目录 | 入口 | 用途 |
 |---|---|---|
@@ -15,7 +15,7 @@
 | `validation` | [cpu-open-loop.py](validation/cpu-open-loop.py) | 固定到达 HTTP 负载、控制延迟与显式容量拒绝 |
 | `validation` | [openai-decisions.py](validation/openai-decisions.py) | `/v1/decisions` 已知答案准确率、协议形状、批量问题与生成并存 |
 | `fixtures` | [export-qwen-golden.py](fixtures/export-qwen-golden.py)、[export-text-golden.py](fixtures/export-text-golden.py) | 独立参考的模型与文本 golden 导出 |
-| `fixtures` | [export-moe-golden.py](fixtures/export-moe-golden.py)、[export-moe-operators.py](fixtures/export-moe-operators.py) | [MoE 单卡验证](../docs/models/execution.md)的模型与 FP8 独立参考 |
+| `fixtures` | [export-moe-golden.py](fixtures/export-moe-golden.py)、[export-moe-operators.py](fixtures/export-moe-operators.py) | [MoE 单卡验证](../docs/zh/models/execution.md)的模型与 FP8 独立参考 |
 | `fixtures` | [export-inkling-reference.py](fixtures/export-inkling-reference.py) | 用 llama.cpp 服务跑 Inkling 2 GGUF，导出提示 token、greedy token 与 top-k，作为[接入方案](../docs/models/adding-a-model.md)的端到端参考 |
 | `fixtures` | [export-inkling-operators.py](fixtures/export-inkling-operators.py) | 用 Transformers 的 Inkling 模块在随机参数上导出算子 golden，供 `infer-reference-ops` 对照 |
 | `fixtures` | [check-dataflow-graph.py](fixtures/check-dataflow-graph.py) | 在真实权重上逐节点执行导出的数据流图（专家按需反量化），与 llama.cpp 参考比较 greedy token 与 top-k |
@@ -38,8 +38,8 @@
 | `bench` | [arch-verify.py](bench/arch-verify.py) | 重构配对验收：`pair` 让候选与基线二进制在同一热缓存下逐配置对照 greedy 哈希、吞吐、服务期调优测量次数与调优表命中；`pressure` 在 KV 超订下逐请求对照，不同的请求单独重放以区分批组合差异与回归；`gap` 给出闭环负载下每步设备忙碌比，供 P2 决策 |
 | `bench` | [hardware-monitor.py](bench/hardware-monitor.py) | 保存 NVIDIA/主机遥测，供独立核查实验环境 |
 | `bench` | [safe-run.sh](bench/safe-run.sh) | GPU 验证任务的内存限额与互斥保护 |
-| `vision` | [图像指南](../docs/models/multimodal.md) | 官方参考导出、预处理、视觉塔与端到端 parity |
-| `package` | [package.py](package/package.py) | 根 build.rs 契约、Zig 编译、归档与验收，见 [打包指南](../docs/engineering/build-and-packaging.md) |
+| `vision` | [图像指南](../docs/zh/models/multimodal.md) | 官方参考导出、预处理、视觉塔与端到端 parity |
+| `package` | [package.py](package/package.py) | 根 build.rs 契约、Zig 编译、归档与验收，见 [打包指南](../docs/zh/engineering/build-and-packaging.md) |
 
 性能采集必须在内存限额与互斥保护内进行，遥测工具也会拒绝其他环境：
 
@@ -59,7 +59,7 @@ bash tools/bench/safe-run.sh python3 tools/bench/serve-compare.py --engine nativ
 服务的性能门禁是 **native/vLLM ≤ 1.10×**（`compare-results.py` 的 ratio 方向为「被测引擎 / 参考引擎」，
 跨引擎时必须显式给出参考侧；同引擎配对按候选相对基线解释）。
 
-服务检查依赖已构建的 CLI，参数通过各脚本的 `--help` 查看。参考模型导出示例见[微型模型说明](../examples/qwen-hybrid-tiny/README.md)；CPU 基准的计数范围见 [CPU 性能测量](../docs/engineering/quality-gates.md)。
+服务检查依赖已构建的 CLI，参数通过各脚本的 `--help` 查看。参考模型导出示例见[微型模型说明](../examples/qwen-hybrid-tiny/README.md)；CPU 基准的计数范围见 [CPU 性能测量](../docs/zh/engineering/quality-gates.md)。
 
 ```sh
 python3 tools/check/clean-artifacts.py --dry-run   # 预览将被删除的生成输出

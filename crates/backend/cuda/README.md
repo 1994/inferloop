@@ -17,7 +17,7 @@
 
 ## 构建与运行
 
-需要 Linux 或 Windows（x86_64、MSVC）、Rust 与 CUDA Toolkit（含 `nvcc`）；执行需要 NVIDIA driver，以及 cuBLAS 动态库（见[构建与打包](../../../docs/engineering/build-and-packaging.md#cuda-与-metal-的边界)）。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件已验收。
+需要 Linux 或 Windows（x86_64、MSVC）、Rust 与 CUDA Toolkit（含 `nvcc`）；执行需要 NVIDIA driver，以及 cuBLAS 动态库（见[构建与打包](../../../docs/zh/engineering/build-and-packaging.md#cuda-与-metal-的边界)）。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件已验收。
 
 ```sh
 export CUDA_TOOLKIT_PATH=/path/to/cuda
@@ -51,7 +51,7 @@ FlashInfer multi-arch fatbins (`flashinfer-prefill`、`flashinfer-qsa`) 随构�
 - BF16/FP8/NVFP4 投影、设备驻留 prefill/decode、状态/图复用与受限连续解码批处理。
 - 可选贪心 MTP，由能力声明、draft 深度、容量与采样参数共同约束；输出仍需与关闭 MTP 的 target 路径对齐。
 - 通用 dense attention 位于 `attention`，契约来自 `infer-kernel-api`；Candle 只存在于隔离 benchmark。
-- 图像视觉塔与 MRoPE 通过专用示例验证，使用范围和复现方法见 [图像指南](../../../docs/models/multimodal.md)。
+- 图像视觉塔与 MRoPE 通过专用示例验证，使用范围和复现方法见 [图像指南](../../../docs/zh/models/multimodal.md)。
 
 当前同步 provider、设备采样、跨设备和完整服务性能的限制见 [Backend](../../../docs/backends/overview.md)。kernel 正确性不等于完整模型质量或生产吞吐。
 

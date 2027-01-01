@@ -1,21 +1,21 @@
 ---
-name: 功能需求
-about: 提出新的能力或改进建议
+name: Feature request
+about: Suggest a new capability or an improvement
 title: ''
 labels: enhancement
 assignees: ''
 ---
 
-## 使用场景
+## Use case
 
-<!-- 谁在什么情况下需要这个能力，当前如何绕过。 -->
+<!-- Who needs this, in what situation, and how do they work around it today? -->
 
-## 期望行为
+## Expected behavior
 
-## 验证方式
+## How to verify it
 
-<!-- 如何判断需求已满足，例如命令、指标或测试。 -->
+<!-- How to tell that the request is met: a command, a metric or a test. -->
 
-## 补充信息
+## Additional information
 
-<!-- 相关设计文档、上游实现或兼容性约束。 -->
+<!-- Related design documents, upstream implementations or compatibility constraints. -->

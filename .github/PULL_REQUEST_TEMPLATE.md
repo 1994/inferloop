@@ -1,20 +1,23 @@
-## 修改内容
+## What changed
 
-<!-- 说明具体问题、触发方式与修改后的行为；关联 Issue（如有）。 -->
+<!-- The problem, how it is triggered and the behavior after this change. Link the issue if there is one. -->
 
-## 验证
+## Performance impact
+
+<!-- Required. The measurement, or the reason why no execution cost changes. -->
+
+## Validation
 
 - [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`
-- [ ] `cargo test --locked --workspace --all-features`
 - [ ] `make check-rust`
+- [ ] The [gate for what this touches](https://github.com/1994/inferloop/blob/main/docs/engineering/quality-gates.md) (tools, dependencies, CUDA, Metal)
 
-执行的命令与结果：
+Commands run and their results:
 
-测试使用的系统 / 后端 / 硬件：
+System, backend and hardware used:
 
-未执行的检查及原因：
+Checks not run, and why:
 
-## 兼容性与文档
+## Compatibility and documentation
 
-<!-- 说明 API、模型格式、状态格式或依赖变化，以及更新的文档。 -->
+<!-- Changes to the API, model format, state format or dependencies, and the documents updated. -->

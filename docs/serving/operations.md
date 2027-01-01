@@ -1,113 +1,115 @@
-# 第 23 章 运行与运维
+# 23. Operations
 
-本章说明服务在故障、过载与断连时的行为，日志与指标的稳定契约，以及 Linux 上的 CPU 放置。
+English | [简体中文](../zh/serving/operations.md)
 
-## 23.1 故障半径
+This chapter describes how the service behaves on failures, overload and disconnects, the stable contract of its logs and metrics, and CPU placement on Linux.
 
-| 故障 | 影响范围 | 机制 |
+## 23.1 Failure radius
+
+| Failure | What it affects | Mechanism |
 |---|---|---|
-| 畸形请求（JSON、参数、超长、未知模型） | 只失败该请求（400/404/413/429/501） | frontdoor 与引擎准入双层校验 |
-| 准入期资源不足 | 只失败该请求（429） | 容量不足一律视为背压，不进入 fault |
-| 输出 / 准备阶段错误（采样 panic、非有限 logits） | 只失败该请求 | 输出 worker 与准备池对每个任务 `catch_unwind`；非不变量错误不隔离引擎 |
-| 执行期设备错误（图回放、kernel launch 失败） | 该 step 全部请求失败，引擎永久隔离 | step 标记 poisoned；排空失败即隔离；新提交与 `/health` 返回 503 |
-| 内部不变量破裂 | 引擎隔离 | 任何 tick 错误都隔离 |
-| engine actor / device worker 线程 panic | 引擎不可用、进程存活 | 通道断开后新请求 503；在途 step 由提交超时转为隔离 |
-| HTTP 任务 panic | 只断开该连接 | Tokio 任务隔离 |
+| Malformed request (JSON, parameters, too long, unknown model) | That request only (400/404/413/429/501) | Validated by the frontdoor and again at engine admission |
+| Not enough resources at admission | That request only (429) | Lack of capacity is always backpressure, never a fault |
+| Error in output or preparation (sampling panic, non-finite logits) | That request only | Output workers and the preparation pool wrap every task in `catch_unwind`; errors that break no invariant do not isolate the engine |
+| Device error during execution (graph replay, kernel launch) | Every request in the step; the engine is isolated permanently | The step is marked poisoned, and a failed drain isolates the engine. New submissions and `/health` return 503 |
+| Broken internal invariant | The engine is isolated | Any tick error isolates it |
+| Panic in the engine actor or device worker thread | The engine is unavailable, the process survives | New requests return 503 once the channel closes; the submission timeout isolates steps in flight |
+| Panic in an HTTP task | That connection only | Tokio task isolation |
 
-**隔离是刻意的 fail-closed 设计**：设备错误之后状态可能已损坏，引擎宁可停止服务也不复用。隔离没有进程内恢复路径，恢复需要重启进程，因此部署必须配合编排层的 liveness probe 与自动重启。
+**Isolation fails closed on purpose.** After a device error, state may be corrupt, and the engine stops serving rather than reuse it. There is no recovery inside the process: it has to be restarted. A deployment therefore needs a liveness probe and automatic restarts from its orchestrator.
 
-生产代码的 `unwrap` / `expect` / `panic` 由 lint 门禁清零；客户端输入到达不了剩余的不变量断言。
+Lints keep `unwrap`, `expect` and `panic` out of production code, and client input cannot reach the invariant assertions that remain.
 
-## 23.2 排队与背压
+## 23.2 Queues and backpressure
 
-全链路有界，没有无界队列：
+Every stage is bounded; there is no unbounded queue.
 
-| 队列 | 满时行为 |
+| Queue | When full |
 |---|---|
-| ingress 准入信用、CPU 准备池（带超时） | 429 |
-| actor 命令与控制通道、设备控制通道 | 429 |
-| 请求表与调度队列 | 429 |
-| 设备提交环 | 软背压，下一轮重试 |
-| 每请求输出通道 | 慢消费者被取消 |
+| Ingress admission credit, CPU preparation pool (with a timeout) | 429 |
+| Actor command and control channels, device control channel | 429 |
+| Request table and scheduler queue | 429 |
+| Device submission ring | Soft backpressure; retried in the next round |
+| Output channel of a request | The slow consumer is cancelled |
 
-公平与防饥饿由调度器保证（aging、紧迫 deadline、租户 WFQ，见[调度](../architecture/scheduling.md)），并有队列等待上限，到期失败而不是挂起。`qos.deadline_us` 硬执行；`ttft_slo_us` / `tpot_slo_us` 只参与排序；`reject_infeasible_slo` 默认关闭。原生接口可以设置 QoS，OpenAI 接口使用默认 QoS。
+The scheduler ensures fairness and prevents starvation (aging, urgent deadlines and weighted fair queueing by tenant; see [Scheduling](../architecture/scheduling.md) *(Chinese)*). Queue waiting has a limit, after which a request fails instead of hanging. `qos.deadline_us` is enforced; `ttft_slo_us` and `tpot_slo_us` only affect ordering; `reject_infeasible_slo` is off by default. The native API can set QoS, and the OpenAI API uses the default.
 
-不会挂起的保证：step 卡死由提交 watchdog 转为隔离；资源 ack 有超时兜底，ticket 丢弃有补偿；engine 与 actor 的 tick 全部非阻塞；连续多次空调度触发隔离（ProgressGuard）。客户端断连时主动取消对应请求，在途请求标记待结束，fence 落地即释放 KV 与状态。
+Nothing hangs: the submission watchdog turns a stuck step into isolation, resource acknowledgements have a fallback timeout, a dropped ticket is compensated, every engine and actor tick is non-blocking, and repeated empty scheduling rounds trigger isolation (ProgressGuard). A client disconnect cancels its requests. Requests in flight are marked to end, and KV and state are released as soon as the fence lands.
 
-## 23.3 过载时客户端看到什么
+## 23.3 What clients see under overload
 
-| 阶段 | 表现 |
+| Stage | Behavior |
 |---|---|
-| 入口（ingress、准备池、通道、配额满） | 快速 429 |
-| 资源报价等待超时 | 503 |
-| 已准入、排队等资源 | TTFT 增长，直到队列等待上限后失败 |
-| 设备卡死 | watchdog 后在途全部失败，引擎隔离，全站 503 |
+| Entry (ingress, preparation pool, channels or quota full) | Fast 429 |
+| Timeout waiting for a resource quote | 503 |
+| Admitted and waiting for resources | TTFT grows until the queue limit, then the request fails |
+| Device stuck | After the watchdog, everything in flight fails, the engine is isolated and every route returns 503 |
 
-## 23.4 请求终态日志与指标
+## 23.4 Terminal log lines and metrics
 
-每个请求恰好有一条终态行，目标都是 `infer::request`，并带有 `phase` 字段，所以一条查询就能覆盖所有结局。被引擎接收的请求还会先输出一条 `phase="accepted"` 的接收行，它不算终态行。字段名是稳定契约，可以直接用来 grep 或配置告警。
+Every request has exactly one terminal line. All have the target `infer::request` and a `phase` field, so one query covers every outcome. A request that the engine accepts also logs an earlier line with `phase="accepted"`, which is not a terminal line. Field names are a stable contract for grep and alerts.
 
-| 字段 | 取值 | 含义 |
+| Field | Values | Meaning |
 |---|---|---|
-| `request` | u64 | 请求 ID，同时出现在 `infer::http` 行上 |
-| `session` | u64 | 可选的工作区/缓存会话锚点 ID（由 `prompt_cache_key` 确定性派生，不含原始密钥） |
-| `phase` | `finished` / `rejected` / `abandoned` | `finished`：引擎里的请求到达终态；`rejected`：请求在准备阶段或准入时被拒，引擎里没有记录；`abandoned`：请求在准备阶段被放弃 |
-| `reason` | `Length` / `Eos` / `Completed` / `Cancelled` / `Deadline` / `Failed(..)` | 仅 `finished` 行有，即 `FinishReason` |
-| `cancel` | `client_disconnected` / `shutdown` / `requested` / `backpressure` / `none` | 谁取消了请求：输出流被关闭 / 运行时关停 / 显式调用 cancel 端点 / 客户端读得太慢导致有界输出队列溢出 |
-| `stage` | `media` / `preparing` / `admission` / `queued` / `prefill` / `decode` / `output` | 结局被决定时请求所处的阶段；延迟到 fence 之后才完成的结局，也按决定时的阶段记 |
-| `error_code` | `invalid_input` / `unsupported` / `capacity` / `not_found` / `conflict` / `invariant` / `backend` / `none` | `Failed` 和拒绝背后的错误码，不再压平成文本 |
-| `output_tokens` / `cached_tokens` | usize | 生成的 token 数 / 复用前缀命中的 token 数 |
-| `ttft_us` / `max_tpot_us` / `e2e_us` | u64 | 来自现有的 measurement |
-| `queue_us` | u64 | 从接收到首次 dispatch 的时间；从未离开队列的请求没有这个字段 |
-| `coalesce_wait_us` | u64 | 请求因共享前缀合并（prefix coalescing）等待 leader 发布的累计微秒数 |
-| `last_token_age_us` | u64 | 最后一个 token 到终态的时间，可以区分请求是卡住了还是客户端刚走 |
-| `elapsed_us` / `bytes` | u64 / usize | 仅准备阶段的行有：准备耗时，以及仍占用的 ingress 字节数 |
+| `request` | u64 | Request ID, also on `infer::http` lines |
+| `session` | u64 | Optional anchor ID of a workspace or cache session, derived deterministically from `prompt_cache_key`; does not contain the original key |
+| `phase` | `finished` / `rejected` / `abandoned` | `finished`: a request in the engine reached a terminal state. `rejected`: refused during preparation or admission, so the engine has no record. `abandoned`: given up during preparation |
+| `reason` | `Length` / `Eos` / `Completed` / `Cancelled` / `Deadline` / `Failed(..)` | The `FinishReason`, on `finished` lines only |
+| `cancel` | `client_disconnected` / `shutdown` / `requested` / `backpressure` / `none` | Who cancelled: the output stream closed, the runtime shut down, the cancel endpoint was called, or the client read too slowly and the bounded output queue overflowed |
+| `stage` | `media` / `preparing` / `admission` / `queued` / `prefill` / `decode` / `output` | Where the request was when its outcome was decided, even if it completed only after a later fence |
+| `error_code` | `invalid_input` / `unsupported` / `capacity` / `not_found` / `conflict` / `invariant` / `backend` / `none` | The error code behind `Failed` or a rejection, not flattened into text |
+| `output_tokens` / `cached_tokens` | usize | Tokens generated / tokens served from a reused prefix |
+| `ttft_us` / `max_tpot_us` / `e2e_us` | u64 | From the request measurement |
+| `queue_us` | u64 | From acceptance to first dispatch; absent if the request never left the queue |
+| `coalesce_wait_us` | u64 | Total time spent waiting for a leader to publish a shared prefix (prefix coalescing) |
+| `last_token_age_us` | u64 | From the last token to the terminal state; tells a stuck request from a client that just left |
+| `elapsed_us` / `bytes` | u64 / usize | Only on lines from the preparation stage: time spent preparing, and ingress bytes still held |
 
-各退出路径对应的终态行：
+The terminal line of each way out:
 
-| 路径 | `phase` | `cancel` | `stage` | `error_code` |
+| Path | `phase` | `cancel` | `stage` | `error_code` |
 |---|---|---|---|---|
-| 客户端断开（已准入，流式） | `finished` | `client_disconnected` | 当时的阶段 | `none` |
-| 服务端关停 | `finished` | `shutdown` | 当时的阶段 | `none` |
-| 显式 cancel（已准入） | `finished` | `requested` | 当时的阶段 | `none` |
-| 慢消费者导致有界输出队列溢出 | `finished` | `backpressure` | 当时的阶段 | `none` |
-| 准备阶段客户端断开 | `abandoned` | `client_disconnected` | `media` / `preparing` | `none` |
-| 准备阶段显式 cancel | `abandoned` | `requested` | `media` / `preparing` | `none` |
-| 准备失败（编码、约束构建等） | `rejected` | `none` | `media` / `preparing` | 对应码 |
-| 准入拒绝（quarantine、容量、不支持） | `rejected` | `none` | `admission` | 对应码 |
-| 已提交给引擎、等准入回复时客户端断开 | `finished` | `client_disconnected` | `queued` 等 | `none`（引擎准入后发现回复无人接收，就取消它；若引擎拒绝，则为上面一行） |
-| 队列等待超时 | `finished` | `none` | `queued`（被抢占后重新排队的请求为当时的阶段） | `capacity` |
-| deadline | `finished` | `none` | 当时的阶段 | `none`（`reason=Deadline`，另有 `DeadlineExceeded` 诊断） |
-| 执行期后端错误、提交失败、非法 completion | `finished` | `none` | `prefill` / `decode` | 后端给出的码 |
-| 隔离 drain | `finished` | `none` | 当时的阶段 | 故障本身的码 |
-| 输出 worker 失败或超时、资源准备失败或超时 | `finished` | `none` | `output` 或当时的阶段 | 对应码（超时为 `backend`） |
+| Client disconnects (admitted, streaming) | `finished` | `client_disconnected` | Stage at the time | `none` |
+| Server shutdown | `finished` | `shutdown` | Stage at the time | `none` |
+| Explicit cancel (admitted) | `finished` | `requested` | Stage at the time | `none` |
+| Slow consumer overflows the bounded output queue | `finished` | `backpressure` | Stage at the time | `none` |
+| Client disconnects during preparation | `abandoned` | `client_disconnected` | `media` / `preparing` | `none` |
+| Explicit cancel during preparation | `abandoned` | `requested` | `media` / `preparing` | `none` |
+| Preparation fails (encoding, building constraints and so on) | `rejected` | `none` | `media` / `preparing` | The matching code |
+| Admission refuses (quarantine, capacity, unsupported) | `rejected` | `none` | `admission` | The matching code |
+| Submitted to the engine; client disconnects before the admission reply | `finished` | `client_disconnected` | `queued` or later | `none` (the engine admits it, finds nobody to reply to and cancels it; if the engine refuses it, the row above applies) |
+| Queue timeout | `finished` | `none` | `queued`, or the stage at the time for a request queued again after preemption | `capacity` |
+| Deadline | `finished` | `none` | Stage at the time | `none` (`reason=Deadline`, with a `DeadlineExceeded` diagnostic) |
+| Backend error during execution, failed submission, invalid completion | `finished` | `none` | `prefill` / `decode` | The backend's code |
+| Drain on isolation | `finished` | `none` | Stage at the time | The code of the fault |
+| Output worker or resource preparation fails or times out | `finished` | `none` | `output` or the stage at the time | The matching code (`backend` for a timeout) |
 
-`infer::http` 行带 `request` 字段（如果该 HTTP 交换预留过请求 ID），另外有 `stream`、`client_gone`、`headers_ms`、`elapsed_ms`。长度已知的响应在响应头就绪时记一条。流式响应（SSE）在 body 结束时记一条：客户端提前离开时以 warn 级别记为 `client_gone=true`，不再像以前那样在响应头时刻就记一个 `200`。
+An `infer::http` line has a `request` field if the exchange reserved a request ID, and also `stream`, `client_gone`, `headers_ms` and `elapsed_ms`. A response of known length is logged when its headers are ready. A streaming response (SSE) is logged when its body ends; if the client left early, the line is at warn level with `client_gone=true`.
 
-指标从 `Finished` 事件计数，不另做记录：
+Metrics are counted from the `Finished` event, with no second record:
 
-- `infer_requests_cancelled_total{backend,cause}`：按 `cancel` 取值计数。
-- `infer_request_failures_total{backend,code}`：按 `Failed` 的错误码计数。
-- 现有的 `infer_requests_failed_total{backend}` 保持原义：所有非成功结局，包括取消和 deadline。为了不改变这个已有序列，按错误码拆分的计数另外用了上面的新名字。
+- `infer_requests_cancelled_total{backend,cause}` counts by the value of `cancel`.
+- `infer_request_failures_total{backend,code}` counts by the error code of `Failed`.
+- `infer_requests_failed_total{backend}` counts every outcome that is not a success, including cancellation and deadlines. Counts by error code have the separate name above so that the meaning of this series does not change.
 
-排查示例：
+Examples:
 
 ```sh
-# 某个请求的接收行、终态行和 HTTP 行
+# The accepted, terminal and HTTP lines of one request
 grep -E 'request=13( |$)' server.log
-# 最近因客户端断开而结束的请求，以及它们停在哪个阶段
+# Requests that ended because the client disconnected, by the stage they were in
 grep 'infer::request' server.log | grep 'cancel="client_disconnected"' | grep -o 'stage="[a-z]*"' | sort | uniq -c
 ```
 
-限制：
+Limits:
 
-- 上表的诊断字段只为日志服务，不进入 checkpoint。从 checkpoint 恢复的请求，这些字段从恢复时刻重新开始记录。
-- 预留请求 ID 之前就被拒的请求（ingress 预算已满、请求 ID 重复）没有 `infer::request` 行，只有 `infer::http` 行上的 429/409。
-- 提交命令一旦送达引擎，终态行就由引擎负责写，frontdoor 不再写，以免同一请求出现两条终态行。命令没送达的情况（actor 已停止）按准备失败记，阶段是 `preparing`。
+- These diagnostic fields serve only the log and are not checkpointed. For a request restored from a checkpoint they start again at the time of the restore.
+- A request refused before it reserves an ID (ingress budget full, duplicate request ID) has no `infer::request` line, only the 429 or 409 on its `infer::http` line.
+- Once a submit command reaches the engine, the engine writes the terminal line and the frontdoor does not, so a request never has two. If the command does not arrive because the actor has stopped, it is logged as a preparation failure in the stage `preparing`.
 
-## 23.5 CPU 放置与 NUMA
+## 23.5 CPU placement and NUMA
 
-`RuntimeConfig.cpu.placement` 分别配置 `scheduler`、`device` 与 `output` 三类 owner，frontdoor 的准备 worker 使用 `CpuConfig.placement`。默认不指定核号，不猜测机器拓扑。Windows 不支持放置，显式配置会报错。
+`RuntimeConfig.cpu.placement` configures the three owners `scheduler`, `device` and `output` separately, and the frontdoor's preparation workers use `CpuConfig.placement`. By default no cores are named and the topology is not guessed. Windows does not support placement, and configuring it there is an error.
 
 ```json
 {
@@ -121,11 +123,11 @@ grep 'infer::request' server.log | grep 'cancel="client_disconnected"' | grep -o
 }
 ```
 
-核号与节点只是示意，必须替换为目标机器实际允许的值。嵌入方可用 `OwnerPlacement::for_gpu("<PCI 地址>")` 解析 GPU 的 NUMA 节点，并在继承的 cpuset 内为 scheduler 与 device 选择两个不同的物理核。
+The core and node numbers are only an illustration; use values that the target machine allows. Embedders can call `OwnerPlacement::for_gpu("<PCI address>")` to resolve the GPU's NUMA node and pick two different physical cores for the scheduler and the device within the inherited cpuset.
 
-- 读取线程实际 affinity、`Mems_allowed_list`、SMT sibling 与 GPU PCI 的 `numa_node`；CPU 与 NUMA bitmap 按内核要求动态确定大小。
-- GPU 节点未知、节点不在 memory cpuset 内、可用核不足或配置超出继承的 CPU mask 时，启动直接报错，不擅自扩大容器的资源集合。
-- `ThreadPlacement::scope` 在冷初始化前设置 affinity 与内存策略，结束或失败时恢复；`spawn` 在线程应用策略成功后才完成启动握手。
-- NUMA 策略只影响之后首次触碰的页面，已驻留与分配器复用的页面不会迁移，“配置生效”与“页面实际位于目标节点”需要分别验证。macOS 只提供 QoS 提示。
+- The engine reads the thread's actual affinity, `Mems_allowed_list`, SMT siblings and the GPU's PCI `numa_node`. CPU and NUMA bitmaps are sized dynamically as the kernel requires.
+- Startup fails with an error, and the container's resource set is never widened, if the GPU's node is unknown or outside the memory cpuset, if there are too few cores, or if the configuration goes beyond the inherited CPU mask.
+- `ThreadPlacement::scope` sets affinity and memory policy before cold initialization and restores them at the end or on failure. `spawn` completes its startup handshake only after the thread has applied its policy.
+- A NUMA policy affects only pages first touched afterwards. Resident pages and pages the allocator reuses do not move, so "the configuration took effect" and "the pages are on the target node" have to be verified separately. macOS offers only QoS hints.
 
-`make check-linux` 覆盖原生绑核、非法 cpuset 拒绝与失败恢复；`make check-linux-numa` 在目标机器上验证实际线程策略与页面驻留（用 `move_pages` 的查询模式），这两项硬件测试在普通 CI 中为 ignored。
+`make check-linux` covers native core binding, refusal of an invalid cpuset and recovery from failure. `make check-linux-numa` checks the actual thread policy and page residency on the target machine, using the query mode of `move_pages`. Both hardware tests are ignored in ordinary CI.

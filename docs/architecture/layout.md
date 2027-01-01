@@ -123,7 +123,7 @@ prefill / decode 适配保留在 `runtime/src/stages`，runner 管理 backend �
 - `state/src/logical`：reservation、prefix、lifecycle、inspection；`blocks` / `cache` / `kv` 保持独立。
 - `metal/src/executor`：loading、setup、state、prefix、forward、submission、execution、completion、checkpoint；`provider` 汇集 SPI 适配。
 - `spi/src`：按 provider、model、workload、scheduling、state、backend、kernel、observer 与推理扩展合约拆分；协议、Responses、记录存储与工具执行合约独立在 `service/spi/src`。
-- `agentic/src`：`responses` 负责生命周期，`persist` 负责条件写与断连租约，存储语义在 `infer-storage`；frontdoor 的 `http/openai/responses` 只保留线格式和 `Upstream` 实现。契约见 [Responses 状态与存储](../serving/responses-and-storage.md) 与 [Agentic 服务层](../serving/agentic.md)。
+- `agentic/src`：`responses` 负责生命周期，`persist` 负责条件写与断连租约，存储语义在 `infer-storage`；frontdoor 的 `http/openai/responses` 只保留线格式和 `Upstream` 实现。契约见 [Responses 状态与存储](../zh/serving/responses-and-storage.md) 与 [Agentic 服务层](../serving/agentic.md)。
 - `frontdoor/src/actor`：启动、驱动、命令、准入与交付；`http` 按 native、text、protocol、observability、server、error 拆分。
 - `cli/src/commands`：按命令领域组织；`support` 按 engine、JSON、fixtures、execution、server、agent 组织。
 

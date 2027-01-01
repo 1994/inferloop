@@ -10,7 +10,7 @@
 artifacts/golden-env/bin/python tools/fixtures/export-qwen-golden.py \
   --grouped --output examples/qwen-hybrid-grouped
 
-target/release/infer verify --package examples/qwen-hybrid-grouped \
+target/release/infer --backend metal --kv-cache-dtype f32 verify --package examples/qwen-hybrid-grouped \
   --golden examples/qwen-hybrid-grouped/golden.json --atol 0.000002 --rtol 0.00002
 ```
 

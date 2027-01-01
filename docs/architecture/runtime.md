@@ -53,4 +53,4 @@ CUDA 的池化验证在有任务以无 penalty 的正温度采样时用这一判
 
 HTTP 接收 W3C version 00 `traceparent`，非法值忽略。OTLP JSON 表达已保留的 request span，cursor 按 Engine session 隔离；导出格式不等于已实现网络 exporter 或重试。backend timing 区分 CPU encoding、CPU wall 与 GPU command 三类时间。
 
-HTTP 观测接口见[构建与运行](../getting-started.md#24-原生-http-接口)，源码关联与配置实验见[诊断控制面](diagnostics.md)，设备能力边界见[后端契约](../backends/overview.md)。
+HTTP 观测接口见[构建与运行](../zh/getting-started.md#24-原生-http-接口)，源码关联与配置实验见[诊断控制面](diagnostics.md)，设备能力边界见[后端契约](../backends/overview.md)。

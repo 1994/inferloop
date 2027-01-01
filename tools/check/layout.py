@@ -686,6 +686,8 @@ def check_kernel_boundary():
 def check_links():
     paths = [
         ROOT / "README.md",
+        ROOT / "CONTRIBUTING.md",
+        ROOT / "SECURITY.md",
         *(ROOT / "docs").rglob("*.md"),
         *(ROOT / "crates").rglob("*.md"),
         *(ROOT / "tools").rglob("*.md"),
@@ -702,6 +704,36 @@ def check_links():
                 continue
             require(target.exists(), f"{path.relative_to(ROOT)}: broken local link {link}")
     print("Documentation: local navigation links passed")
+
+
+def check_translations(root=ROOT):
+    """Every page in docs/zh translates an English page, and the two link to each other."""
+    translations = root / "docs/zh"
+    for page in sorted(translations.rglob("*.md")):
+        relative = page.relative_to(translations)
+        # The community files live at the repository root, everything else below docs/.
+        candidates = [root / "docs" / relative, root / relative]
+        english = next((path for path in candidates if path.is_file()), None)
+        name = page.relative_to(root)
+        require(english is not None, f"{name}: translates no English page")
+        for source, target in ((page, english), (english, page)):
+            links = re.findall(r"\]\(([^)#]+)\)", source.read_text())
+            require(
+                any((source.parent / link).resolve() == target.resolve() for link in links),
+                f"{source.relative_to(root)}: no link to {target.relative_to(root)}",
+            )
+    print("Documentation: translations and English pages link to each other")
+
+
+def check_install_version():
+    """The README's download commands must name the version the release tag will publish."""
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    readme = (ROOT / "README.md").read_text()
+    named = re.findall(r"^(?:VERSION=|\$Version = \")([0-9][^\s\"]*)", readme, re.M)
+    require(named, "README.md: no install command names a version")
+    for found in named:
+        require(found == version, f"README.md installs {found}, but the workspace is {version}")
+    print("Documentation: install commands name the workspace version")
 
 
 def check_sources():
@@ -1308,6 +1340,8 @@ if __name__ == "__main__":
     check_dflash2_containment()
     check_fusion_matchers()
     check_links()
+    check_install_version()
+    check_translations()
     check_sources()
     check_cuda_host_ratchet()
     check_host_architecture_names()
