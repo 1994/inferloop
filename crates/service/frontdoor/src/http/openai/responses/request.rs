@@ -237,6 +237,7 @@ impl ResponsesRequest {
             presence_penalty: None,
             repetition_penalty: None,
             enable_thinking: thinking_override(reasoning_effort.as_deref())?,
+            chat_template_kwargs: None,
             tools: (!declared.is_empty()).then_some(declared),
             tool_choice: Some(tool_choice.wire()),
             parallel_tool_calls: self.parallel_tool_calls,

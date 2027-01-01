@@ -17,7 +17,8 @@
 - **未知字段一律拒绝**（工具 schema 等协议规定的不透明 JSON 除外），已知但未实现的选项返回 501。不支持的有 `stop`、`response_format`、`logprobs`、`n > 1`、内置工具、结构化输出与鉴权。
 - **错误**沿用 OpenAI envelope：`param` 指出出错的线上字段（嵌套位置写成 `messages[0].role`），`code` 为 `unknown_parameter`、`missing_required_parameter`、`invalid_value`、`unsupported_feature` 之一，或模型不存在、backend 失败等非字段错误的原有码。状态码：400 输入、404 模型、413 body 超过 2 MiB、429 容量、501 未实现、503 backend 失败。
 - **采样默认值**按“包内 `generation_config.json` → 模型家族的模式预设 → 请求显式字段”三层解析，省略采样参数不等于 greedy。chat 请求把 `tokenizer_config.json` 的 `eos_token` 与模型 EOS 并列作为停止条件。
-- **`max_tokens` 默认 16**，它不是上下文上限。
+- **输出上限的默认值。** Chat 与 Responses 省略上限时为 4096，`/v1/completions` 沿用 OpenAI 的 16；两者都会降到 `--max-output-tokens` 与 prompt 之后剩余的上下文以内。默认值不取整个剩余上下文，因为准入按输出上限预留状态与主机内存，取满会让并发请求排队。需要更长的输出时显式给出上限。
+- **思考开关**可以写成顶层的 `enable_thinking`，也可以写成 `chat_template_kwargs.enable_thinking`；两处都给且不一致时返回 400，`chat_template_kwargs` 中的其他键被拒绝。
 - **长度预算。** `--max-model-len` 是单序列总上下文（prompt + output），`--max-output-tokens` 是输出 cap，`--max-num-seqs` 是并发序列 cap；准入检查 `P ≤ input cap`、`G ≤ output cap`、`P + G ≤ L`。显式输出预算超过 cap 返回 400，不静默截短 prompt。生效值与来源从 `/native/v1/runtime` 的 `lengths` 读回。
 - **请求 ID** 来自 `RuntimeHandle` 的单调分配器；混用原生接口与兼容接口时用 `RuntimeHandle::allocate_request_id`。编码与解码在有界的 preparation / delivery 池中运行，继承原生的准入、背压与断连取消。
 - **QoS**：兼容接口使用默认 QoS（无 deadline）。

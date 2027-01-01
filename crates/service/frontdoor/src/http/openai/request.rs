@@ -38,8 +38,11 @@ fn serialized_json_len<T: serde::Serialize>(value: &T) -> usize {
 
 /// Maximum chat messages accepted in one generation request.
 const MAX_CHAT_MESSAGES: usize = 256;
-/// Default completion-token budget when a request omits an explicit limit.
-const DEFAULT_MAX_COMPLETION_TOKENS: usize = 16;
+/// Output budget of a `/v1/completions` request that omits `max_tokens`, as `OpenAI` defines it.
+const DEFAULT_COMPLETION_TOKENS: usize = 16;
+/// Output budget of a chat that omits its limit: room for a long answer with its reasoning. It is
+/// not the rest of the context, because admission reserves state and host memory for the budget.
+const DEFAULT_CHAT_TOKENS: usize = 4096;
 /// Largest number of function tools accepted in one request.
 const MAX_TOOLS: usize = 128;
 /// `OpenAI` function names contain at most 64 ASCII characters.
@@ -54,10 +57,13 @@ pub(super) struct OpaqueJson(pub(super) Value);
 
 /// The generated-token budget a request asked for, before the service cap and remaining
 /// context apply.
-pub(super) struct RequestedOutput {
-    pub(super) tokens: usize,
-    /// True when the client set `max_tokens` or `max_completion_tokens` explicitly.
-    pub(super) explicit: bool,
+#[derive(Clone, Copy)]
+pub(super) enum RequestedOutput {
+    /// The client set `max_tokens` or `max_completion_tokens`.
+    Explicit(usize),
+    /// The route's own budget, lowered to the service cap and to what the prompt leaves of the
+    /// context.
+    Default(usize),
 }
 
 /// Tool calling enabled by one request.
@@ -138,12 +144,20 @@ pub(super) struct GenerationRequest {
     pub presence_penalty: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub enable_thinking: Option<bool>,
+    pub chat_template_kwargs: Option<ChatTemplateOptions>,
     pub tools: Option<Vec<WireTool>>,
     pub tool_choice: Option<WireToolChoice>,
     pub parallel_tool_calls: Option<bool>,
     pub stream_options: Option<StreamOptions>,
     pub mm_processor_kwargs: Option<crate::ImageProcessingOptions>,
     pub prompt_cache_key: Option<String>,
+}
+
+/// Template variables in the nested form that other servers accept.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ChatTemplateOptions {
+    pub enable_thinking: Option<bool>,
 }
 
 /// Streaming modifiers accepted alongside `stream=true`.
@@ -184,7 +198,7 @@ impl GenerationRequest {
         } else {
             self.check_completions()?;
         }
-        let (explicit, tokens) = self.check_token_limit()?;
+        let output = self.check_token_limit(chat)?;
         self.check_sampling()?;
         if self.stream_options.is_some() && self.stream != Some(true) {
             return Err(RequestError::new(
@@ -192,11 +206,32 @@ impl GenerationRequest {
                 "stream_options requires stream=true",
             ));
         }
-        Ok(RequestedOutput { tokens, explicit })
+        Ok(output)
+    }
+
+    /// The thinking mode the request asks for, in either form.
+    pub(super) fn thinking(&self) -> Option<bool> {
+        self.enable_thinking.or_else(|| {
+            self.chat_template_kwargs
+                .as_ref()
+                .and_then(|options| options.enable_thinking)
+        })
     }
 
     /// Reject a chat body the template cannot render.
     fn check_chat(&self) -> StdResult<(), RequestError> {
+        if let (Some(field), Some(nested)) = (
+            self.enable_thinking,
+            self.chat_template_kwargs
+                .as_ref()
+                .and_then(|options| options.enable_thinking),
+        ) && field != nested
+        {
+            return Err(RequestError::new(
+                "chat_template_kwargs",
+                "enable_thinking and chat_template_kwargs.enable_thinking disagree",
+            ));
+        }
         if self.prompt.is_some() {
             return Err(RequestError::new(
                 "prompt",
@@ -265,6 +300,11 @@ impl GenerationRequest {
                 "parallel_tool_calls is only accepted on the chat route",
             ),
             (
+                self.chat_template_kwargs.is_some(),
+                "chat_template_kwargs",
+                "chat_template_kwargs is only accepted on the chat route",
+            ),
+            (
                 self.mm_processor_kwargs.is_some(),
                 "mm_processor_kwargs",
                 "mm_processor_kwargs is only accepted on the chat route",
@@ -278,18 +318,20 @@ impl GenerationRequest {
     }
 
     /// Resolve the generated-token budget and reject an ambiguous or empty limit.
-    fn check_token_limit(&self) -> StdResult<(bool, usize), RequestError> {
+    fn check_token_limit(&self, chat: bool) -> StdResult<RequestedOutput, RequestError> {
         if self.max_tokens.is_some() && self.max_completion_tokens.is_some() {
             return Err(RequestError::new(
                 "max_tokens",
                 "provide only one of max_tokens and max_completion_tokens",
             ));
         }
-        let explicit = self.max_tokens.is_some() || self.max_completion_tokens.is_some();
-        let tokens = self
-            .max_completion_tokens
-            .or(self.max_tokens)
-            .unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS);
+        let Some(tokens) = self.max_completion_tokens.or(self.max_tokens) else {
+            return Ok(RequestedOutput::Default(if chat {
+                DEFAULT_CHAT_TOKENS
+            } else {
+                DEFAULT_COMPLETION_TOKENS
+            }));
+        };
         if tokens == 0 {
             let param = if self.max_completion_tokens.is_some() {
                 "max_completion_tokens"
@@ -298,7 +340,7 @@ impl GenerationRequest {
             };
             return Err(RequestError::value(param, "at least 1", tokens));
         }
-        Ok((explicit, tokens))
+        Ok(RequestedOutput::Explicit(tokens))
     }
 
     /// Reject sampling values the sampler cannot honour.
