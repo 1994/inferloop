@@ -1,3 +1,4 @@
+use super::speech::next_chunk_frames;
 use super::{detect_package_dirs, format_prompt_and_audio};
 use infer_realtime::{ConversationSnapshot, ConversationTurn};
 use std::env::temp_dir;
@@ -90,4 +91,19 @@ fn detect_package_dirs_requires_talker_and_code2wav_configs() {
     assert_eq!(talker, dir.join("talker"));
     assert_eq!(code2wav, dir.join("code2wav"));
     let _ = remove_dir_all(&dir);
+}
+
+#[test]
+fn vocoder_chunks_never_outgrow_the_audio_already_sent() {
+    for steady in [2_usize, 4, 8] {
+        let mut sent = 0;
+        let mut chunks = Vec::new();
+        while sent < 32 {
+            let chunk = next_chunk_frames(sent, steady);
+            assert!(sent == 0 || chunk <= sent);
+            chunks.push(chunk);
+            sent += chunk;
+        }
+        assert_eq!(chunks.last(), Some(&steady));
+    }
 }

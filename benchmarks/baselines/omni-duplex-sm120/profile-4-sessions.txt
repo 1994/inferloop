@@ -1,0 +1,37 @@
+kernels 710307 busy ms 5212
+stream,graph (46, 2) 1896.1 ms 259730
+stream,graph (47, 5) 1803.1 ms 238787
+stream,graph (48, 8) 806.2 ms 100368
+stream,graph (152, 308) 448.6 ms 76744
+stream,graph (42, None) 97.1 ms 21196
+stream,graph (225, 527) 72.5 ms 4636
+   928.6 ms    1520 x  610.92 us (46, 2, 'talker_sample_code_slots_f32')
+   876.1 ms    1424 x  615.23 us (47, 5, 'talker_sample_code_slots_f32')
+   415.2 ms     576 x  720.79 us (48, 8, 'talker_sample_code_slots_f32')
+   266.9 ms    1900 x  140.46 us (46, 2, 'talker_gqa_attn_slots_f32')
+   218.4 ms    1780 x  122.70 us (47, 5, 'talker_gqa_attn_slots_f32')
+   201.3 ms    1900 x  105.93 us (46, 2, 'talker_moe_route_topk_f32')
+   190.1 ms    1780 x  106.82 us (47, 5, 'talker_moe_route_topk_f32')
+   111.9 ms   23229 x    4.82 us (47, 5, 'nvjet_sm120_tss_mma_64x8x128_5_15...')
+   108.3 ms   23370 x    4.64 us (46, 2, 'nvjet_sm120_tss_mma_192x8x64_3_19...')
+   100.6 ms     720 x  139.76 us (48, 8, 'talker_gqa_attn_slots_f32')
+    78.3 ms    5088 x   15.39 us (152, 308, 'expert_down_combine_nvfp4')
+    77.2 ms     720 x  107.17 us (48, 8, 'talker_moe_route_topk_f32')
+    75.4 ms    5088 x   14.82 us (152, 308, 'dense_gemv_bf16_s1')
+    70.2 ms    5088 x   13.80 us (152, 308, 'expert_swiglu_nvfp4')
+    66.7 ms   15200 x    4.39 us (46, 2, 'nvjet_sm120_tss_mma_128x8x64_5_20...')
+    66.1 ms   15130 x    4.37 us (47, 5, 'nvjet_sm120_tss_mma_64x8x128_5_18...')
+    61.8 ms    5088 x   12.14 us (152, 308, 'attn_stacked_verify_d128_bf16__13...')
+    61.0 ms   24700 x    2.47 us (46, 2, 'kernel')
+    60.2 ms    5088 x   11.82 us (152, 308, 'dense_gemv_bf16_block_s1')
+    58.1 ms    7125 x    8.16 us (46, 2, 'talker_gqa_attn_f32')
+    54.9 ms    6675 x    8.23 us (47, 5, 'talker_gqa_attn_f32')
+    54.6 ms   10680 x    5.11 us (47, 5, 'Kernel2')
+    50.6 ms   19570 x    2.59 us (46, 2, 'vocoder_rmsnorm_bf16')
+    47.1 ms   18334 x    2.57 us (47, 5, 'vocoder_rmsnorm_bf16')
+    42.3 ms    8856 x    4.77 us (48, 8, 'nvjet_sm120_tss_mma_64x8x128_5_15...')
+    35.8 ms   40470 x    0.88 us (46, 2, 'splitKreduce_kernel')
+    35.5 ms   68495 x    0.52 us (46, 2, 'vocoder_f32_to_bf16')
+    35.2 ms   64169 x    0.55 us (47, 5, 'vocoder_f32_to_bf16')
+top (46, 2) steps 95 kernels/step 2734 span ms p50 20.61 p90 23.6 kernel-busy p50 20.06
+span of fastest decile 17.32
