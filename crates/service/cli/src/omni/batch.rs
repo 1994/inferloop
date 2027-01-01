@@ -349,7 +349,7 @@ impl CudaBatchedEngine {
             started_at: Instant::now(),
             frame_codes: Vec::with_capacity(self.steady_chunk_frames * self.meta.num_code_groups),
             queued_frames: 0,
-            first_flushed: false,
+            sent_frames: 0,
             pcm_scratch: Vec::new(),
             pcm_remainder: Vec::new(),
         })
@@ -560,7 +560,7 @@ impl CudaBatchedEngine {
                     steady_chunk,
                     &mut active.frame_codes,
                     &mut active.queued_frames,
-                    &mut active.first_flushed,
+                    &mut active.sent_frames,
                     &mut active.pcm_scratch,
                     &mut active.pcm_remainder,
                 );
@@ -695,7 +695,7 @@ struct ActiveSlot {
     started_at: Instant,
     frame_codes: Vec<u32>,
     queued_frames: usize,
-    first_flushed: bool,
+    sent_frames: usize,
     pcm_scratch: Vec<i16>,
     pcm_remainder: Vec<i16>,
 }

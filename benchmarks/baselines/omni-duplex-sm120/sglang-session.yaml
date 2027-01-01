@@ -1,0 +1,67 @@
+# Qwen3-Omni Session graph on one 32 GB card: the shipped H200 session profile with smaller budgets.
+config_cls: Qwen3OmniSessionPipelineConfig
+model_path: MODEL_DIR
+max_sessions: 8
+
+stages:
+  preprocessing:
+    comm: {cuda_ipc_pool_size_mb: 64}
+    factory: {max_seq_len: 8192}
+  image_encoder:
+    comm: {cuda_ipc_pool_size_mb: 64}
+    gpu: null
+    factory: {device: cpu}
+  audio_encoder:
+    comm: {cuda_ipc_pool_size_mb: 64}
+    gpu: 0
+    process: thinker
+    gpu_memory_fraction: 0.01
+  thinker:
+    comm: {cuda_ipc_pool_size_mb: 64}
+    gpu: 0
+    factory: {max_seq_len: 8192}
+    gpu_memory_fraction: 0.64
+    engine: {cuda_graph_max_bs: 9, cuda_graph_max_bs_prefill: 256, moe_runner_backend: flashinfer_cutlass}
+  talker_ar:
+    comm: {cuda_ipc_pool_size_mb: 64}
+    gpu: 0
+    factory: {max_seq_len: 8192}
+    gpu_memory_fraction: 0.226
+    engine: {cuda_graph_max_bs: 9, cuda_graph_max_bs_prefill: 256, json_model_override_args: '{"quantization_config": null}'}
+  code2wav:
+    comm: {cuda_ipc_pool_size_mb: 64}
+    gpu: 0
+    process: talker
+    gpu_memory_fraction: 0.02
+
+session_nodes:
+  vad:
+    stages: [vad]
+    inputs: ["input:pcm16", "input:session"]
+  qwen_omni:
+    stages: [preprocessing, image_encoder, audio_encoder, thinker, talker_ar, code2wav]
+    inputs:
+      - "dialog:qwen.unit"
+      - {kind: control, source: input, event: configure}
+      # Note (ruoyu): A configure appended with the audio, as /v1/realtime sends it, reaches only the readers of input:session; the dialog forwards it here.
+      - {kind: control, source: dialog, event: configure}
+      - {kind: control, source: dialog, event: interrupt, preempt: true}
+      - {kind: control, source: dialog, event: qwen.truncate}
+  dialog:
+    stages: [dialog]
+    inputs:
+      - "input:pcm16"
+      - "input:session"
+      - "input:image_frame"
+      - "vad:session"
+      - {kind: control, source: input, event: interrupt, preempt: true}
+      # A reply publishes three controls (turn.started, reply.progress, turn.done) and the dialog
+      # starts the next reply only once it took turn.done, or the reply.delivered of an interrupted
+      # one, so with an interrupted reply leaving at most three behind, the default capacity of 16
+      # never drops one.
+      - {source: "qwen_omni:session", feedback: true, overflow: drop_oldest}
+
+session_publish:
+  vad: [session]
+  dialog: [session]
+  qwen_omni: [pcm_f32le, session, text_delta]

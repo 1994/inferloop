@@ -436,7 +436,7 @@ impl SpeechSynthesizer {
         let mut frame_codes =
             Vec::with_capacity(STEADY_VOCODER_CHUNK_FRAMES * self.meta.num_code_groups);
         let mut queued_frames = 0usize;
-        let mut first_flushed = false;
+        let mut sent_frames = 0_usize;
         let mut pcm_scratch = Vec::new();
         let mut pcm_remainder = Vec::new();
         let mut emit_ctx = AudioEmitter::from_parts(
@@ -447,7 +447,7 @@ impl SpeechSynthesizer {
             STEADY_VOCODER_CHUNK_FRAMES,
             &mut frame_codes,
             &mut queued_frames,
-            &mut first_flushed,
+            &mut sent_frames,
             &mut pcm_scratch,
             &mut pcm_remainder,
         );
@@ -725,6 +725,16 @@ struct StreamLoop<'a, 'b> {
     cancel: &'a AtomicBool,
 }
 
+/// Frames to collect before the next vocoder call.
+///
+/// A chunk never holds more sound than the listener already received, so playback that started
+/// with the first chunk does not run dry while a full steady chunk is being generated.
+pub(super) fn next_chunk_frames(sent_frames: usize, steady_chunk_frames: usize) -> usize {
+    sent_frames
+        .min(steady_chunk_frames)
+        .max(FIRST_VOCODER_CHUNK_FRAMES)
+}
+
 pub(super) struct AudioEmitter<'a> {
     request_id: RequestId,
     groups: usize,
@@ -733,7 +743,7 @@ pub(super) struct AudioEmitter<'a> {
     steady_chunk_frames: usize,
     frame_codes: &'a mut Vec<u32>,
     queued_frames: &'a mut usize,
-    first_flushed: &'a mut bool,
+    sent_frames: &'a mut usize,
     pcm_scratch: &'a mut Vec<i16>,
     pcm_remainder: &'a mut Vec<i16>,
 }
@@ -751,7 +761,7 @@ impl<'a> AudioEmitter<'a> {
         steady_chunk_frames: usize,
         frame_codes: &'a mut Vec<u32>,
         queued_frames: &'a mut usize,
-        first_flushed: &'a mut bool,
+        sent_frames: &'a mut usize,
         pcm_scratch: &'a mut Vec<i16>,
         pcm_remainder: &'a mut Vec<i16>,
     ) -> Self {
@@ -763,7 +773,7 @@ impl<'a> AudioEmitter<'a> {
             steady_chunk_frames,
             frame_codes,
             queued_frames,
-            first_flushed,
+            sent_frames,
             pcm_scratch,
             pcm_remainder,
         }
@@ -779,12 +789,7 @@ impl<'a> AudioEmitter<'a> {
         }
         self.frame_codes.extend_from_slice(codes);
         *self.queued_frames += 1;
-        let threshold = if *self.first_flushed {
-            self.steady_chunk_frames
-        } else {
-            FIRST_VOCODER_CHUNK_FRAMES
-        };
-        if *self.queued_frames >= threshold {
+        if *self.queued_frames >= next_chunk_frames(*self.sent_frames, self.steady_chunk_frames) {
             self.flush_all(decode)?;
         }
         Ok(())
@@ -800,8 +805,8 @@ impl<'a> AudioEmitter<'a> {
         self.pcm_scratch.clear();
         decode(self.frame_codes, *self.queued_frames, self.pcm_scratch)?;
         self.frame_codes.clear();
+        *self.sent_frames = self.sent_frames.saturating_add(*self.queued_frames);
         *self.queued_frames = 0;
-        *self.first_flushed = true;
         self.pcm_remainder.extend_from_slice(self.pcm_scratch);
         let full_frames = self.pcm_remainder.len() / TALKER_FRAME_SAMPLES_24K;
         if full_frames == 0 {
