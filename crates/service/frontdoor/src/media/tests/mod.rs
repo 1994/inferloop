@@ -858,7 +858,6 @@ fn temp_path_is_exclusive_and_removed_on_drop() {
     assert!(!path.exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn lossless_video_roundtrip_preserves_frames_and_fps() {
     use std::io::Write;
@@ -928,7 +927,6 @@ fn lossless_video_roundtrip_preserves_frames_and_fps() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn short_video_at_standard_resolution_is_not_rejected_by_a_raw_byte_budget() {
     use std::process::Command;

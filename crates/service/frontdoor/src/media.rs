@@ -856,20 +856,18 @@ fn read_capped(
     })
 }
 
+#[cfg(unix)]
 fn kill_group(process_group: u32) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{process_group}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = process_group;
-    }
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{process_group}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
+
+/// Without process groups, the decoder is stopped by the `kill` that follows every call.
+#[cfg(not(unix))]
+const fn kill_group(_: u32) {}
 
 fn fetch_http(url: &str, limit: Option<usize>, context: Option<&CpuContext>) -> Result<Vec<u8>> {
     let context = context.ok_or_else(|| Error::invariant("network media needs a CPU context"))?;

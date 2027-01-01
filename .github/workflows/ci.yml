@@ -268,6 +268,10 @@ jobs:
           shared-key: windows-${{ matrix.part }}
           cache-workspace-crates: true
           env-vars: CUDA_PATH
+      - name: Install ffmpeg for the video tests
+        if: matrix.part == 'test-windows'
+        timeout-minutes: 5
+        run: choco install ffmpeg --no-progress -y
       - run: ./tools/check/gate.sh ${{ matrix.part }}
 
   packages:
