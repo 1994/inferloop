@@ -20,8 +20,9 @@ use std::collections::BTreeMap;
 use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
@@ -260,6 +261,32 @@ async fn start_mock_server() -> Result<(RuntimeHandle, Arc<MockOmniBackend>, Str
         .into_router();
     let (url, task) = spawn_server(app).await?;
     Ok((handle, backend, url, task))
+}
+
+#[tokio::test]
+async fn server_answers_over_tcp_and_stops_on_shutdown() -> Result<()> {
+    let io = |error: std::io::Error| Error::invalid(error.to_string());
+    let handle = runtime_handle()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(io)?;
+    let address = listener.local_addr().map_err(io)?;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(FrontdoorServer::new(handle.clone()).serve(listener, async {
+        let _ = stopped.await;
+    }));
+    let mut client = TcpStream::connect(address).await.map_err(io)?;
+    client
+        .write_all(b"GET /health HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        .await
+        .map_err(io)?;
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.map_err(io)?;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let _ = stop.send(());
+    assert_matches!(
+        timeout(Duration::from_secs(5), server).await,
+        Ok(Ok(Ok(())))
+    );
+    Ok(())
 }
 
 #[tokio::test]

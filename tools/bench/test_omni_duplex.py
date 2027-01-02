@@ -1,7 +1,10 @@
 import array
+import asyncio
+import contextlib
 import importlib.util
 import json
 import math
+import random
 import tempfile
 import unittest
 from argparse import Namespace
@@ -138,6 +141,49 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(
             (summary["interrupt_cancel_ms"]["n"], summary["interrupt_cancel_ms"]["p50"]), (1, 10.0)
         )
+
+
+class SessionTests(unittest.TestCase):
+    def session(self, noise):
+        args = Namespace(noise=noise, protocol="inferloop", seed=1, url="ws://unused")
+        session = duplex.Session.__new__(duplex.Session)
+        session.args, session.random = args, random.Random(1)
+        return session
+
+    def test_loud_background_noise_stays_in_range(self):
+        frame = self.session(2.0).background()
+        self.assertEqual(len(frame), duplex.FRAME_SAMPLES * duplex.SAMPLE_BYTES)
+
+    def test_a_closed_connection_stops_the_script(self):
+        session = self.session(0)
+        stopped = []
+
+        async def forever(*_):
+            await asyncio.sleep(3600)
+
+        async def script():
+            try:
+                await forever()
+            finally:
+                stopped.append(True)
+
+        async def closes(_socket):
+            await asyncio.sleep(0.01)
+
+        async def ready(*_):
+            return True
+
+        @contextlib.asynccontextmanager
+        async def connect(*_args, **_options):
+            yield None
+
+        session.wire = Namespace(opening=list)
+        session.ready, session.errors = asyncio.Event(), []
+        session.until, session.script = ready, script
+        session.listen, session.microphone, session.player = closes, forever, forever
+        asyncio.run(session.run(connect))
+        self.assertEqual(stopped, [True])
+        self.assertEqual(len(session.errors), 1)
 
 
 if __name__ == "__main__":

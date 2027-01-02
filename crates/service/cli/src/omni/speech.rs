@@ -727,12 +727,14 @@ struct StreamLoop<'a, 'b> {
 
 /// Frames to collect before the next vocoder call.
 ///
-/// A chunk never holds more sound than the listener already received, so playback that started
-/// with the first chunk does not run dry while a full steady chunk is being generated.
+/// Chunks double until they reach the steady size, so a short lead of the first chunks is not used
+/// up while a full steady chunk is being generated. `sent_frames` counts frames given to the
+/// vocoder, which holds back the start of a reply: the listener has received up to one frame less.
 pub(super) fn next_chunk_frames(sent_frames: usize, steady_chunk_frames: usize) -> usize {
     sent_frames
-        .min(steady_chunk_frames)
         .max(FIRST_VOCODER_CHUNK_FRAMES)
+        .min(steady_chunk_frames)
+        .max(1)
 }
 
 pub(super) struct AudioEmitter<'a> {
