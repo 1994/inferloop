@@ -181,6 +181,7 @@ class SessionTests(unittest.TestCase):
         session.ready, session.errors = asyncio.Event(), []
         session.until, session.script = ready, script
         session.listen, session.microphone, session.player = closes, forever, forever
+
         async def run():
             await session.run(connect)
             # Before the event loop's own clean-up could cancel a leaked script.
