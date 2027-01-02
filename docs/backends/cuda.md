@@ -68,6 +68,7 @@ host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，�
 - 跨后端共享的 ABI、标量数学与权重/KV 编解码放在 `crates/backend/kernel-api/include/`（`infer_abi.h`、`infer_math.h`、`infer_codebooks.h`、`infer_formats.h`、`infer_kv_nvfp4.h`），并在清单的 `includes` 中登记；头文件改动后不重新生成 PTX 会被校验拦下。
 - 仅面向 CUDA 的共享设备原语统一放在 `crates/backend/cuda-kernels/kernels/common/`（`namespace infer_cuda`，以 `#pragma once` 保护，构建时对全部目标架构做零 spill 编译检查，不额外嵌入 fatbin）：
   - `reduce.cuh`：满 warp XOR butterfly 归约（`16 -> 8 -> 4 -> 2 -> 1`，全 32 lane 参与，顺序固定且对所有 lane 按位一致），含 `warp_sum` / `warp_max` / `block_sum` / `block_max` 及循环可复用的 `block_sum_reusable`。
+  - `order_key.cuh`：把“值，再按较小 id”编码成一个无符号整数键，top-k 与采样用一次取最大值的归约就能确定并列次序。
   - `convert.cuh`：BF16/FP16/FP8 E4M3/FP4 E2M1 转换与打包，显式区分 IEEE E4M3FN qNaN（`fp8_e4m3_to_f32`、`fp8x2_to_f32x2`、`fp8_e4m3_to_f32_sw`）、饱和 `±448`（`fp8_e4m3_to_f32_sat`）与扩展有限 `±480`（`fp8_e4m3_to_f32_ext`、`fp8x2_to_f32x2_ext`）语义；编码使用 RN-ties-to-even `satfinite`。兼容 CUDA 12.4+，不依赖 `<cuda_fp4.h>`。
   - `activation.cuh`：F32 / BF16 激活的 `load_act`、`store_act`、`load_quad`、`store_quad` 重载。按元素类型写成模板的 kernel 用它读写激活，累加始终在 F32。
   - `math.cuh`：与既有算子族求值顺序一致的 `sigmoid_f`、`silu_f`、`silu_f32`、`safe_exp2`。

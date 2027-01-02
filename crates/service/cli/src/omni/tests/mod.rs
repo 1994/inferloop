@@ -94,16 +94,18 @@ fn detect_package_dirs_requires_talker_and_code2wav_configs() {
 }
 
 #[test]
-fn vocoder_chunks_never_outgrow_the_audio_already_sent() {
-    for steady in [2_usize, 4, 8] {
+fn vocoder_chunks_double_up_to_the_steady_size() {
+    let cases: [(usize, &[usize]); 4] = [
+        (1, &[1, 1, 1]),
+        (2, &[2, 2, 2]),
+        (4, &[2, 2, 4, 4]),
+        (8, &[2, 2, 4, 8, 8]),
+    ];
+    for (steady, expected) in cases {
         let mut sent = 0;
-        let mut chunks = Vec::new();
-        while sent < 32 {
-            let chunk = next_chunk_frames(sent, steady);
-            assert!(sent == 0 || chunk <= sent);
-            chunks.push(chunk);
+        for &chunk in expected {
+            assert_eq!(next_chunk_frames(sent, steady), chunk, "steady {steady}");
             sent += chunk;
         }
-        assert_eq!(chunks.last(), Some(&steady));
     }
 }

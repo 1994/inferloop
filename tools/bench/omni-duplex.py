@@ -42,7 +42,7 @@ OUTPUT_RATE = 24_000
 FRAME_MS = 20
 FRAME_SAMPLES = INPUT_RATE * FRAME_MS // 1000
 SAMPLE_BYTES = 2
-FULL_SCALE = 32_768.0
+FULL_SCALE = 32_768
 # Above this level a 20 ms frame counts as speech when clips are cut and replies are checked.
 SPEECH_RMS = 0.01
 # A clip may not contain a pause this long, or a turn detector would split it into two turns.
@@ -335,8 +335,9 @@ class Session:
         if not self.args.noise:
             return bytes(FRAME_SAMPLES * SAMPLE_BYTES)
         scale = self.args.noise * FULL_SCALE
+        noise = (round(self.random.gauss(0, scale)) for _ in range(FRAME_SAMPLES))
         return array.array(
-            "h", (round(self.random.gauss(0, scale)) for _ in range(FRAME_SAMPLES))
+            "h", (max(-FULL_SCALE, min(FULL_SCALE - 1, value)) for value in noise)
         ).tobytes()
 
     async def send(self, socket, message):
@@ -475,7 +476,8 @@ class Session:
 
     async def finish(self, reply):
         """Wait until the reply is complete and has been played to the end."""
-        await self.until(lambda: reply.done is not None or reply.flushed is not None)
+        if not await self.until(lambda: reply.done is not None or reply.flushed is not None):
+            self.errors.append({"message": f"reply {reply.identity} did not finish in time"})
         await asyncio.sleep(max(0.0, playback(reply.chunks)["end"] - time.perf_counter()))
 
     async def interrupt(self, turn, row, reply, clip):
@@ -529,11 +531,11 @@ class Session:
                 tasks.append(asyncio.create_task(self.microphone(socket)))
                 tasks.append(asyncio.create_task(self.player(socket)))
                 script = asyncio.create_task(self.script())
-                done, _ = await asyncio.wait([script, *tasks], return_when=asyncio.FIRST_COMPLETED)
+                tasks.append(script)
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
                 if script not in done:
-                    script.cancel()
                     self.errors.append({"message": "connection closed during the script"})
             finally:
                 for task in tasks:
@@ -588,6 +590,15 @@ def summarize(rows, metadata, gpu=()):
     normal = [row for row in answers if not row["recovery"]]
     recovery = [row for row in answers if row["recovery"]]
     cut = [row for row in rows if row.get("interrupt_detected") is not None]
+    # A reply whose generation ends before the barge-in is detected has nothing left to cancel.
+    cancelled = [
+        row
+        for row in cut
+        if row.get("generating_at_interrupt")
+        and (
+            row.get("interrupt_done") is None or row["interrupt_done"] >= row["interrupt_detected"]
+        )
+    ]
     completed = [row for row in answers if row.get("interrupt_onset") is None and row.get("done")]
 
     def stats(values):
@@ -598,8 +609,10 @@ def summarize(rows, metadata, gpu=()):
     def span(group, start, end):
         return stats(milliseconds(row, start, end) for row in group)
 
-    def realtime_factor(row):
-        return (row["last_audio"] - row["first_audio"]) / row["audio_s"]
+    def realtime_factor_x1000(row):
+        if not row["audio_s"]:
+            return None
+        return (row["last_audio"] - row["first_audio"]) / row["audio_s"] * 1000
 
     summary = {
         "scenario": metadata["scenario"],
@@ -619,10 +632,10 @@ def summarize(rows, metadata, gpu=()):
         "recovery_first_audio_from_speech_end_ms": span(recovery, "speech_end", "first_audio"),
         "recovery_first_audio_from_vad_ms": span(recovery, "speech_stopped", "first_audio"),
         "interrupt_detect_ms": span(cut, "interrupt_onset", "interrupt_detected"),
-        "interrupt_cancel_ms": span(cut, "interrupt_detected", "interrupt_done"),
+        "interrupt_cancel_ms": span(cancelled, "interrupt_detected", "interrupt_done"),
         "stale_audio_chunks": sum(row.get("stale_audio_chunks", 0) for row in cut),
-        "interrupted_while_generating": sum(bool(r.get("generating_at_interrupt")) for r in cut),
-        "real_time_factor_x1000": stats(realtime_factor(r) * 1000 for r in completed),
+        "interrupted_while_generating": len(cancelled),
+        "real_time_factor_x1000": stats(realtime_factor_x1000(r) for r in completed),
         "turns_with_underrun": sum(row["underruns"] > 0 for row in completed),
         "completed": len(completed),
         "underruns": sum(row["underruns"] for row in completed),
@@ -654,11 +667,15 @@ async def sample_gpu(samples, log):
     )
     try:
         async for line in process.stdout:
-            row = [float(value) for value in line.decode().split(",")]
+            try:
+                row = [float(value) for value in line.decode().split(",")]
+            except ValueError:  # the driver reports an unsupported field as text
+                continue
             samples.append(row)
             log({"t": time.perf_counter(), "kind": "gpu", "values": row})
     finally:
-        process.terminate()
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
         await process.wait()
 
 
@@ -699,6 +716,8 @@ def load_clips(directory):
     clips = []
     for path in paths:
         samples = read_wav(path)
+        if not samples:
+            raise SystemExit(f"{path} holds no sound")
         padding = -len(samples) % FRAME_SAMPLES
         clips.append((path.name, samples.tobytes() + bytes(padding * SAMPLE_BYTES)))
     return clips

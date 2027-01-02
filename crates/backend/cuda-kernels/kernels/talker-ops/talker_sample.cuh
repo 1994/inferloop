@@ -1,9 +1,17 @@
-// Deterministic codec-sampling kernel (shared memory, zero register spills).
+// Deterministic codec-sampling kernels: one block per sequence ranks the row in parallel.
 #pragma once
+
+#include "common/order_key.cuh"
 
 namespace {
 
 constexpr uint32_t MAX_TOP_K = 64u;
+constexpr uint32_t SAMPLE_THREADS = 256u;
+constexpr uint32_t SAMPLE_WARPS = SAMPLE_THREADS / 32u;
+// Logits one thread holds as sort keys; the launcher rejects a vocabulary above MAX_VOCAB.
+constexpr uint32_t THREAD_LOGITS = 16u;
+constexpr uint32_t MAX_VOCAB = SAMPLE_THREADS * THREAD_LOGITS;
+constexpr uint32_t WORD_BITS = 32u;
 constexpr uint64_t SPLITMIX_GAMMA = 0x9E3779B97F4A7C15ULL;
 constexpr uint64_t SPLITMIX_MUL_A = 0xBF58476D1CE4E5B9ULL;
 constexpr uint64_t SPLITMIX_MUL_B = 0x94D049BB133111EBULL;
@@ -26,103 +34,128 @@ __device__ __forceinline__ float deterministic_unit_f32(
     return static_cast<float>(state >> 40) * (1.0f / 16777216.0f);
 }
 
-__device__ __forceinline__ float apply_rep_penalty(
-    float val,
-    uint32_t token,
-    const uint32_t* hist,
-    uint32_t history_len,
-    float rep_penalty)
+struct SampleShared {
+    // Ranks alternate between the two rows, so one barrier per rank orders writes and reads.
+    uint64_t warp_best[2][SAMPLE_WARPS];
+    uint64_t ranked[MAX_TOP_K];
+    float probs[MAX_TOP_K];
+    uint32_t seen[MAX_VOCAB / WORD_BITS];
+};
+
+struct SampleRule {
+    uint32_t vocab;
+    uint32_t suppress_tail;
+    uint32_t eos_id;
+    float temperature;
+    uint32_t top_k;
+    float top_p;
+    float rep_penalty;
+    uint32_t greedy;
+};
+
+// Mark the tokens of `hist`, so every thread can look up its own without scanning the history.
+__device__ __forceinline__ void mark_history(
+    SampleShared& s, const uint32_t* hist, uint32_t history_len, uint32_t vocab)
 {
-    if (hist != nullptr && history_len > 0u && fabsf(rep_penalty - 1.0f) > 1e-6f) {
-        for (uint32_t h = 0u; h < history_len; ++h) {
-            if (hist[h] == token) {
-                return (val < 0.0f) ? (val * rep_penalty) : (val / rep_penalty);
-            }
+    for (uint32_t w = threadIdx.x; w < MAX_VOCAB / WORD_BITS; w += SAMPLE_THREADS) {
+        s.seen[w] = 0u;
+    }
+    __syncthreads();
+    for (uint32_t h = threadIdx.x; h < history_len; h += SAMPLE_THREADS) {
+        const uint32_t token = hist[h];
+        if (token < vocab) {
+            atomicOr(&s.seen[token / WORD_BITS], 1u << (token % WORD_BITS));
         }
     }
-    return val;
+    __syncthreads();
 }
 
-__device__ __forceinline__ uint32_t sample_code_row(
+// Load this thread's columns as sort keys. A suppressed or NaN logit has no key.
+__device__ __forceinline__ void load_keys(
+    uint64_t (&keys)[THREAD_LOGITS],
+    const SampleShared& s,
     const float* __restrict__ row,
-    const uint32_t* hist,
-    uint32_t history_len,
-    uint32_t vocab,
-    uint32_t suppress_tail,
-    uint32_t eos_id,
-    float temperature,
-    uint32_t top_k,
-    float top_p,
-    float rep_penalty,
-    uint32_t greedy,
-    uint64_t request_id,
-    uint64_t frame_idx,
-    uint32_t group_idx,
-    uint32_t* tk_id,
-    float* tk_val,
-    float* probs)
+    bool penalize,
+    const SampleRule& rule)
 {
-    const uint32_t suppress_start = (suppress_tail < vocab) ? (vocab - suppress_tail) : 0u;
-    if (greedy != 0u || temperature <= 0.0f) {
-        uint32_t best_id = 0u;
-        float best_val = -INFINITY;
-        for (uint32_t i = 0u; i < vocab; ++i) {
-            if (i >= suppress_start && i != eos_id) {
-                continue;
+    const uint32_t suppress_start =
+        (rule.suppress_tail < rule.vocab) ? (rule.vocab - rule.suppress_tail) : 0u;
+#pragma unroll
+    for (uint32_t c = 0u; c < THREAD_LOGITS; ++c) {
+        const uint32_t i = c * SAMPLE_THREADS + threadIdx.x;
+        keys[c] = 0u;
+        if (i < rule.vocab && (i < suppress_start || i == rule.eos_id)) {
+            float val = row[i];
+            if (penalize && ((s.seen[i / WORD_BITS] >> (i % WORD_BITS)) & 1u) != 0u) {
+                val = (val < 0.0f) ? (val * rule.rep_penalty) : (val / rule.rep_penalty);
             }
-            const float val = apply_rep_penalty(row[i], i, hist, history_len, rep_penalty);
-            if (val > best_val) {
-                best_val = val;
-                best_id = i;
+            if (!isnan(val)) {
+                keys[c] = infer_cuda::order_key(val, static_cast<int>(i));
             }
         }
-        return best_id;
     }
+}
 
-    const uint32_t k = (top_k > 0u && top_k < MAX_TOP_K && top_k < vocab) ? top_k : MAX_TOP_K;
-    uint32_t filled = 0u;
-    for (uint32_t i = 0u; i < vocab; ++i) {
-        if (i >= suppress_start && i != eos_id) {
-            continue;
+// Rank the `k` best keys of the block into `s.ranked`, best first, and return how many there are.
+// Only the thread and the warp that held a pick look again; the others keep their best.
+__device__ __forceinline__ uint32_t rank_keys(
+    SampleShared& s, uint64_t (&keys)[THREAD_LOGITS], uint32_t k)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    uint64_t picked = 0u;
+    uint64_t thread_best = 0u;
+    uint64_t warp_best = 0u;
+    for (uint32_t rank = 0u; rank < k; ++rank) {
+        if (warp_best == picked) {
+            if (thread_best == picked) {
+                thread_best = 0u;
+#pragma unroll
+                for (uint32_t c = 0u; c < THREAD_LOGITS; ++c) {
+                    keys[c] = (rank > 0u && keys[c] == picked) ? 0u : keys[c];
+                    thread_best = max(thread_best, keys[c]);
+                }
+            }
+            warp_best = thread_best;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                warp_best = max(warp_best, __shfl_xor_sync(0xffffffffu, warp_best, offset));
+            }
         }
-        const float val = apply_rep_penalty(row[i], i, hist, history_len, rep_penalty);
-        if (filled < k) {
-            uint32_t pos = filled++;
-            while (pos > 0u && val > tk_val[pos - 1u]) {
-                tk_val[pos] = tk_val[pos - 1u];
-                tk_id[pos] = tk_id[pos - 1u];
-                --pos;
-            }
-            tk_val[pos] = val;
-            tk_id[pos] = i;
-        } else if (val > tk_val[k - 1u]) {
-            uint32_t pos = k - 1u;
-            while (pos > 0u && val > tk_val[pos - 1u]) {
-                tk_val[pos] = tk_val[pos - 1u];
-                tk_id[pos] = tk_id[pos - 1u];
-                --pos;
-            }
-            tk_val[pos] = val;
-            tk_id[pos] = i;
+        if (lane == 0u) {
+            s.warp_best[rank & 1u][warp] = warp_best;
+        }
+        __syncthreads();
+        picked = s.warp_best[rank & 1u][lane % SAMPLE_WARPS];
+#pragma unroll
+        for (int offset = SAMPLE_WARPS / 2u; offset > 0; offset >>= 1) {
+            picked = max(picked, __shfl_xor_sync(0xffffffffu, picked, offset));
+        }
+        if (picked == 0u) {
+            return rank;
+        }
+        if (threadIdx.x == 0u) {
+            s.ranked[rank] = picked;
         }
     }
-    if (filled == 0u) {
-        return 0u;
-    }
-    const float max_v = tk_val[0];
-    const float inv_t = 1.0f / temperature;
+    return k;
+}
+
+// Draw from the `filled` ranked candidates. Masses add up in rank order on one thread, which fixes
+// the rounding of every total and so the drawn code.
+__device__ __forceinline__ uint32_t draw_ranked(
+    const SampleShared& s, uint32_t filled, float top_p, float unit)
+{
     float sum = 0.0f;
     for (uint32_t i = 0u; i < filled; ++i) {
-        const float p = expf((tk_val[i] - max_v) * inv_t);
-        probs[i] = p;
-        sum += p;
+        sum += s.probs[i];
     }
     uint32_t active_len = filled;
     if (top_p > 0.0f && top_p < 1.0f) {
         const float target = top_p * sum;
         float prefix = 0.0f;
         for (uint32_t i = 0u; i < filled; ++i) {
-            prefix += probs[i];
+            prefix += s.probs[i];
             if (prefix >= target) {
                 active_len = i + 1u;
                 sum = prefix;
@@ -130,24 +163,76 @@ __device__ __forceinline__ uint32_t sample_code_row(
             }
         }
     }
-    const float draw = deterministic_unit_f32(request_id, frame_idx, group_idx) * sum;
+    const float draw = unit * sum;
     float acc = 0.0f;
-    uint32_t picked = tk_id[active_len - 1u];
+    uint32_t picked = active_len - 1u;
     for (uint32_t i = 0u; i < active_len; ++i) {
-        acc += probs[i];
+        acc += s.probs[i];
         if (draw < acc) {
-            picked = tk_id[i];
+            picked = i;
             break;
         }
     }
-    return picked;
+    return static_cast<uint32_t>(infer_cuda::order_key_id(s.ranked[picked]));
+}
+
+// Sample one row with the whole block; only thread 0 writes `out`.
+__device__ __forceinline__ void sample_code_row(
+    SampleShared& s,
+    uint32_t* out,
+    const float* __restrict__ row,
+    const uint32_t* hist,
+    uint32_t history_len,
+    const SampleRule& rule,
+    uint64_t request_id,
+    uint64_t frame_idx,
+    uint32_t group_idx)
+{
+    const bool penalize =
+        hist != nullptr && history_len > 0u && fabsf(rule.rep_penalty - 1.0f) > 1e-6f;
+    if (penalize) {
+        mark_history(s, hist, history_len, rule.vocab);
+    }
+    uint64_t keys[THREAD_LOGITS];
+    load_keys(keys, s, row, penalize, rule);
+
+    const bool greedy = rule.greedy != 0u || rule.temperature <= 0.0f;
+    const bool limited = rule.top_k > 0u && rule.top_k < MAX_TOP_K && rule.top_k < rule.vocab;
+    const uint32_t k = greedy ? 1u : (limited ? rule.top_k : MAX_TOP_K);
+    const uint32_t filled = rank_keys(s, keys, k);
+    __syncthreads();
+    const uint32_t tid = threadIdx.x;
+    if (filled == 0u) {
+        if (tid == 0u) {
+            *out = 0u;
+        }
+        return;
+    }
+    const float best = infer_cuda::order_key_value(s.ranked[0]);
+    if (greedy) {
+        if (tid == 0u) {
+            *out = (best > -INFINITY)
+                ? static_cast<uint32_t>(infer_cuda::order_key_id(s.ranked[0]))
+                : 0u;
+        }
+        return;
+    }
+    if (tid < filled) {
+        const float inv_t = 1.0f / rule.temperature;
+        s.probs[tid] = expf((infer_cuda::order_key_value(s.ranked[tid]) - best) * inv_t);
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        *out = draw_ranked(
+            s, filled, rule.top_p, deterministic_unit_f32(request_id, frame_idx, group_idx));
+    }
 }
 
 }  // namespace
 
-// Device-side deterministic codec sampling (one block per sequence in batch, single active thread
-// using shared memory so there are zero local-memory spills and exact tie-breaking).
-extern "C" __global__ void talker_sample_code_f32(
+// Device-side deterministic codec sampling, one block per sequence. Equal logits rank by lower id.
+// A launch has few blocks, so occupancy is irrelevant: give ptxas the full register budget.
+extern "C" __global__ void __launch_bounds__(SAMPLE_THREADS, 1) talker_sample_code_f32(
     const float* __restrict__ logits,
     uint32_t* __restrict__ out_ids,
     const uint32_t* __restrict__ history,
@@ -168,11 +253,9 @@ extern "C" __global__ void talker_sample_code_f32(
     uint32_t frame_idx_hi,
     uint32_t group_idx)
 {
-    __shared__ uint32_t tk_id[MAX_TOP_K];
-    __shared__ float tk_val[MAX_TOP_K];
-    __shared__ float probs[MAX_TOP_K];
+    __shared__ SampleShared s;
     const uint32_t b = blockIdx.x;
-    if (b >= batch || threadIdx.x != 0u) {
+    if (b >= batch) {
         return;
     }
     const uint64_t request_id_base =
@@ -183,29 +266,15 @@ extern "C" __global__ void talker_sample_code_f32(
     const uint32_t* hist = (history != nullptr)
         ? (history + static_cast<uint64_t>(b) * history_stride)
         : nullptr;
-    out_ids[b] = sample_code_row(
-        row,
-        hist,
-        history_len,
-        vocab,
-        suppress_tail,
-        eos_id,
-        temperature,
-        top_k,
-        top_p,
-        rep_penalty,
-        greedy,
-        request_id_base + b,
-        frame_idx,
-        group_idx,
-        tk_id,
-        tk_val,
-        probs);
+    const SampleRule rule = {
+        vocab, suppress_tail, eos_id, temperature, top_k, top_p, rep_penalty, greedy};
+    sample_code_row(
+        s, out_ids + b, row, hist, history_len, rule, request_id_base + b, frame_idx, group_idx);
 }
 
 // Slot-indexed variant reading per-lane slot IDs, history lengths, request IDs, and frame indices
 // from device arrays so captured CUDA graphs stay valid across dynamic slot assignments.
-extern "C" __global__ void talker_sample_code_slots_f32(
+extern "C" __global__ void __launch_bounds__(SAMPLE_THREADS, 1) talker_sample_code_slots_f32(
     const float* __restrict__ logits,
     uint32_t* __restrict__ out_ids,
     const uint32_t* __restrict__ history,
@@ -227,11 +296,9 @@ extern "C" __global__ void talker_sample_code_slots_f32(
     uint32_t greedy,
     uint32_t group_idx)
 {
-    __shared__ uint32_t tk_id[MAX_TOP_K];
-    __shared__ float tk_val[MAX_TOP_K];
-    __shared__ float probs[MAX_TOP_K];
+    __shared__ SampleShared s;
     const uint32_t b = blockIdx.x;
-    if (b >= batch || threadIdx.x != 0u) {
+    if (b >= batch) {
         return;
     }
     const uint32_t slot = slot_ids[b];
@@ -244,22 +311,8 @@ extern "C" __global__ void talker_sample_code_slots_f32(
     const uint32_t* hist = (history != nullptr && history_stride > 0u)
         ? (history + static_cast<uint64_t>(slot) * history_stride)
         : nullptr;
-    out_ids[b] = sample_code_row(
-        row,
-        hist,
-        history_len,
-        vocab,
-        suppress_tail,
-        eos_id,
-        temperature,
-        top_k,
-        top_p,
-        rep_penalty,
-        greedy,
-        request_id,
-        frame_idx,
-        group_idx,
-        tk_id,
-        tk_val,
-        probs);
+    const SampleRule rule = {
+        vocab, suppress_tail, eos_id, temperature, top_k, top_p, rep_penalty, greedy};
+    sample_code_row(
+        s, out_ids + b, row, hist, history_len, rule, request_id, frame_idx, group_idx);
 }

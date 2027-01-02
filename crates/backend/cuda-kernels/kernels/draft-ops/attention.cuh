@@ -7,27 +7,14 @@ namespace {
 constexpr int TOP_THREAD_COLUMNS = 8;
 // Logits at or below this are never candidates; NaN is not either.
 constexpr float TOP_FLOOR = -3.0e38f;
-constexpr uint32_t TOP_SIGN = 0x80000000u;
-constexpr uint32_t TOP_NO_ID = 0x7fffffffu;
 
 // A key that orders by value, then by lower id, as an unsigned integer. Zero is no candidate.
 __device__ __forceinline__ uint64_t top_key(float value, int id) {
-    if (!(value > TOP_FLOOR)) {
-        return 0;
-    }
-    const uint32_t bits = __float_as_uint(value + 0.0f);
-    const uint32_t ordered = (bits & TOP_SIGN) != 0 ? ~bits : (bits | TOP_SIGN);
-    return (static_cast<uint64_t>(ordered) << 32) | (TOP_NO_ID - static_cast<uint32_t>(id));
+    return value > TOP_FLOOR ? infer_cuda::order_key(value, id) : 0;
 }
 
 __device__ __forceinline__ float top_key_value(uint64_t key) {
-    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
-    const uint32_t bits = (ordered & TOP_SIGN) != 0 ? (ordered ^ TOP_SIGN) : ~ordered;
-    return key == 0 ? TOP_FLOOR : __uint_as_float(bits);
-}
-
-__device__ __forceinline__ int top_key_id(uint64_t key) {
-    return static_cast<int>(TOP_NO_ID - static_cast<uint32_t>(key));
+    return key == 0 ? TOP_FLOOR : infer_cuda::order_key_value(key);
 }
 
 }  // namespace
@@ -313,7 +300,7 @@ __global__ void draft_top_partial(
         }
         if (tid == 0) {
             partial_values[out_base + k] = top_key_value(best);
-            partial_ids[out_base + k] = top_key_id(best);
+            partial_ids[out_base + k] = infer_cuda::order_key_id(best);
         }
     }
 }

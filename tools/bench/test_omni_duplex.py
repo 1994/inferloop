@@ -1,7 +1,10 @@
 import array
+import asyncio
+import contextlib
 import importlib.util
 import json
 import math
+import random
 import tempfile
 import unittest
 from argparse import Namespace
@@ -122,6 +125,70 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summary["underruns"], 1)
         self.assertEqual(summary["real_time_factor_x1000"]["p50"], 250.0)
         self.assertEqual(summary["audible_frames_min"], 1.0)
+
+    def test_only_replies_still_being_generated_count_as_cancelled(self):
+        row = {"recovery": False, "interrupt_onset": 1.0, "interrupt_detected": 1.06}
+        rows = [
+            {**row, "generating_at_interrupt": True, "interrupt_done": 1.07},
+            {**row, "generating_at_interrupt": False, "interrupt_done": 0.5},
+            # Ended by itself between the first word of the caller and its detection.
+            {**row, "generating_at_interrupt": True, "interrupt_done": 1.03},
+        ]
+        metadata = {"scenario": "barge-in", "protocol": "inferloop", "sessions": 1}
+        summary = duplex.summarize(rows, metadata)
+        self.assertEqual(summary["interrupt_detect_ms"]["n"], 3)
+        self.assertEqual(summary["interrupted_while_generating"], 1)
+        self.assertEqual(
+            (summary["interrupt_cancel_ms"]["n"], summary["interrupt_cancel_ms"]["p50"]), (1, 10.0)
+        )
+
+
+class SessionTests(unittest.TestCase):
+    def session(self, noise):
+        args = Namespace(noise=noise, protocol="inferloop", url="ws://unused")
+        session = duplex.Session.__new__(duplex.Session)
+        session.args, session.random = args, random.Random(1)
+        return session
+
+    def test_loud_background_noise_stays_in_range(self):
+        frame = self.session(2.0).background()
+        self.assertEqual(len(frame), duplex.FRAME_SAMPLES * duplex.SAMPLE_BYTES)
+
+    def test_a_closed_connection_stops_the_script(self):
+        session = self.session(0)
+        stopped = []
+
+        async def forever(*_):
+            await asyncio.sleep(3600)
+
+        async def script():
+            try:
+                await forever()
+            finally:
+                stopped.append(True)
+
+        async def closes(_socket):
+            await asyncio.sleep(0.01)
+
+        async def ready(*_):
+            return True
+
+        @contextlib.asynccontextmanager
+        async def connect(*_args, **_options):
+            yield None
+
+        session.wire = Namespace(opening=list)
+        session.ready, session.errors = asyncio.Event(), []
+        session.until, session.script = ready, script
+        session.listen, session.microphone, session.player = closes, forever, forever
+
+        async def run():
+            await session.run(connect)
+            # Before the event loop's own clean-up could cancel a leaked script.
+            return list(stopped)
+
+        self.assertEqual(asyncio.run(run()), [True])
+        self.assertEqual(len(session.errors), 1)
 
 
 if __name__ == "__main__":
