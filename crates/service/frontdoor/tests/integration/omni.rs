@@ -17,6 +17,7 @@ use infer_runtime::{Engine, RuntimeConfig};
 use infer_test_support::fixtures as support;
 use std::assert_matches;
 use std::collections::BTreeMap;
+use std::io::Error as IoError;
 use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -265,7 +266,7 @@ async fn start_mock_server() -> Result<(RuntimeHandle, Arc<MockOmniBackend>, Str
 
 #[tokio::test]
 async fn server_answers_over_tcp_and_stops_on_shutdown() -> Result<()> {
-    let io = |error: std::io::Error| Error::invalid(error.to_string());
+    let io = |error: IoError| Error::invalid(error.to_string());
     let handle = runtime_handle()?;
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(io)?;
     let address = listener.local_addr().map_err(io)?;
@@ -273,19 +274,26 @@ async fn server_answers_over_tcp_and_stops_on_shutdown() -> Result<()> {
     let server = tokio::spawn(FrontdoorServer::new(handle.clone()).serve(listener, async {
         let _ = stopped.await;
     }));
-    let mut client = TcpStream::connect(address).await.map_err(io)?;
-    client
-        .write_all(b"GET /health HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+    let request = async {
+        let mut client = TcpStream::connect(address).await?;
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await?;
+        Ok(reply)
+    };
+    let reply = timeout(Duration::from_secs(5), request)
         .await
+        .map_err(|_| Error::invalid("the server did not close the connection"))?
         .map_err(io)?;
-    let mut reply = String::new();
-    client.read_to_string(&mut reply).await.map_err(io)?;
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     let _ = stop.send(());
     assert_matches!(
         timeout(Duration::from_secs(5), server).await,
         Ok(Ok(Ok(())))
     );
+    handle.shutdown().await?;
     Ok(())
 }
 

@@ -145,7 +145,7 @@ class SummaryTests(unittest.TestCase):
 
 class SessionTests(unittest.TestCase):
     def session(self, noise):
-        args = Namespace(noise=noise, protocol="inferloop", seed=1, url="ws://unused")
+        args = Namespace(noise=noise, protocol="inferloop", url="ws://unused")
         session = duplex.Session.__new__(duplex.Session)
         session.args, session.random = args, random.Random(1)
         return session
@@ -181,8 +181,12 @@ class SessionTests(unittest.TestCase):
         session.ready, session.errors = asyncio.Event(), []
         session.until, session.script = ready, script
         session.listen, session.microphone, session.player = closes, forever, forever
-        asyncio.run(session.run(connect))
-        self.assertEqual(stopped, [True])
+        async def run():
+            await session.run(connect)
+            # Before the event loop's own clean-up could cancel a leaked script.
+            return list(stopped)
+
+        self.assertEqual(asyncio.run(run()), [True])
         self.assertEqual(len(session.errors), 1)
 
 

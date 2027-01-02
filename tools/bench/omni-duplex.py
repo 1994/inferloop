@@ -609,8 +609,10 @@ def summarize(rows, metadata, gpu=()):
     def span(group, start, end):
         return stats(milliseconds(row, start, end) for row in group)
 
-    def realtime_factor(row):
-        return (row["last_audio"] - row["first_audio"]) / max(row["audio_s"], FRAME_MS / 1000)
+    def realtime_factor_x1000(row):
+        if not row["audio_s"]:
+            return None
+        return (row["last_audio"] - row["first_audio"]) / row["audio_s"] * 1000
 
     summary = {
         "scenario": metadata["scenario"],
@@ -633,7 +635,7 @@ def summarize(rows, metadata, gpu=()):
         "interrupt_cancel_ms": span(cancelled, "interrupt_detected", "interrupt_done"),
         "stale_audio_chunks": sum(row.get("stale_audio_chunks", 0) for row in cut),
         "interrupted_while_generating": len(cancelled),
-        "real_time_factor_x1000": stats(realtime_factor(r) * 1000 for r in completed),
+        "real_time_factor_x1000": stats(realtime_factor_x1000(r) for r in completed),
         "turns_with_underrun": sum(row["underruns"] > 0 for row in completed),
         "completed": len(completed),
         "underruns": sum(row["underruns"] for row in completed),
