@@ -123,6 +123,22 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summary["real_time_factor_x1000"]["p50"], 250.0)
         self.assertEqual(summary["audible_frames_min"], 1.0)
 
+    def test_only_replies_still_being_generated_count_as_cancelled(self):
+        row = {"recovery": False, "interrupt_onset": 1.0, "interrupt_detected": 1.06}
+        rows = [
+            {**row, "generating_at_interrupt": True, "interrupt_done": 1.07},
+            {**row, "generating_at_interrupt": False, "interrupt_done": 0.5},
+            # Ended by itself between the first word of the caller and its detection.
+            {**row, "generating_at_interrupt": True, "interrupt_done": 1.03},
+        ]
+        metadata = {"scenario": "barge-in", "protocol": "inferloop", "sessions": 1}
+        summary = duplex.summarize(rows, metadata)
+        self.assertEqual(summary["interrupt_detect_ms"]["n"], 3)
+        self.assertEqual(summary["interrupted_while_generating"], 1)
+        self.assertEqual(
+            (summary["interrupt_cancel_ms"]["n"], summary["interrupt_cancel_ms"]["p50"]), (1, 10.0)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

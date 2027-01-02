@@ -64,7 +64,7 @@
     "p99": 100.7
    },
    "interrupt_cancel_ms": {
-    "n": 16,
+    "n": 14,
     "p50": 19.4,
     "p95": 20.6,
     "p99": 20.6
@@ -159,7 +159,7 @@
     "p99": 101.9
    },
    "interrupt_cancel_ms": {
-    "n": 20,
+    "n": 18,
     "p50": 19.5,
     "p95": 20.7,
     "p99": 20.7
@@ -254,8 +254,8 @@
     "p99": 100.7
    },
    "interrupt_cancel_ms": {
-    "n": 24,
-    "p50": 19.8,
+    "n": 20,
+    "p50": 19.9,
     "p95": 22.6,
     "p99": 27.0
    },
@@ -349,8 +349,8 @@
     "p99": 120.7
    },
    "interrupt_cancel_ms": {
-    "n": 32,
-    "p50": 20.1,
+    "n": 31,
+    "p50": 20.2,
     "p95": 28.8,
     "p99": 32.6
    },
@@ -1139,196 +1139,6 @@
     "memory_mib_max": 30743.0,
     "power_w_mean": 139.7
    }
-  },
-  "warm1": {
-   "scenario": "turns",
-   "protocol": "inferloop",
-   "sessions": 1,
-   "turns": 2,
-   "answered": 2,
-   "errors": 0,
-   "late_microphone_frames": 0,
-   "false_starts": 0,
-   "first_audio_from_speech_end_ms": {
-    "n": 2,
-    "p50": 461.0,
-    "p95": 621.5,
-    "p99": 621.5
-   },
-   "first_audio_from_vad_ms": {
-    "n": 2,
-    "p50": 139.6,
-    "p95": 158.0,
-    "p99": 158.0
-   },
-   "vad_decision_ms": {
-    "n": 2,
-    "p50": 303.0,
-    "p95": 482.0,
-    "p99": 482.0
-   },
-   "vad_to_first_text_ms": {
-    "n": 2,
-    "p50": 70.7,
-    "p95": 79.9,
-    "p99": 79.9
-   },
-   "first_text_to_first_audio_ms": {
-    "n": 2,
-    "p50": 68.9,
-    "p95": 78.1,
-    "p99": 78.1
-   },
-   "quiet_start_ms": {
-    "n": 2,
-    "p50": 60,
-    "p95": 60,
-    "p99": 60
-   },
-   "recovery_first_audio_from_speech_end_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "recovery_first_audio_from_vad_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_detect_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_cancel_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "stale_audio_chunks": 0,
-   "interrupted_while_generating": 0,
-   "real_time_factor_x1000": {
-    "n": 2,
-    "p50": 253.3,
-    "p95": 256.7,
-    "p99": 256.7
-   },
-   "turns_with_underrun": 2,
-   "completed": 2,
-   "underruns": 2,
-   "underrun_ms": 158.3,
-   "prebuffer_ms": {
-    "n": 2,
-    "p50": 78.9,
-    "p95": 79.4,
-    "p99": 79.4
-   },
-   "audio_s": 14.1,
-   "audible_frames_min": 0.75,
-   "gpu": {
-    "utilization_mean": 15.1,
-    "memory_mib_max": 30098.0,
-    "power_w_mean": 84.0
-   }
-  },
-  "warm4": {
-   "scenario": "turns",
-   "protocol": "inferloop",
-   "sessions": 4,
-   "turns": 4,
-   "answered": 4,
-   "errors": 0,
-   "late_microphone_frames": 0,
-   "false_starts": 0,
-   "first_audio_from_speech_end_ms": {
-    "n": 4,
-    "p50": 600.7,
-    "p95": 880.8,
-    "p99": 880.8
-   },
-   "first_audio_from_vad_ms": {
-    "n": 4,
-    "p50": 220.7,
-    "p95": 380.1,
-    "p99": 380.1
-   },
-   "vad_decision_ms": {
-    "n": 4,
-    "p50": 481.0,
-    "p95": 500.7,
-    "p99": 500.7
-   },
-   "vad_to_first_text_ms": {
-    "n": 4,
-    "p50": 139.9,
-    "p95": 280.7,
-    "p99": 280.7
-   },
-   "first_text_to_first_audio_ms": {
-    "n": 4,
-    "p50": 80.7,
-    "p95": 99.3,
-    "p99": 99.3
-   },
-   "quiet_start_ms": {
-    "n": 4,
-    "p50": 60,
-    "p95": 60,
-    "p99": 60
-   },
-   "recovery_first_audio_from_speech_end_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "recovery_first_audio_from_vad_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_detect_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_cancel_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "stale_audio_chunks": 0,
-   "interrupted_while_generating": 0,
-   "real_time_factor_x1000": {
-    "n": 4,
-    "p50": 268.9,
-    "p95": 271.0,
-    "p99": 271.0
-   },
-   "turns_with_underrun": 4,
-   "completed": 4,
-   "underruns": 4,
-   "underrun_ms": 340.1,
-   "prebuffer_ms": {
-    "n": 4,
-    "p50": 80.0,
-    "p95": 99.9,
-    "p99": 99.9
-   },
-   "audio_s": 25.8,
-   "audible_frames_min": 0.7288135593220338,
-   "gpu": {
-    "utilization_mean": 28.9,
-    "memory_mib_max": 30168.0,
-    "power_w_mean": 101.6
-   }
   }
  },
  "baseline-repeat": {
@@ -1396,13 +1206,13 @@
     "p99": 101.3
    },
    "interrupt_cancel_ms": {
-    "n": 20,
+    "n": 16,
     "p50": 19.7,
-    "p95": 20.9,
+    "p95": 26.0,
     "p99": 26.0
    },
    "stale_audio_chunks": 0,
-   "interrupted_while_generating": 18,
+   "interrupted_while_generating": 16,
    "real_time_factor_x1000": {
     "n": 20,
     "p50": 277.8,
@@ -1616,196 +1426,6 @@
     "memory_mib_max": 30426.0,
     "power_w_mean": 117.9
    }
-  },
-  "warm1": {
-   "scenario": "turns",
-   "protocol": "inferloop",
-   "sessions": 1,
-   "turns": 2,
-   "answered": 2,
-   "errors": 0,
-   "late_microphone_frames": 0,
-   "false_starts": 0,
-   "first_audio_from_speech_end_ms": {
-    "n": 2,
-    "p50": 461.9,
-    "p95": 621.0,
-    "p99": 621.0
-   },
-   "first_audio_from_vad_ms": {
-    "n": 2,
-    "p50": 138.8,
-    "p95": 160.7,
-    "p99": 160.7
-   },
-   "vad_decision_ms": {
-    "n": 2,
-    "p50": 301.2,
-    "p95": 482.2,
-    "p99": 482.2
-   },
-   "vad_to_first_text_ms": {
-    "n": 2,
-    "p50": 60.6,
-    "p95": 77.7,
-    "p99": 77.7
-   },
-   "first_text_to_first_audio_ms": {
-    "n": 2,
-    "p50": 78.1,
-    "p95": 82.9,
-    "p99": 82.9
-   },
-   "quiet_start_ms": {
-    "n": 2,
-    "p50": 60,
-    "p95": 60,
-    "p99": 60
-   },
-   "recovery_first_audio_from_speech_end_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "recovery_first_audio_from_vad_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_detect_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_cancel_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "stale_audio_chunks": 0,
-   "interrupted_while_generating": 0,
-   "real_time_factor_x1000": {
-    "n": 2,
-    "p50": 251.6,
-    "p95": 256.9,
-    "p99": 256.9
-   },
-   "turns_with_underrun": 2,
-   "completed": 2,
-   "underruns": 2,
-   "underrun_ms": 126.6,
-   "prebuffer_ms": {
-    "n": 2,
-    "p50": 59.7,
-    "p95": 67.0,
-    "p99": 67.0
-   },
-   "audio_s": 14.1,
-   "audible_frames_min": 0.75,
-   "gpu": {
-    "utilization_mean": 14.3,
-    "memory_mib_max": 30122.0,
-    "power_w_mean": 88.2
-   }
-  },
-  "warm4": {
-   "scenario": "turns",
-   "protocol": "inferloop",
-   "sessions": 4,
-   "turns": 4,
-   "answered": 4,
-   "errors": 0,
-   "late_microphone_frames": 0,
-   "false_starts": 0,
-   "first_audio_from_speech_end_ms": {
-    "n": 4,
-    "p50": 581.2,
-    "p95": 1000.6,
-    "p99": 1000.6
-   },
-   "first_audio_from_vad_ms": {
-    "n": 4,
-    "p50": 240.1,
-    "p95": 499.6,
-    "p99": 499.6
-   },
-   "vad_decision_ms": {
-    "n": 4,
-    "p50": 480.7,
-    "p95": 501.0,
-    "p99": 501.0
-   },
-   "vad_to_first_text_ms": {
-    "n": 4,
-    "p50": 140.7,
-    "p95": 405.1,
-    "p99": 405.1
-   },
-   "first_text_to_first_audio_ms": {
-    "n": 4,
-    "p50": 90.0,
-    "p95": 99.4,
-    "p99": 99.4
-   },
-   "quiet_start_ms": {
-    "n": 4,
-    "p50": 60,
-    "p95": 60,
-    "p99": 60
-   },
-   "recovery_first_audio_from_speech_end_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "recovery_first_audio_from_vad_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_detect_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "interrupt_cancel_ms": {
-    "n": 0,
-    "p50": null,
-    "p95": null,
-    "p99": null
-   },
-   "stale_audio_chunks": 0,
-   "interrupted_while_generating": 0,
-   "real_time_factor_x1000": {
-    "n": 4,
-    "p50": 292.8,
-    "p95": 316.6,
-    "p99": 316.6
-   },
-   "turns_with_underrun": 4,
-   "completed": 4,
-   "underruns": 4,
-   "underrun_ms": 379.7,
-   "prebuffer_ms": {
-    "n": 4,
-    "p50": 79.6,
-    "p95": 120.0,
-    "p99": 120.0
-   },
-   "audio_s": 30.9,
-   "audible_frames_min": 0.7612612612612613,
-   "gpu": {
-    "utilization_mean": 29.7,
-    "memory_mib_max": 30178.0,
-    "power_w_mean": 107.0
-   }
   }
  },
  "fixed": {
@@ -1873,8 +1493,8 @@
     "p99": 100.8
    },
    "interrupt_cancel_ms": {
-    "n": 16,
-    "p50": 9.3,
+    "n": 14,
+    "p50": 10.8,
     "p95": 17.8,
     "p99": 17.8
    },
@@ -1968,13 +1588,13 @@
     "p99": 101.0
    },
    "interrupt_cancel_ms": {
-    "n": 20,
-    "p50": 10.3,
-    "p95": 20.6,
+    "n": 17,
+    "p50": 13.6,
+    "p95": 22.1,
     "p99": 22.1
    },
    "stale_audio_chunks": 0,
-   "interrupted_while_generating": 19,
+   "interrupted_while_generating": 17,
    "real_time_factor_x1000": {
     "n": 20,
     "p50": 294.7,
@@ -2063,13 +1683,13 @@
     "p99": 101.7
    },
    "interrupt_cancel_ms": {
-    "n": 24,
-    "p50": 9.9,
+    "n": 21,
+    "p50": 12.5,
     "p95": 21.5,
     "p99": 22.0
    },
    "stale_audio_chunks": 0,
-   "interrupted_while_generating": 22,
+   "interrupted_while_generating": 21,
    "real_time_factor_x1000": {
     "n": 24,
     "p50": 287.5,
@@ -2158,8 +1778,8 @@
     "p99": 101.1
    },
    "interrupt_cancel_ms": {
-    "n": 32,
-    "p50": 11.4,
+    "n": 31,
+    "p50": 11.6,
     "p95": 23.9,
     "p99": 36.9
    },
@@ -2948,48 +2568,525 @@
     "memory_mib_max": 30544.0,
     "power_w_mean": 136.4
    }
+  }
+ },
+ "fixed-repeat": {
+  "barge-1": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 32,
+   "answered": 32,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 16,
+    "p50": 579.1,
+    "p95": 679.1,
+    "p99": 679.1
+   },
+   "first_audio_from_vad_ms": {
+    "n": 16,
+    "p50": 97.1,
+    "p95": 177.9,
+    "p99": 177.9
+   },
+   "vad_decision_ms": {
+    "n": 16,
+    "p50": 481.9,
+    "p95": 501.7,
+    "p99": 501.7
+   },
+   "vad_to_first_text_ms": {
+    "n": 16,
+    "p50": 45.9,
+    "p95": 57.6,
+    "p99": 57.6
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 16,
+    "p50": 51.0,
+    "p95": 121.7,
+    "p99": 121.7
+   },
+   "quiet_start_ms": {
+    "n": 16,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 16,
+    "p50": 632.0,
+    "p95": 681.5,
+    "p99": 681.5
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 16,
+    "p50": 136.9,
+    "p95": 180.2,
+    "p99": 180.2
+   },
+   "interrupt_detect_ms": {
+    "n": 16,
+    "p50": 61.2,
+    "p95": 101.4,
+    "p99": 101.4
+   },
+   "interrupt_cancel_ms": {
+    "n": 14,
+    "p50": 8.7,
+    "p95": 19.2,
+    "p99": 19.2
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 14,
+   "real_time_factor_x1000": {
+    "n": 16,
+    "p50": 269.5,
+    "p95": 339.5,
+    "p99": 339.5
+   },
+   "turns_with_underrun": 0,
+   "completed": 16,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 16,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 233.8,
+   "audible_frames_min": 0.5890804597701149,
+   "gpu": {
+    "utilization_mean": 18.5,
+    "memory_mib_max": 30350.0,
+    "power_w_mean": 85.8
+   }
   },
-  "warm1": {
+  "barge-2": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 2,
+   "turns": 40,
+   "answered": 40,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 581.7,
+    "p95": 741.5,
+    "p99": 796.8
+   },
+   "first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 98.2,
+    "p95": 260.2,
+    "p99": 315.7
+   },
+   "vad_decision_ms": {
+    "n": 20,
+    "p50": 481.7,
+    "p95": 502.3,
+    "p99": 502.3
+   },
+   "vad_to_first_text_ms": {
+    "n": 20,
+    "p50": 46.6,
+    "p95": 183.9,
+    "p99": 214.2
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 20,
+    "p50": 51.6,
+    "p95": 77.5,
+    "p99": 101.5
+   },
+   "quiet_start_ms": {
+    "n": 20,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 641.8,
+    "p95": 1234.6,
+    "p99": 1234.9
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 144.4,
+    "p95": 753.6,
+    "p99": 754.4
+   },
+   "interrupt_detect_ms": {
+    "n": 20,
+    "p50": 61.0,
+    "p95": 101.0,
+    "p99": 101.7
+   },
+   "interrupt_cancel_ms": {
+    "n": 17,
+    "p50": 14.6,
+    "p95": 23.0,
+    "p99": 23.0
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 17,
+   "real_time_factor_x1000": {
+    "n": 20,
+    "p50": 293.8,
+    "p95": 339.0,
+    "p99": 357.2
+   },
+   "turns_with_underrun": 0,
+   "completed": 20,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 20,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 288.6,
+   "audible_frames_min": 0.6740506329113924,
+   "gpu": {
+    "utilization_mean": 32.4,
+    "memory_mib_max": 30472.0,
+    "power_w_mean": 100.1
+   }
+  },
+  "barge-4": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 48,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 603.7,
+    "p95": 1023.0,
+    "p99": 1112.5
+   },
+   "first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 111.0,
+    "p95": 542.4,
+    "p99": 612.0
+   },
+   "vad_decision_ms": {
+    "n": 24,
+    "p50": 481.1,
+    "p95": 501.2,
+    "p99": 501.4
+   },
+   "vad_to_first_text_ms": {
+    "n": 24,
+    "p50": 55.3,
+    "p95": 463.1,
+    "p99": 517.2
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 24,
+    "p50": 58.3,
+    "p95": 112.1,
+    "p99": 112.2
+   },
+   "quiet_start_ms": {
+    "n": 24,
+    "p50": 60,
+    "p95": 80,
+    "p99": 240
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 649.6,
+    "p95": 1558.0,
+    "p99": 1940.1
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 155.6,
+    "p95": 1257.5,
+    "p99": 1439.8
+   },
+   "interrupt_detect_ms": {
+    "n": 24,
+    "p50": 61.0,
+    "p95": 100.3,
+    "p99": 100.4
+   },
+   "interrupt_cancel_ms": {
+    "n": 22,
+    "p50": 13.8,
+    "p95": 21.3,
+    "p99": 32.2
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 22,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 293.0,
+    "p95": 408.5,
+    "p99": 421.4
+   },
+   "turns_with_underrun": 1,
+   "completed": 24,
+   "underruns": 1,
+   "underrun_ms": 420.3,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 420.3
+   },
+   "audio_s": 359.3,
+   "audible_frames_min": 0.5727848101265823,
+   "gpu": {
+    "utilization_mean": 58.5,
+    "memory_mib_max": 30472.0,
+    "power_w_mean": 124.7
+   }
+  },
+  "barge-8": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 8,
+   "turns": 64,
+   "answered": 64,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 32,
+    "p50": 869.5,
+    "p95": 2143.6,
+    "p99": 2193.4
+   },
+   "first_audio_from_vad_ms": {
+    "n": 32,
+    "p50": 377.8,
+    "p95": 1643.3,
+    "p99": 1713.2
+   },
+   "vad_decision_ms": {
+    "n": 32,
+    "p50": 481.1,
+    "p95": 501.1,
+    "p99": 501.5
+   },
+   "vad_to_first_text_ms": {
+    "n": 32,
+    "p50": 259.6,
+    "p95": 795.4,
+    "p99": 910.9
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 32,
+    "p50": 87.6,
+    "p95": 732.4,
+    "p99": 917.9
+   },
+   "quiet_start_ms": {
+    "n": 32,
+    "p50": 60,
+    "p95": 120,
+    "p99": 760
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 32,
+    "p50": 1143.5,
+    "p95": 2333.4,
+    "p99": 3182.4
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 32,
+    "p50": 662.8,
+    "p95": 1832.9,
+    "p99": 2701.7
+   },
+   "interrupt_detect_ms": {
+    "n": 32,
+    "p50": 60.8,
+    "p95": 100.8,
+    "p99": 101.1
+   },
+   "interrupt_cancel_ms": {
+    "n": 31,
+    "p50": 11.4,
+    "p95": 43.9,
+    "p99": 45.0
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 31,
+   "real_time_factor_x1000": {
+    "n": 32,
+    "p50": 369.7,
+    "p95": 496.4,
+    "p99": 571.5
+   },
+   "turns_with_underrun": 9,
+   "completed": 32,
+   "underruns": 16,
+   "underrun_ms": 3328.5,
+   "prebuffer_ms": {
+    "n": 32,
+    "p50": 0.0,
+    "p95": 774.9,
+    "p99": 782.2
+   },
+   "audio_s": 470.9,
+   "audible_frames_min": 0.6318181818181818,
+   "gpu": {
+    "utilization_mean": 70.4,
+    "memory_mib_max": 30536.0,
+    "power_w_mean": 136.8
+   }
+  },
+  "idle-4": {
+   "scenario": "idle",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 0,
+   "answered": 0,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "vad_decision_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "vad_to_first_text_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "quiet_start_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "turns_with_underrun": 0,
+   "completed": 0,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "audio_s": 0,
+   "audible_frames_min": null,
+   "gpu": {
+    "utilization_mean": 0.0,
+    "memory_mib_max": 30348.0,
+    "power_w_mean": 29.2
+   }
+  },
+  "noise-1": {
    "scenario": "turns",
    "protocol": "inferloop",
    "sessions": 1,
-   "turns": 2,
-   "answered": 2,
-   "errors": 0,
+   "turns": 9,
+   "answered": 8,
+   "errors": 1,
    "late_microphone_frames": 0,
    "false_starts": 0,
    "first_audio_from_speech_end_ms": {
-    "n": 2,
-    "p50": 447.3,
-    "p95": 606.6,
-    "p99": 606.6
+    "n": 8,
+    "p50": 604.3,
+    "p95": 719.2,
+    "p99": 719.2
    },
    "first_audio_from_vad_ms": {
-    "n": 2,
-    "p50": 122.4,
-    "p95": 145.9,
-    "p99": 145.9
+    "n": 8,
+    "p50": 128.5,
+    "p95": 217.3,
+    "p99": 217.3
    },
    "vad_decision_ms": {
-    "n": 2,
-    "p50": 301.5,
-    "p95": 484.1,
-    "p99": 484.1
+    "n": 8,
+    "p50": 482.1,
+    "p95": 502.1,
+    "p99": 502.1
    },
    "vad_to_first_text_ms": {
-    "n": 2,
-    "p50": 59.4,
-    "p95": 78.2,
-    "p99": 78.2
+    "n": 8,
+    "p50": 69.8,
+    "p95": 149.9,
+    "p99": 149.9
    },
    "first_text_to_first_audio_ms": {
-    "n": 2,
-    "p50": 63.1,
-    "p95": 67.7,
-    "p99": 67.7
+    "n": 8,
+    "p50": 60.4,
+    "p95": 72.5,
+    "p99": 72.5
    },
    "quiet_start_ms": {
-    "n": 2,
+    "n": 8,
     "p50": 60,
     "p95": 60,
     "p99": 60
@@ -3021,70 +3118,70 @@
    "stale_audio_chunks": 0,
    "interrupted_while_generating": 0,
    "real_time_factor_x1000": {
-    "n": 2,
-    "p50": 254.5,
-    "p95": 256.5,
-    "p99": 256.5
+    "n": 8,
+    "p50": 254.8,
+    "p95": 347.3,
+    "p99": 347.3
    },
    "turns_with_underrun": 0,
-   "completed": 2,
+   "completed": 8,
    "underruns": 0,
    "underrun_ms": 0,
    "prebuffer_ms": {
-    "n": 2,
+    "n": 8,
     "p50": 0.0,
     "p95": 0.0,
     "p99": 0.0
    },
-   "audio_s": 14.1,
-   "audible_frames_min": 0.75,
+   "audio_s": 76.4,
+   "audible_frames_min": 0.65,
    "gpu": {
-    "utilization_mean": 13.6,
-    "memory_mib_max": 30128.0,
-    "power_w_mean": 88.0
+    "utilization_mean": 18.3,
+    "memory_mib_max": 30356.0,
+    "power_w_mean": 82.5
    }
   },
-  "warm4": {
+  "noise-4": {
    "scenario": "turns",
    "protocol": "inferloop",
    "sessions": 4,
-   "turns": 4,
-   "answered": 4,
+   "turns": 24,
+   "answered": 24,
    "errors": 0,
    "late_microphone_frames": 0,
    "false_starts": 0,
    "first_audio_from_speech_end_ms": {
-    "n": 4,
-    "p50": 578.2,
-    "p95": 905.8,
-    "p99": 905.8
+    "n": 24,
+    "p50": 686.6,
+    "p95": 1645.1,
+    "p99": 1840.2
    },
    "first_audio_from_vad_ms": {
-    "n": 4,
-    "p50": 226.7,
-    "p95": 404.7,
-    "p99": 404.7
+    "n": 24,
+    "p50": 204.5,
+    "p95": 1144.1,
+    "p99": 1359.1
    },
    "vad_decision_ms": {
-    "n": 4,
-    "p50": 481.0,
-    "p95": 501.1,
-    "p99": 501.1
+    "n": 24,
+    "p50": 482.1,
+    "p95": 502.4,
+    "p99": 502.6
    },
    "vad_to_first_text_ms": {
-    "n": 4,
-    "p50": 145.3,
-    "p95": 323.6,
-    "p99": 323.6
+    "n": 24,
+    "p50": 130.8,
+    "p95": 665.8,
+    "p99": 825.8
    },
    "first_text_to_first_audio_ms": {
-    "n": 4,
-    "p50": 81.1,
-    "p95": 86.2,
-    "p99": 86.2
+    "n": 24,
+    "p50": 80.1,
+    "p95": 533.3,
+    "p99": 605.9
    },
    "quiet_start_ms": {
-    "n": 4,
+    "n": 24,
     "p50": 60,
     "p95": 60,
     "p99": 60
@@ -3116,27 +3213,3263 @@
    "stale_audio_chunks": 0,
    "interrupted_while_generating": 0,
    "real_time_factor_x1000": {
-    "n": 4,
-    "p50": 297.1,
-    "p95": 302.8,
-    "p99": 302.8
+    "n": 24,
+    "p50": 336.8,
+    "p95": 435.8,
+    "p99": 447.0
+   },
+   "turns_with_underrun": 2,
+   "completed": 24,
+   "underruns": 4,
+   "underrun_ms": 233.1,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 18.1,
+    "p99": 214.9
+   },
+   "audio_s": 335.4,
+   "audible_frames_min": 0.6589403973509934,
+   "gpu": {
+    "utilization_mean": 62.1,
+    "memory_mib_max": 30470.0,
+    "power_w_mean": 120.0
+   }
+  },
+  "sync-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 24,
+   "answered": 24,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 622.6,
+    "p95": 1416.8,
+    "p99": 1662.5
+   },
+   "first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 218.3,
+    "p95": 935.8,
+    "p99": 1181.4
+   },
+   "vad_decision_ms": {
+    "n": 24,
+    "p50": 481.1,
+    "p95": 501.5,
+    "p99": 501.8
+   },
+   "vad_to_first_text_ms": {
+    "n": 24,
+    "p50": 98.6,
+    "p95": 630.4,
+    "p99": 793.5
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 24,
+    "p50": 76.6,
+    "p95": 383.3,
+    "p99": 551.0
+   },
+   "quiet_start_ms": {
+    "n": 24,
+    "p50": 60,
+    "p95": 60,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 325.8,
+    "p95": 412.2,
+    "p99": 431.4
+   },
+   "turns_with_underrun": 4,
+   "completed": 24,
+   "underruns": 7,
+   "underrun_ms": 1138.8,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 369.6,
+    "p99": 439.8
+   },
+   "audio_s": 354.2,
+   "audible_frames_min": 0.649074074074074,
+   "gpu": {
+    "utilization_mean": 46.4,
+    "memory_mib_max": 30366.0,
+    "power_w_mean": 108.7
+   }
+  },
+  "turns-1": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 21,
+   "answered": 20,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 635.2,
+    "p95": 690.3,
+    "p99": 711.9
+   },
+   "first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 136.4,
+    "p95": 208.2,
+    "p99": 209.2
+   },
+   "vad_decision_ms": {
+    "n": 20,
+    "p50": 482.0,
+    "p95": 502.0,
+    "p99": 502.7
+   },
+   "vad_to_first_text_ms": {
+    "n": 20,
+    "p50": 74.2,
+    "p95": 128.1,
+    "p99": 135.8
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 20,
+    "p50": 66.7,
+    "p95": 88.4,
+    "p99": 107.5
+   },
+   "quiet_start_ms": {
+    "n": 20,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 20,
+    "p50": 296.8,
+    "p95": 351.3,
+    "p99": 357.7
    },
    "turns_with_underrun": 0,
-   "completed": 4,
+   "completed": 20,
    "underruns": 0,
    "underrun_ms": 0,
    "prebuffer_ms": {
-    "n": 4,
+    "n": 20,
     "p50": 0.0,
     "p95": 0.0,
     "p99": 0.0
    },
-   "audio_s": 32.0,
-   "audible_frames_min": 0.756578947368421,
+   "audio_s": 231.8,
+   "audible_frames_min": 0.6308411214953271,
    "gpu": {
-    "utilization_mean": 29.4,
-    "memory_mib_max": 30238.0,
-    "power_w_mean": 107.5
+    "utilization_mean": 20.0,
+    "memory_mib_max": 30294.0,
+    "power_w_mean": 82.4
+   }
+  },
+  "turns-2": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 2,
+   "turns": 30,
+   "answered": 29,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 29,
+    "p50": 648.0,
+    "p95": 1059.6,
+    "p99": 1073.5
+   },
+   "first_audio_from_vad_ms": {
+    "n": 29,
+    "p50": 146.8,
+    "p95": 578.9,
+    "p99": 592.4
+   },
+   "vad_decision_ms": {
+    "n": 29,
+    "p50": 481.6,
+    "p95": 501.6,
+    "p99": 501.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 29,
+    "p50": 75.7,
+    "p95": 460.5,
+    "p99": 465.9
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 29,
+    "p50": 66.2,
+    "p95": 121.5,
+    "p99": 173.3
+   },
+   "quiet_start_ms": {
+    "n": 29,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 29,
+    "p50": 311.6,
+    "p95": 374.1,
+    "p99": 389.1
+   },
+   "turns_with_underrun": 0,
+   "completed": 29,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 29,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 343.3,
+   "audible_frames_min": 0.6529605263157895,
+   "gpu": {
+    "utilization_mean": 37.6,
+    "memory_mib_max": 30436.0,
+    "power_w_mean": 99.4
+   }
+  },
+  "turns-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 47,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 47,
+    "p50": 902.7,
+    "p95": 1494.2,
+    "p99": 1925.1
+   },
+   "first_audio_from_vad_ms": {
+    "n": 47,
+    "p50": 402.1,
+    "p95": 1013.5,
+    "p99": 1444.2
+   },
+   "vad_decision_ms": {
+    "n": 47,
+    "p50": 481.5,
+    "p95": 501.4,
+    "p99": 501.8
+   },
+   "vad_to_first_text_ms": {
+    "n": 47,
+    "p50": 280.1,
+    "p95": 807.3,
+    "p99": 1069.4
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 47,
+    "p50": 99.3,
+    "p95": 301.6,
+    "p99": 398.5
+   },
+   "quiet_start_ms": {
+    "n": 47,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 47,
+    "p50": 350.4,
+    "p95": 455.1,
+    "p99": 471.8
+   },
+   "turns_with_underrun": 6,
+   "completed": 47,
+   "underruns": 7,
+   "underrun_ms": 1723.7,
+   "prebuffer_ms": {
+    "n": 47,
+    "p50": 0.0,
+    "p95": 336.3,
+    "p99": 564.1
+   },
+   "audio_s": 613.9,
+   "audible_frames_min": 0.63,
+   "gpu": {
+    "utilization_mean": 60.3,
+    "memory_mib_max": 30760.0,
+    "power_w_mean": 119.0
+   }
+  },
+  "turns-8": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 8,
+   "turns": 72,
+   "answered": 68,
+   "errors": 4,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 68,
+    "p50": 1072.9,
+    "p95": 3042.6,
+    "p99": 5297.8
+   },
+   "first_audio_from_vad_ms": {
+    "n": 68,
+    "p50": 654.7,
+    "p95": 2541.8,
+    "p99": 4796.4
+   },
+   "vad_decision_ms": {
+    "n": 68,
+    "p50": 481.1,
+    "p95": 501.3,
+    "p99": 507.8
+   },
+   "vad_to_first_text_ms": {
+    "n": 68,
+    "p50": 439.7,
+    "p95": 993.0,
+    "p99": 1418.4
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 68,
+    "p50": 124.1,
+    "p95": 1810.1,
+    "p99": 4514.9
+   },
+   "quiet_start_ms": {
+    "n": 68,
+    "p50": 60,
+    "p95": 80,
+    "p99": 580
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 68,
+    "p50": 389.9,
+    "p95": 497.7,
+    "p99": 617.1
+   },
+   "turns_with_underrun": 16,
+   "completed": 68,
+   "underruns": 31,
+   "underrun_ms": 5139.6,
+   "prebuffer_ms": {
+    "n": 68,
+    "p50": 0.0,
+    "p95": 720.5,
+    "p99": 1286.4
+   },
+   "audio_s": 919.1,
+   "audible_frames_min": 0.627906976744186,
+   "gpu": {
+    "utilization_mean": 85.9,
+    "memory_mib_max": 30532.0,
+    "power_w_mean": 144.3
+   }
+  }
+ },
+ "kernels": {
+  "barge-1": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 32,
+   "answered": 32,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 16,
+    "p50": 571.8,
+    "p95": 597.7,
+    "p99": 597.7
+   },
+   "first_audio_from_vad_ms": {
+    "n": 16,
+    "p50": 84.6,
+    "p95": 95.2,
+    "p99": 95.2
+   },
+   "vad_decision_ms": {
+    "n": 16,
+    "p50": 482.3,
+    "p95": 502.5,
+    "p99": 502.5
+   },
+   "vad_to_first_text_ms": {
+    "n": 16,
+    "p50": 50.4,
+    "p95": 61.9,
+    "p99": 61.9
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 16,
+    "p50": 32.8,
+    "p95": 37.5,
+    "p99": 37.5
+   },
+   "quiet_start_ms": {
+    "n": 16,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 16,
+    "p50": 617.1,
+    "p95": 738.2,
+    "p99": 738.2
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 16,
+    "p50": 116.8,
+    "p95": 257.4,
+    "p99": 257.4
+   },
+   "interrupt_detect_ms": {
+    "n": 16,
+    "p50": 61.8,
+    "p95": 101.0,
+    "p99": 101.0
+   },
+   "interrupt_cancel_ms": {
+    "n": 7,
+    "p50": 8.0,
+    "p95": 10.5,
+    "p99": 10.5
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 7,
+   "real_time_factor_x1000": {
+    "n": 16,
+    "p50": 143.2,
+    "p95": 159.7,
+    "p99": 159.7
+   },
+   "turns_with_underrun": 0,
+   "completed": 16,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 16,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 324.7,
+   "audible_frames_min": 0.5890804597701149,
+   "gpu": {
+    "utilization_mean": 12.0,
+    "memory_mib_max": 30406.0,
+    "power_w_mean": 82.3
+   }
+  },
+  "barge-2": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 2,
+   "turns": 40,
+   "answered": 40,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 568.5,
+    "p95": 593.9,
+    "p99": 617.4
+   },
+   "first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 81.2,
+    "p95": 137.0,
+    "p99": 257.2
+   },
+   "vad_decision_ms": {
+    "n": 20,
+    "p50": 481.4,
+    "p95": 501.7,
+    "p99": 502.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 20,
+    "p50": 47.4,
+    "p95": 72.2,
+    "p99": 186.0
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 20,
+    "p50": 33.3,
+    "p95": 64.8,
+    "p99": 71.2
+   },
+   "quiet_start_ms": {
+    "n": 20,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 607.1,
+    "p95": 635.5,
+    "p99": 638.2
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 121.3,
+    "p95": 143.0,
+    "p99": 215.4
+   },
+   "interrupt_detect_ms": {
+    "n": 20,
+    "p50": 61.1,
+    "p95": 100.7,
+    "p99": 101.1
+   },
+   "interrupt_cancel_ms": {
+    "n": 7,
+    "p50": 5.9,
+    "p95": 10.9,
+    "p99": 10.9
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 7,
+   "real_time_factor_x1000": {
+    "n": 20,
+    "p50": 143.2,
+    "p95": 162.3,
+    "p99": 165.6
+   },
+   "turns_with_underrun": 0,
+   "completed": 20,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 20,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 407.8,
+   "audible_frames_min": 0.6328125,
+   "gpu": {
+    "utilization_mean": 23.8,
+    "memory_mib_max": 30322.0,
+    "power_w_mean": 99.8
+   }
+  },
+  "barge-4": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 48,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 585.0,
+    "p95": 730.8,
+    "p99": 753.3
+   },
+   "first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 84.0,
+    "p95": 239.4,
+    "p99": 252.3
+   },
+   "vad_decision_ms": {
+    "n": 24,
+    "p50": 481.4,
+    "p95": 501.6,
+    "p99": 501.9
+   },
+   "vad_to_first_text_ms": {
+    "n": 24,
+    "p50": 47.2,
+    "p95": 174.4,
+    "p99": 193.1
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 24,
+    "p50": 34.0,
+    "p95": 65.0,
+    "p99": 174.6
+   },
+   "quiet_start_ms": {
+    "n": 24,
+    "p50": 60,
+    "p95": 100,
+    "p99": 220
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 688.4,
+    "p95": 963.5,
+    "p99": 997.0
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 199.9,
+    "p95": 482.6,
+    "p99": 514.9
+   },
+   "interrupt_detect_ms": {
+    "n": 24,
+    "p50": 61.1,
+    "p95": 100.1,
+    "p99": 101.0
+   },
+   "interrupt_cancel_ms": {
+    "n": 11,
+    "p50": 3.1,
+    "p95": 16.2,
+    "p99": 16.2
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 11,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 154.4,
+    "p95": 178.3,
+    "p99": 194.8
+   },
+   "turns_with_underrun": 1,
+   "completed": 24,
+   "underruns": 1,
+   "underrun_ms": 141.6,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 141.6
+   },
+   "audio_s": 466.0,
+   "audible_frames_min": 0.6490066225165563,
+   "gpu": {
+    "utilization_mean": 38.9,
+    "memory_mib_max": 30468.0,
+    "power_w_mean": 122.6
+   }
+  },
+  "barge-8": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 8,
+   "turns": 64,
+   "answered": 64,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 32,
+    "p50": 682.0,
+    "p95": 1402.2,
+    "p99": 1444.0
+   },
+   "first_audio_from_vad_ms": {
+    "n": 32,
+    "p50": 189.1,
+    "p95": 901.4,
+    "p99": 962.8
+   },
+   "vad_decision_ms": {
+    "n": 32,
+    "p50": 481.1,
+    "p95": 501.4,
+    "p99": 501.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 32,
+    "p50": 139.1,
+    "p95": 689.4,
+    "p99": 731.5
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 32,
+    "p50": 52.8,
+    "p95": 244.5,
+    "p99": 803.1
+   },
+   "quiet_start_ms": {
+    "n": 32,
+    "p50": 60,
+    "p95": 100,
+    "p99": 160
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 32,
+    "p50": 656.3,
+    "p95": 1077.3,
+    "p99": 1595.2
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 32,
+    "p50": 190.0,
+    "p95": 573.8,
+    "p99": 1114.8
+   },
+   "interrupt_detect_ms": {
+    "n": 32,
+    "p50": 60.9,
+    "p95": 100.8,
+    "p99": 101.1
+   },
+   "interrupt_cancel_ms": {
+    "n": 23,
+    "p50": 6.2,
+    "p95": 10.4,
+    "p99": 11.9
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 23,
+   "real_time_factor_x1000": {
+    "n": 32,
+    "p50": 160.7,
+    "p95": 193.3,
+    "p99": 231.9
+   },
+   "turns_with_underrun": 1,
+   "completed": 32,
+   "underruns": 1,
+   "underrun_ms": 439.9,
+   "prebuffer_ms": {
+    "n": 32,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 439.9
+   },
+   "audio_s": 563.0,
+   "audible_frames_min": 0.6043307086614174,
+   "gpu": {
+    "utilization_mean": 56.4,
+    "memory_mib_max": 30504.0,
+    "power_w_mean": 153.3
+   }
+  },
+  "idle-4": {
+   "scenario": "idle",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 0,
+   "answered": 0,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "vad_decision_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "vad_to_first_text_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "quiet_start_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "turns_with_underrun": 0,
+   "completed": 0,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "audio_s": 0,
+   "audible_frames_min": null,
+   "gpu": {
+    "utilization_mean": 0.4,
+    "memory_mib_max": 30316.0,
+    "power_w_mean": 36.4
+   }
+  },
+  "noise-1": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 9,
+   "answered": 8,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 8,
+    "p50": 578.2,
+    "p95": 659.1,
+    "p99": 659.1
+   },
+   "first_audio_from_vad_ms": {
+    "n": 8,
+    "p50": 110.3,
+    "p95": 177.3,
+    "p99": 177.3
+   },
+   "vad_decision_ms": {
+    "n": 8,
+    "p50": 482.0,
+    "p95": 502.2,
+    "p99": 502.2
+   },
+   "vad_to_first_text_ms": {
+    "n": 8,
+    "p50": 70.4,
+    "p95": 126.5,
+    "p99": 126.5
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 8,
+    "p50": 39.9,
+    "p95": 50.8,
+    "p99": 50.8
+   },
+   "quiet_start_ms": {
+    "n": 8,
+    "p50": 60,
+    "p95": 60,
+    "p99": 60
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 8,
+    "p50": 131.2,
+    "p95": 164.2,
+    "p99": 164.2
+   },
+   "turns_with_underrun": 0,
+   "completed": 8,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 8,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 72.6,
+   "audible_frames_min": 0.65,
+   "gpu": {
+    "utilization_mean": 8.9,
+    "memory_mib_max": 30284.0,
+    "power_w_mean": 75.7
+   }
+  },
+  "noise-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 24,
+   "answered": 23,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 23,
+    "p50": 661.9,
+    "p95": 827.3,
+    "p99": 942.7
+   },
+   "first_audio_from_vad_ms": {
+    "n": 23,
+    "p50": 180.7,
+    "p95": 346.6,
+    "p99": 440.8
+   },
+   "vad_decision_ms": {
+    "n": 23,
+    "p50": 482.4,
+    "p95": 502.1,
+    "p99": 502.2
+   },
+   "vad_to_first_text_ms": {
+    "n": 23,
+    "p50": 120.3,
+    "p95": 257.5,
+    "p99": 374.7
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 23,
+    "p50": 55.0,
+    "p95": 73.3,
+    "p99": 89.1
+   },
+   "quiet_start_ms": {
+    "n": 23,
+    "p50": 60,
+    "p95": 80,
+    "p99": 120
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 23,
+    "p50": 172.0,
+    "p95": 191.9,
+    "p99": 192.5
+   },
+   "turns_with_underrun": 0,
+   "completed": 23,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 23,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 339.4,
+   "audible_frames_min": 0.6435361216730038,
+   "gpu": {
+    "utilization_mean": 36.5,
+    "memory_mib_max": 30490.0,
+    "power_w_mean": 113.4
+   }
+  },
+  "sync-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 24,
+   "answered": 24,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 613.2,
+    "p95": 769.9,
+    "p99": 804.8
+   },
+   "first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 139.8,
+    "p95": 289.5,
+    "p99": 323.4
+   },
+   "vad_decision_ms": {
+    "n": 24,
+    "p50": 480.8,
+    "p95": 501.0,
+    "p99": 501.2
+   },
+   "vad_to_first_text_ms": {
+    "n": 24,
+    "p50": 95.3,
+    "p95": 171.1,
+    "p99": 228.4
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 24,
+    "p50": 44.4,
+    "p95": 109.6,
+    "p99": 118.6
+   },
+   "quiet_start_ms": {
+    "n": 24,
+    "p50": 60,
+    "p95": 60,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 147.5,
+    "p95": 169.5,
+    "p99": 170.7
+   },
+   "turns_with_underrun": 0,
+   "completed": 24,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 346.3,
+   "audible_frames_min": 0.6531914893617021,
+   "gpu": {
+    "utilization_mean": 21.8,
+    "memory_mib_max": 30252.0,
+    "power_w_mean": 92.1
+   }
+  },
+  "turns-1": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 21,
+   "answered": 20,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 618.0,
+    "p95": 672.0,
+    "p99": 673.2
+   },
+   "first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 119.0,
+    "p95": 190.5,
+    "p99": 190.6
+   },
+   "vad_decision_ms": {
+    "n": 20,
+    "p50": 482.3,
+    "p95": 502.0,
+    "p99": 502.2
+   },
+   "vad_to_first_text_ms": {
+    "n": 20,
+    "p50": 76.6,
+    "p95": 137.0,
+    "p99": 140.3
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 20,
+    "p50": 41.9,
+    "p95": 65.4,
+    "p99": 71.1
+   },
+   "quiet_start_ms": {
+    "n": 20,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 20,
+    "p50": 146.6,
+    "p95": 180.2,
+    "p99": 183.0
+   },
+   "turns_with_underrun": 0,
+   "completed": 20,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 20,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 231.8,
+   "audible_frames_min": 0.6308411214953271,
+   "gpu": {
+    "utilization_mean": 9.9,
+    "memory_mib_max": 30256.0,
+    "power_w_mean": 80.7
+   }
+  },
+  "turns-2": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 2,
+   "turns": 30,
+   "answered": 29,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 29,
+    "p50": 598.4,
+    "p95": 683.4,
+    "p99": 980.5
+   },
+   "first_audio_from_vad_ms": {
+    "n": 29,
+    "p50": 116.0,
+    "p95": 181.7,
+    "p99": 499.1
+   },
+   "vad_decision_ms": {
+    "n": 29,
+    "p50": 481.8,
+    "p95": 502.6,
+    "p99": 502.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 29,
+    "p50": 74.3,
+    "p95": 131.3,
+    "p99": 426.6
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 29,
+    "p50": 42.1,
+    "p95": 63.9,
+    "p99": 72.5
+   },
+   "quiet_start_ms": {
+    "n": 29,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 29,
+    "p50": 154.7,
+    "p95": 183.6,
+    "p99": 188.6
+   },
+   "turns_with_underrun": 0,
+   "completed": 29,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 29,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 349.3,
+   "audible_frames_min": 0.5719373219373219,
+   "gpu": {
+    "utilization_mean": 20.1,
+    "memory_mib_max": 30400.0,
+    "power_w_mean": 94.8
+   }
+  },
+  "turns-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 47,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 47,
+    "p50": 643.0,
+    "p95": 874.6,
+    "p99": 1077.4
+   },
+   "first_audio_from_vad_ms": {
+    "n": 47,
+    "p50": 166.4,
+    "p95": 389.5,
+    "p99": 577.2
+   },
+   "vad_decision_ms": {
+    "n": 47,
+    "p50": 481.8,
+    "p95": 501.8,
+    "p99": 513.8
+   },
+   "vad_to_first_text_ms": {
+    "n": 47,
+    "p50": 113.4,
+    "p95": 331.6,
+    "p99": 500.6
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 47,
+    "p50": 51.1,
+    "p95": 76.5,
+    "p99": 97.6
+   },
+   "quiet_start_ms": {
+    "n": 47,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 47,
+    "p50": 163.8,
+    "p95": 215.3,
+    "p99": 232.5
+   },
+   "turns_with_underrun": 0,
+   "completed": 47,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 47,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 614.3,
+   "audible_frames_min": 0.6090425531914894,
+   "gpu": {
+    "utilization_mean": 34.7,
+    "memory_mib_max": 30426.0,
+    "power_w_mean": 111.0
+   }
+  },
+  "turns-8": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 8,
+   "turns": 72,
+   "answered": 68,
+   "errors": 4,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 68,
+    "p50": 695.3,
+    "p95": 1136.6,
+    "p99": 2277.8
+   },
+   "first_audio_from_vad_ms": {
+    "n": 68,
+    "p50": 206.5,
+    "p95": 635.8,
+    "p99": 1776.9
+   },
+   "vad_decision_ms": {
+    "n": 68,
+    "p50": 481.2,
+    "p95": 501.7,
+    "p99": 509.9
+   },
+   "vad_to_first_text_ms": {
+    "n": 68,
+    "p50": 132.2,
+    "p95": 422.2,
+    "p99": 874.1
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 68,
+    "p50": 59.9,
+    "p95": 295.8,
+    "p99": 1708.4
+   },
+   "quiet_start_ms": {
+    "n": 68,
+    "p50": 60,
+    "p95": 80,
+    "p99": 340
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 68,
+    "p50": 178.2,
+    "p95": 223.5,
+    "p99": 262.8
+   },
+   "turns_with_underrun": 3,
+   "completed": 68,
+   "underruns": 3,
+   "underrun_ms": 254.1,
+   "prebuffer_ms": {
+    "n": 68,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 137.6
+   },
+   "audio_s": 931.8,
+   "audible_frames_min": 0.6151685393258427,
+   "gpu": {
+    "utilization_mean": 55.2,
+    "memory_mib_max": 30456.0,
+    "power_w_mean": 138.1
+   }
+  }
+ },
+ "kernels-repeat": {
+  "barge-1": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 32,
+   "answered": 32,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 16,
+    "p50": 571.7,
+    "p95": 595.1,
+    "p99": 595.1
+   },
+   "first_audio_from_vad_ms": {
+    "n": 16,
+    "p50": 83.2,
+    "p95": 102.0,
+    "p99": 102.0
+   },
+   "vad_decision_ms": {
+    "n": 16,
+    "p50": 481.6,
+    "p95": 501.6,
+    "p99": 501.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 16,
+    "p50": 49.3,
+    "p95": 71.1,
+    "p99": 71.1
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 16,
+    "p50": 32.8,
+    "p95": 37.5,
+    "p99": 37.5
+   },
+   "quiet_start_ms": {
+    "n": 16,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 16,
+    "p50": 612.8,
+    "p95": 646.9,
+    "p99": 646.9
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 16,
+    "p50": 116.1,
+    "p95": 145.1,
+    "p99": 145.1
+   },
+   "interrupt_detect_ms": {
+    "n": 16,
+    "p50": 61.3,
+    "p95": 100.8,
+    "p99": 100.8
+   },
+   "interrupt_cancel_ms": {
+    "n": 7,
+    "p50": 3.8,
+    "p95": 8.2,
+    "p99": 8.2
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 7,
+   "real_time_factor_x1000": {
+    "n": 16,
+    "p50": 143.0,
+    "p95": 159.5,
+    "p99": 159.5
+   },
+   "turns_with_underrun": 0,
+   "completed": 16,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 16,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 319.1,
+   "audible_frames_min": 0.5890804597701149,
+   "gpu": {
+    "utilization_mean": 12.0,
+    "memory_mib_max": 30366.0,
+    "power_w_mean": 83.1
+   }
+  },
+  "barge-2": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 2,
+   "turns": 40,
+   "answered": 40,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 565.5,
+    "p95": 593.9,
+    "p99": 619.9
+   },
+   "first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 79.0,
+    "p95": 92.8,
+    "p99": 139.3
+   },
+   "vad_decision_ms": {
+    "n": 20,
+    "p50": 481.5,
+    "p95": 501.8,
+    "p99": 502.2
+   },
+   "vad_to_first_text_ms": {
+    "n": 20,
+    "p50": 46.4,
+    "p95": 59.5,
+    "p99": 92.3
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 20,
+    "p50": 32.9,
+    "p95": 37.1,
+    "p99": 47.0
+   },
+   "quiet_start_ms": {
+    "n": 20,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 601.0,
+    "p95": 638.3,
+    "p99": 640.4
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 119.2,
+    "p95": 137.3,
+    "p99": 138.8
+   },
+   "interrupt_detect_ms": {
+    "n": 20,
+    "p50": 61.2,
+    "p95": 100.8,
+    "p99": 101.6
+   },
+   "interrupt_cancel_ms": {
+    "n": 7,
+    "p50": 5.1,
+    "p95": 12.0,
+    "p99": 12.0
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 7,
+   "real_time_factor_x1000": {
+    "n": 20,
+    "p50": 143.9,
+    "p95": 160.1,
+    "p99": 161.5
+   },
+   "turns_with_underrun": 0,
+   "completed": 20,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 20,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 402.3,
+   "audible_frames_min": 0.6328125,
+   "gpu": {
+    "utilization_mean": 23.4,
+    "memory_mib_max": 30854.0,
+    "power_w_mean": 99.2
+   }
+  },
+  "barge-4": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 48,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 576.5,
+    "p95": 824.0,
+    "p99": 894.3
+   },
+   "first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 84.8,
+    "p95": 323.7,
+    "p99": 393.2
+   },
+   "vad_decision_ms": {
+    "n": 24,
+    "p50": 481.6,
+    "p95": 501.1,
+    "p99": 501.5
+   },
+   "vad_to_first_text_ms": {
+    "n": 24,
+    "p50": 49.0,
+    "p95": 262.3,
+    "p99": 288.8
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 24,
+    "p50": 33.7,
+    "p95": 104.4,
+    "p99": 224.1
+   },
+   "quiet_start_ms": {
+    "n": 24,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 623.1,
+    "p95": 813.4,
+    "p99": 943.1
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 128.4,
+    "p95": 312.5,
+    "p99": 442.9
+   },
+   "interrupt_detect_ms": {
+    "n": 24,
+    "p50": 61.0,
+    "p95": 100.8,
+    "p99": 100.9
+   },
+   "interrupt_cancel_ms": {
+    "n": 10,
+    "p50": 4.2,
+    "p95": 6.8,
+    "p99": 6.8
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 10,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 154.0,
+    "p95": 174.9,
+    "p99": 176.9
+   },
+   "turns_with_underrun": 0,
+   "completed": 24,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 455.7,
+   "audible_frames_min": 0.6428571428571429,
+   "gpu": {
+    "utilization_mean": 40.1,
+    "memory_mib_max": 30468.0,
+    "power_w_mean": 124.2
+   }
+  },
+  "barge-8": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 8,
+   "turns": 64,
+   "answered": 64,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 32,
+    "p50": 653.6,
+    "p95": 1003.2,
+    "p99": 1015.8
+   },
+   "first_audio_from_vad_ms": {
+    "n": 32,
+    "p50": 178.2,
+    "p95": 502.7,
+    "p99": 534.7
+   },
+   "vad_decision_ms": {
+    "n": 32,
+    "p50": 481.0,
+    "p95": 501.0,
+    "p99": 501.1
+   },
+   "vad_to_first_text_ms": {
+    "n": 32,
+    "p50": 110.5,
+    "p95": 395.7,
+    "p99": 445.0
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 32,
+    "p50": 49.8,
+    "p95": 131.7,
+    "p99": 263.8
+   },
+   "quiet_start_ms": {
+    "n": 32,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 32,
+    "p50": 652.2,
+    "p95": 961.2,
+    "p99": 967.9
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 32,
+    "p50": 191.6,
+    "p95": 467.1,
+    "p99": 469.6
+   },
+   "interrupt_detect_ms": {
+    "n": 32,
+    "p50": 60.8,
+    "p95": 100.7,
+    "p99": 101.1
+   },
+   "interrupt_cancel_ms": {
+    "n": 21,
+    "p50": 6.4,
+    "p95": 18.6,
+    "p99": 20.9
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 21,
+   "real_time_factor_x1000": {
+    "n": 32,
+    "p50": 164.9,
+    "p95": 202.3,
+    "p99": 248.5
+   },
+   "turns_with_underrun": 1,
+   "completed": 32,
+   "underruns": 1,
+   "underrun_ms": 84.3,
+   "prebuffer_ms": {
+    "n": 32,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 84.3
+   },
+   "audio_s": 609.3,
+   "audible_frames_min": 0.59251968503937,
+   "gpu": {
+    "utilization_mean": 55.0,
+    "memory_mib_max": 30504.0,
+    "power_w_mean": 148.3
+   }
+  },
+  "idle-4": {
+   "scenario": "idle",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 0,
+   "answered": 0,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "vad_decision_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "vad_to_first_text_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "quiet_start_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "turns_with_underrun": 0,
+   "completed": 0,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "audio_s": 0,
+   "audible_frames_min": null,
+   "gpu": {
+    "utilization_mean": 0.1,
+    "memory_mib_max": 30316.0,
+    "power_w_mean": 31.5
+   }
+  },
+  "noise-1": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 9,
+   "answered": 8,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 8,
+    "p50": 592.0,
+    "p95": 655.8,
+    "p99": 655.8
+   },
+   "first_audio_from_vad_ms": {
+    "n": 8,
+    "p50": 109.0,
+    "p95": 173.6,
+    "p99": 173.6
+   },
+   "vad_decision_ms": {
+    "n": 8,
+    "p50": 482.2,
+    "p95": 502.8,
+    "p99": 502.8
+   },
+   "vad_to_first_text_ms": {
+    "n": 8,
+    "p50": 69.6,
+    "p95": 122.8,
+    "p99": 122.8
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 8,
+    "p50": 39.4,
+    "p95": 50.8,
+    "p99": 50.8
+   },
+   "quiet_start_ms": {
+    "n": 8,
+    "p50": 60,
+    "p95": 60,
+    "p99": 60
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 8,
+    "p50": 131.4,
+    "p95": 164.1,
+    "p99": 164.1
+   },
+   "turns_with_underrun": 0,
+   "completed": 8,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 8,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 71.4,
+   "audible_frames_min": 0.65,
+   "gpu": {
+    "utilization_mean": 8.7,
+    "memory_mib_max": 30260.0,
+    "power_w_mean": 75.4
+   }
+  },
+  "noise-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 24,
+   "answered": 23,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 23,
+    "p50": 629.6,
+    "p95": 838.5,
+    "p99": 950.3
+   },
+   "first_audio_from_vad_ms": {
+    "n": 23,
+    "p50": 161.5,
+    "p95": 357.6,
+    "p99": 449.1
+   },
+   "vad_decision_ms": {
+    "n": 23,
+    "p50": 482.4,
+    "p95": 502.2,
+    "p99": 503.2
+   },
+   "vad_to_first_text_ms": {
+    "n": 23,
+    "p50": 119.4,
+    "p95": 263.2,
+    "p99": 385.0
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 23,
+    "p50": 50.9,
+    "p95": 92.2,
+    "p99": 94.4
+   },
+   "quiet_start_ms": {
+    "n": 23,
+    "p50": 60,
+    "p95": 60,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 23,
+    "p50": 164.6,
+    "p95": 187.1,
+    "p99": 188.3
+   },
+   "turns_with_underrun": 0,
+   "completed": 23,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 23,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 297.2,
+   "audible_frames_min": 0.6581439393939394,
+   "gpu": {
+    "utilization_mean": 31.6,
+    "memory_mib_max": 30378.0,
+    "power_w_mean": 109.7
+   }
+  },
+  "sync-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 24,
+   "answered": 24,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 605.2,
+    "p95": 783.9,
+    "p99": 815.3
+   },
+   "first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 139.2,
+    "p95": 283.3,
+    "p99": 314.6
+   },
+   "vad_decision_ms": {
+    "n": 24,
+    "p50": 480.7,
+    "p95": 501.0,
+    "p99": 501.3
+   },
+   "vad_to_first_text_ms": {
+    "n": 24,
+    "p50": 84.6,
+    "p95": 225.0,
+    "p99": 239.9
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 24,
+    "p50": 48.5,
+    "p95": 83.3,
+    "p99": 94.8
+   },
+   "quiet_start_ms": {
+    "n": 24,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 147.9,
+    "p95": 173.3,
+    "p99": 174.8
+   },
+   "turns_with_underrun": 0,
+   "completed": 24,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 344.0,
+   "audible_frames_min": 0.6260775862068966,
+   "gpu": {
+    "utilization_mean": 20.7,
+    "memory_mib_max": 30334.0,
+    "power_w_mean": 92.8
+   }
+  },
+  "turns-1": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 21,
+   "answered": 20,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 604.6,
+    "p95": 667.4,
+    "p99": 669.5
+   },
+   "first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 117.6,
+    "p95": 181.1,
+    "p99": 184.9
+   },
+   "vad_decision_ms": {
+    "n": 20,
+    "p50": 482.2,
+    "p95": 501.7,
+    "p99": 501.9
+   },
+   "vad_to_first_text_ms": {
+    "n": 20,
+    "p50": 74.2,
+    "p95": 128.9,
+    "p99": 131.0
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 20,
+    "p50": 42.5,
+    "p95": 65.1,
+    "p99": 71.9
+   },
+   "quiet_start_ms": {
+    "n": 20,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 20,
+    "p50": 145.9,
+    "p95": 180.3,
+    "p99": 182.3
+   },
+   "turns_with_underrun": 0,
+   "completed": 20,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 20,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 231.8,
+   "audible_frames_min": 0.6308411214953271,
+   "gpu": {
+    "utilization_mean": 9.9,
+    "memory_mib_max": 30394.0,
+    "power_w_mean": 79.5
+   }
+  },
+  "turns-2": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 2,
+   "turns": 30,
+   "answered": 29,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 29,
+    "p50": 598.8,
+    "p95": 789.6,
+    "p99": 991.5
+   },
+   "first_audio_from_vad_ms": {
+    "n": 29,
+    "p50": 116.1,
+    "p95": 307.0,
+    "p99": 510.3
+   },
+   "vad_decision_ms": {
+    "n": 29,
+    "p50": 482.0,
+    "p95": 501.6,
+    "p99": 501.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 29,
+    "p50": 74.8,
+    "p95": 255.6,
+    "p99": 438.7
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 29,
+    "p50": 42.3,
+    "p95": 64.3,
+    "p99": 71.6
+   },
+   "quiet_start_ms": {
+    "n": 29,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 29,
+    "p50": 153.1,
+    "p95": 179.7,
+    "p99": 183.6
+   },
+   "turns_with_underrun": 0,
+   "completed": 29,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 29,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 341.4,
+   "audible_frames_min": 0.6431159420289855,
+   "gpu": {
+    "utilization_mean": 19.5,
+    "memory_mib_max": 30394.0,
+    "power_w_mean": 92.5
+   }
+  },
+  "turns-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 47,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 47,
+    "p50": 629.5,
+    "p95": 910.5,
+    "p99": 1014.6
+   },
+   "first_audio_from_vad_ms": {
+    "n": 47,
+    "p50": 163.3,
+    "p95": 422.9,
+    "p99": 514.1
+   },
+   "vad_decision_ms": {
+    "n": 47,
+    "p50": 481.9,
+    "p95": 501.9,
+    "p99": 502.1
+   },
+   "vad_to_first_text_ms": {
+    "n": 47,
+    "p50": 106.3,
+    "p95": 353.0,
+    "p99": 429.4
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 47,
+    "p50": 51.7,
+    "p95": 72.6,
+    "p99": 95.6
+   },
+   "quiet_start_ms": {
+    "n": 47,
+    "p50": 60,
+    "p95": 80,
+    "p99": 240
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 47,
+    "p50": 156.1,
+    "p95": 196.5,
+    "p99": 213.6
+   },
+   "turns_with_underrun": 0,
+   "completed": 47,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 47,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 590.5,
+   "audible_frames_min": 0.6401960784313725,
+   "gpu": {
+    "utilization_mean": 34.6,
+    "memory_mib_max": 30426.0,
+    "power_w_mean": 111.5
+   }
+  },
+  "turns-8": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 8,
+   "turns": 72,
+   "answered": 68,
+   "errors": 4,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 68,
+    "p50": 682.6,
+    "p95": 1063.2,
+    "p99": 2200.2
+   },
+   "first_audio_from_vad_ms": {
+    "n": 68,
+    "p50": 194.4,
+    "p95": 562.6,
+    "p99": 1699.2
+   },
+   "vad_decision_ms": {
+    "n": 68,
+    "p50": 481.4,
+    "p95": 501.4,
+    "p99": 502.4
+   },
+   "vad_to_first_text_ms": {
+    "n": 68,
+    "p50": 134.1,
+    "p95": 451.4,
+    "p99": 494.5
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 68,
+    "p50": 54.2,
+    "p95": 99.2,
+    "p99": 1586.6
+   },
+   "quiet_start_ms": {
+    "n": 68,
+    "p50": 60,
+    "p95": 80,
+    "p99": 340
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 68,
+    "p50": 174.0,
+    "p95": 206.2,
+    "p99": 208.6
+   },
+   "turns_with_underrun": 0,
+   "completed": 68,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 68,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 904.6,
+   "audible_frames_min": 0.6448979591836734,
+   "gpu": {
+    "utilization_mean": 58.2,
+    "memory_mib_max": 30500.0,
+    "power_w_mean": 144.3
+   }
+  }
+ },
+ "kernels-final": {
+  "barge-4": {
+   "scenario": "barge-in",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 48,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 585.0,
+    "p95": 731.9,
+    "p99": 732.4
+   },
+   "first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 90.8,
+    "p95": 231.6,
+    "p99": 251.9
+   },
+   "vad_decision_ms": {
+    "n": 24,
+    "p50": 481.5,
+    "p95": 501.4,
+    "p99": 501.4
+   },
+   "vad_to_first_text_ms": {
+    "n": 24,
+    "p50": 50.6,
+    "p95": 176.1,
+    "p99": 181.8
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 24,
+    "p50": 34.1,
+    "p95": 86.4,
+    "p99": 88.6
+   },
+   "quiet_start_ms": {
+    "n": 24,
+    "p50": 60,
+    "p95": 80,
+    "p99": 100
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 627.4,
+    "p95": 866.8,
+    "p99": 978.1
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 128.4,
+    "p95": 497.4,
+    "p99": 546.6
+   },
+   "interrupt_detect_ms": {
+    "n": 24,
+    "p50": 61.0,
+    "p95": 100.6,
+    "p99": 101.0
+   },
+   "interrupt_cancel_ms": {
+    "n": 10,
+    "p50": 5.8,
+    "p95": 9.3,
+    "p99": 9.3
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 10,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 157.9,
+    "p95": 187.5,
+    "p99": 191.0
+   },
+   "turns_with_underrun": 0,
+   "completed": 24,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 485.3,
+   "audible_frames_min": 0.6136363636363636,
+   "gpu": {
+    "utilization_mean": 38.3,
+    "memory_mib_max": 30390.0,
+    "power_w_mean": 121.8
+   }
+  },
+  "turns-1": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 1,
+   "turns": 21,
+   "answered": 20,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 20,
+    "p50": 617.9,
+    "p95": 671.2,
+    "p99": 734.8
+   },
+   "first_audio_from_vad_ms": {
+    "n": 20,
+    "p50": 118.6,
+    "p95": 187.2,
+    "p99": 254.1
+   },
+   "vad_decision_ms": {
+    "n": 20,
+    "p50": 482.4,
+    "p95": 502.4,
+    "p99": 502.5
+   },
+   "vad_to_first_text_ms": {
+    "n": 20,
+    "p50": 76.2,
+    "p95": 143.1,
+    "p99": 200.4
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 20,
+    "p50": 42.4,
+    "p95": 64.6,
+    "p99": 71.0
+   },
+   "quiet_start_ms": {
+    "n": 20,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 20,
+    "p50": 146.2,
+    "p95": 179.7,
+    "p99": 182.7
+   },
+   "turns_with_underrun": 0,
+   "completed": 20,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 20,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 231.8,
+   "audible_frames_min": 0.6308411214953271,
+   "gpu": {
+    "utilization_mean": 9.9,
+    "memory_mib_max": 30212.0,
+    "power_w_mean": 78.7
+   }
+  },
+  "turns-2": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 2,
+   "turns": 30,
+   "answered": 29,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 29,
+    "p50": 614.5,
+    "p95": 671.9,
+    "p99": 975.3
+   },
+   "first_audio_from_vad_ms": {
+    "n": 29,
+    "p50": 117.3,
+    "p95": 179.6,
+    "p99": 494.7
+   },
+   "vad_decision_ms": {
+    "n": 29,
+    "p50": 481.7,
+    "p95": 501.9,
+    "p99": 502.1
+   },
+   "vad_to_first_text_ms": {
+    "n": 29,
+    "p50": 75.5,
+    "p95": 127.5,
+    "p99": 425.6
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 29,
+    "p50": 42.2,
+    "p95": 64.0,
+    "p99": 69.1
+   },
+   "quiet_start_ms": {
+    "n": 29,
+    "p50": 60,
+    "p95": 80,
+    "p99": 80
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 29,
+    "p50": 154.7,
+    "p95": 182.6,
+    "p99": 183.7
+   },
+   "turns_with_underrun": 0,
+   "completed": 29,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 29,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 342.2,
+   "audible_frames_min": 0.6431159420289855,
+   "gpu": {
+    "utilization_mean": 19.7,
+    "memory_mib_max": 30330.0,
+    "power_w_mean": 92.7
+   }
+  },
+  "turns-4": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 4,
+   "turns": 48,
+   "answered": 47,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 47,
+    "p50": 630.5,
+    "p95": 1005.2,
+    "p99": 1278.6
+   },
+   "first_audio_from_vad_ms": {
+    "n": 47,
+    "p50": 164.4,
+    "p95": 504.7,
+    "p99": 797.6
+   },
+   "vad_decision_ms": {
+    "n": 47,
+    "p50": 481.6,
+    "p95": 501.4,
+    "p99": 501.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 47,
+    "p50": 104.3,
+    "p95": 403.0,
+    "p99": 641.8
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 47,
+    "p50": 50.5,
+    "p95": 101.7,
+    "p99": 155.8
+   },
+   "quiet_start_ms": {
+    "n": 47,
+    "p50": 60,
+    "p95": 80,
+    "p99": 100
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 47,
+    "p50": 158.9,
+    "p95": 204.5,
+    "p99": 251.0
+   },
+   "turns_with_underrun": 1,
+   "completed": 47,
+   "underruns": 1,
+   "underrun_ms": 252.5,
+   "prebuffer_ms": {
+    "n": 47,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 252.5
+   },
+   "audio_s": 618.1,
+   "audible_frames_min": 0.6564516129032258,
+   "gpu": {
+    "utilization_mean": 32.8,
+    "memory_mib_max": 30426.0,
+    "power_w_mean": 109.0
+   }
+  },
+  "turns-8": {
+   "scenario": "turns",
+   "protocol": "inferloop",
+   "sessions": 8,
+   "turns": 72,
+   "answered": 67,
+   "errors": 5,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 67,
+    "p50": 688.7,
+    "p95": 1087.0,
+    "p99": 2103.3
+   },
+   "first_audio_from_vad_ms": {
+    "n": 67,
+    "p50": 199.8,
+    "p95": 640.1,
+    "p99": 1603.1
+   },
+   "vad_decision_ms": {
+    "n": 67,
+    "p50": 481.2,
+    "p95": 501.3,
+    "p99": 505.8
+   },
+   "vad_to_first_text_ms": {
+    "n": 67,
+    "p50": 147.7,
+    "p95": 438.7,
+    "p99": 483.3
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 67,
+    "p50": 61.7,
+    "p95": 228.0,
+    "p99": 1417.9
+   },
+   "quiet_start_ms": {
+    "n": 67,
+    "p50": 60,
+    "p95": 80,
+    "p99": 160
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 67,
+    "p50": 176.8,
+    "p95": 210.9,
+    "p99": 235.7
+   },
+   "turns_with_underrun": 3,
+   "completed": 67,
+   "underruns": 3,
+   "underrun_ms": 521.7,
+   "prebuffer_ms": {
+    "n": 67,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 275.6
+   },
+   "audio_s": 884.7,
+   "audible_frames_min": 0.6175373134328358,
+   "gpu": {
+    "utilization_mean": 54.1,
+    "memory_mib_max": 30476.0,
+    "power_w_mean": 137.3
    }
   }
  },
@@ -3300,9 +6633,9 @@
     "p99": 109.1
    },
    "interrupt_cancel_ms": {
-    "n": 20,
+    "n": 19,
     "p50": 4.3,
-    "p95": 5.8,
+    "p95": 5.9,
     "p99": 5.9
    },
    "stale_audio_chunks": 1,
@@ -3395,8 +6728,8 @@
     "p99": 106.8
    },
    "interrupt_cancel_ms": {
-    "n": 24,
-    "p50": 4.1,
+    "n": 22,
+    "p50": 4.2,
     "p95": 5.3,
     "p99": 6.1
    },
@@ -3490,8 +6823,8 @@
     "p99": 105.7
    },
    "interrupt_cancel_ms": {
-    "n": 29,
-    "p50": 1.5,
+    "n": 25,
+    "p50": 1.9,
     "p95": 4.6,
     "p99": 5.3
    },
@@ -4280,48 +7613,240 @@
     "memory_mib_max": 31928.0,
     "power_w_mean": 103.8
    }
-  },
-  "warm1": {
-   "scenario": "turns",
+  }
+ },
+ "sglang-omni-repeat": {
+  "barge-4": {
+   "scenario": "barge-in",
    "protocol": "sglang",
-   "sessions": 1,
-   "turns": 2,
-   "answered": 2,
+   "sessions": 4,
+   "turns": 48,
+   "answered": 48,
    "errors": 0,
    "late_microphone_frames": 0,
    "false_starts": 0,
    "first_audio_from_speech_end_ms": {
-    "n": 2,
-    "p50": 749.1,
-    "p95": 762.4,
-    "p99": 762.4
+    "n": 24,
+    "p50": 734.6,
+    "p95": 784.4,
+    "p99": 793.4
    },
    "first_audio_from_vad_ms": {
-    "n": 2,
-    "p50": 175.0,
-    "p95": 181.8,
-    "p99": 181.8
+    "n": 24,
+    "p50": 168.2,
+    "p95": 211.0,
+    "p99": 263.0
    },
    "vad_decision_ms": {
-    "n": 2,
-    "p50": 567.2,
-    "p95": 587.4,
-    "p99": 587.4
+    "n": 24,
+    "p50": 566.4,
+    "p95": 605.5,
+    "p99": 606.1
    },
    "vad_to_first_text_ms": {
-    "n": 2,
-    "p50": 69.3,
-    "p95": 80.9,
-    "p99": 80.9
+    "n": 24,
+    "p50": 67.0,
+    "p95": 95.8,
+    "p99": 132.1
    },
    "first_text_to_first_audio_ms": {
-    "n": 2,
-    "p50": 101.0,
-    "p95": 105.6,
-    "p99": 105.6
+    "n": 24,
+    "p50": 100.9,
+    "p95": 115.3,
+    "p99": 130.9
    },
    "quiet_start_ms": {
-    "n": 2,
+    "n": 24,
+    "p50": 60,
+    "p95": 80,
+    "p99": 220
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 24,
+    "p50": 740.9,
+    "p95": 825.0,
+    "p99": 826.1
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 24,
+    "p50": 172.1,
+    "p95": 247.7,
+    "p99": 253.8
+   },
+   "interrupt_detect_ms": {
+    "n": 24,
+    "p50": 65.3,
+    "p95": 104.3,
+    "p99": 106.1
+   },
+   "interrupt_cancel_ms": {
+    "n": 22,
+    "p50": 3.9,
+    "p95": 5.4,
+    "p99": 5.7
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 22,
+   "real_time_factor_x1000": {
+    "n": 24,
+    "p50": 804.0,
+    "p95": 904.4,
+    "p99": 908.7
+   },
+   "turns_with_underrun": 0,
+   "completed": 24,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 24,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 191.1,
+   "audible_frames_min": 0.6461538461538462,
+   "gpu": {
+    "utilization_mean": 16.1,
+    "memory_mib_max": 31936.0,
+    "power_w_mean": 100.1
+   }
+  },
+  "turns-1": {
+   "scenario": "turns",
+   "protocol": "sglang",
+   "sessions": 1,
+   "turns": 21,
+   "answered": 21,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 21,
+    "p50": 732.0,
+    "p95": 766.7,
+    "p99": 782.4
+   },
+   "first_audio_from_vad_ms": {
+    "n": 21,
+    "p50": 172.0,
+    "p95": 180.1,
+    "p99": 183.5
+   },
+   "vad_decision_ms": {
+    "n": 21,
+    "p50": 566.4,
+    "p95": 606.8,
+    "p99": 607.9
+   },
+   "vad_to_first_text_ms": {
+    "n": 21,
+    "p50": 66.5,
+    "p95": 73.3,
+    "p99": 76.2
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 21,
+    "p50": 103.5,
+    "p95": 112.4,
+    "p99": 118.8
+   },
+   "quiet_start_ms": {
+    "n": 21,
+    "p50": 60,
+    "p95": 80,
+    "p99": 120
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 21,
+    "p50": 818.3,
+    "p95": 917.1,
+    "p99": 925.6
+   },
+   "turns_with_underrun": 0,
+   "completed": 21,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 21,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 134.4,
+   "audible_frames_min": 0.6855439642324889,
+   "gpu": {
+    "utilization_mean": 4.0,
+    "memory_mib_max": 31706.0,
+    "power_w_mean": 76.4
+   }
+  },
+  "turns-2": {
+   "scenario": "turns",
+   "protocol": "sglang",
+   "sessions": 2,
+   "turns": 30,
+   "answered": 30,
+   "errors": 0,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 30,
+    "p50": 730.5,
+    "p95": 776.6,
+    "p99": 792.6
+   },
+   "first_audio_from_vad_ms": {
+    "n": 30,
+    "p50": 164.5,
+    "p95": 190.4,
+    "p99": 217.1
+   },
+   "vad_decision_ms": {
+    "n": 30,
+    "p50": 565.9,
+    "p95": 606.7,
+    "p99": 608.6
+   },
+   "vad_to_first_text_ms": {
+    "n": 30,
+    "p50": 66.4,
+    "p95": 73.7,
+    "p99": 86.0
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 30,
+    "p50": 100.1,
+    "p95": 122.8,
+    "p99": 131.0
+   },
+   "quiet_start_ms": {
+    "n": 30,
     "p50": 60,
     "p95": 80,
     "p99": 80
@@ -4353,73 +7878,73 @@
    "stale_audio_chunks": 0,
    "interrupted_while_generating": 0,
    "real_time_factor_x1000": {
-    "n": 2,
-    "p50": 903.8,
-    "p95": 920.3,
-    "p99": 920.3
+    "n": 30,
+    "p50": 823.3,
+    "p95": 912.4,
+    "p99": 917.7
    },
    "turns_with_underrun": 0,
-   "completed": 2,
+   "completed": 30,
    "underruns": 0,
    "underrun_ms": 0,
    "prebuffer_ms": {
-    "n": 2,
+    "n": 30,
     "p50": 0.0,
     "p95": 0.0,
     "p99": 0.0
    },
-   "audio_s": 22.9,
-   "audible_frames_min": 0.7240829346092504,
+   "audio_s": 183.5,
+   "audible_frames_min": 0.6449086161879896,
    "gpu": {
-    "utilization_mean": 4.2,
-    "memory_mib_max": 31926.0,
-    "power_w_mean": 68.5
+    "utilization_mean": 6.8,
+    "memory_mib_max": 31886.0,
+    "power_w_mean": 82.7
    }
   },
-  "warm4": {
+  "turns-4": {
    "scenario": "turns",
    "protocol": "sglang",
    "sessions": 4,
-   "turns": 4,
-   "answered": 4,
+   "turns": 48,
+   "answered": 48,
    "errors": 0,
    "late_microphone_frames": 0,
    "false_starts": 0,
    "first_audio_from_speech_end_ms": {
-    "n": 4,
-    "p50": 707.8,
-    "p95": 735.7,
-    "p99": 735.7
+    "n": 48,
+    "p50": 733.6,
+    "p95": 819.9,
+    "p99": 839.8
    },
    "first_audio_from_vad_ms": {
-    "n": 4,
-    "p50": 145.0,
-    "p95": 165.6,
-    "p99": 165.6
+    "n": 48,
+    "p50": 167.0,
+    "p95": 231.6,
+    "p99": 258.3
    },
    "vad_decision_ms": {
-    "n": 4,
-    "p50": 562.8,
-    "p95": 572.1,
-    "p99": 572.1
+    "n": 48,
+    "p50": 566.3,
+    "p95": 609.8,
+    "p99": 626.6
    },
    "vad_to_first_text_ms": {
-    "n": 4,
-    "p50": 62.8,
-    "p95": 64.1,
-    "p99": 64.1
+    "n": 48,
+    "p50": 67.1,
+    "p95": 110.4,
+    "p99": 126.1
    },
    "first_text_to_first_audio_ms": {
-    "n": 4,
-    "p50": 97.1,
-    "p95": 101.5,
-    "p99": 101.5
+    "n": 48,
+    "p50": 100.6,
+    "p95": 123.2,
+    "p99": 139.3
    },
    "quiet_start_ms": {
-    "n": 4,
+    "n": 48,
     "p50": 60,
-    "p95": 60,
-    "p99": 60
+    "p95": 80,
+    "p99": 80
    },
    "recovery_first_audio_from_speech_end_ms": {
     "n": 0,
@@ -4448,27 +7973,122 @@
    "stale_audio_chunks": 0,
    "interrupted_while_generating": 0,
    "real_time_factor_x1000": {
-    "n": 4,
-    "p50": 659.8,
-    "p95": 906.6,
-    "p99": 906.6
+    "n": 48,
+    "p50": 825.8,
+    "p95": 913.7,
+    "p99": 932.4
    },
    "turns_with_underrun": 0,
-   "completed": 4,
+   "completed": 48,
    "underruns": 0,
    "underrun_ms": 0,
    "prebuffer_ms": {
-    "n": 4,
+    "n": 48,
     "p50": 0.0,
     "p95": 0.0,
     "p99": 0.0
    },
-   "audio_s": 21.4,
-   "audible_frames_min": 0.680373831775701,
+   "audio_s": 279.0,
+   "audible_frames_min": 0.5827814569536424,
    "gpu": {
-    "utilization_mean": 9.0,
-    "memory_mib_max": 31926.0,
-    "power_w_mean": 85.8
+    "utilization_mean": 13.4,
+    "memory_mib_max": 31930.0,
+    "power_w_mean": 93.9
+   }
+  },
+  "turns-8": {
+   "scenario": "turns",
+   "protocol": "sglang",
+   "sessions": 8,
+   "turns": 66,
+   "answered": 66,
+   "errors": 1,
+   "late_microphone_frames": 0,
+   "false_starts": 0,
+   "first_audio_from_speech_end_ms": {
+    "n": 66,
+    "p50": 736.7,
+    "p95": 802.1,
+    "p99": 865.5
+   },
+   "first_audio_from_vad_ms": {
+    "n": 66,
+    "p50": 165.8,
+    "p95": 235.2,
+    "p99": 261.8
+   },
+   "vad_decision_ms": {
+    "n": 66,
+    "p50": 565.9,
+    "p95": 606.4,
+    "p99": 615.9
+   },
+   "vad_to_first_text_ms": {
+    "n": 66,
+    "p50": 65.5,
+    "p95": 118.2,
+    "p99": 147.1
+   },
+   "first_text_to_first_audio_ms": {
+    "n": 66,
+    "p50": 101.2,
+    "p95": 124.1,
+    "p99": 127.7
+   },
+   "quiet_start_ms": {
+    "n": 66,
+    "p50": 60,
+    "p95": 80,
+    "p99": 620
+   },
+   "recovery_first_audio_from_speech_end_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "recovery_first_audio_from_vad_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_detect_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "interrupt_cancel_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "p99": null
+   },
+   "stale_audio_chunks": 0,
+   "interrupted_while_generating": 0,
+   "real_time_factor_x1000": {
+    "n": 66,
+    "p50": 797.6,
+    "p95": 914.2,
+    "p99": 939.0
+   },
+   "turns_with_underrun": 0,
+   "completed": 66,
+   "underruns": 0,
+   "underrun_ms": 0,
+   "prebuffer_ms": {
+    "n": 66,
+    "p50": 0.0,
+    "p95": 0.0,
+    "p99": 0.0
+   },
+   "audio_s": 371.6,
+   "audible_frames_min": 0.6007326007326007,
+   "gpu": {
+    "utilization_mean": 20.2,
+    "memory_mib_max": 31934.0,
+    "power_w_mean": 106.8
    }
   }
  }

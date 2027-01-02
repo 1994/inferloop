@@ -16,6 +16,11 @@ using infer_cuda::block_sum;
 using infer_cuda::f32_to_bf16;
 using infer_cuda::warp_sum;
 
+constexpr uint32_t ROUTE_WARPS = 4u;
+constexpr uint32_t ROUTE_MAX_EXPERTS = 512u;
+// Below every probability and the initial best, so a routed expert cannot win again.
+constexpr float ROUTE_TAKEN = -2.0f;
+
 __device__ __forceinline__ float t_silu(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -247,6 +252,9 @@ extern "C" __global__ void talker_gqa_attn_f32(
     }
 }
 
+// Softmax and deterministic top-k expert routing, one warp per row. Equal probabilities rank by
+// lower expert ID. The denominator adds up in expert order on one lane, which fixes its rounding.
+// The launcher bounds `experts` by ROUTE_MAX_EXPERTS and `active` by the warp width.
 extern "C" __global__ void talker_moe_route_topk_f32(
     const float* __restrict__ logits,
     uint32_t* __restrict__ top_ids,
@@ -256,53 +264,73 @@ extern "C" __global__ void talker_moe_route_topk_f32(
     uint32_t active,
     uint32_t normalize)
 {
-    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float s_probs[ROUTE_WARPS][ROUTE_MAX_EXPERTS];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= rows) {
         return;
     }
     const float* rl = logits + static_cast<uint64_t>(row) * experts;
-    uint32_t* oi = top_ids + static_cast<uint64_t>(row) * active;
-    float* ow = top_weights + static_cast<uint64_t>(row) * active;
+    float* probs = s_probs[warp];
 
     float max_l = -INFINITY;
-    for (uint32_t e = 0u; e < experts; ++e) {
+    for (uint32_t e = lane; e < experts; e += 32u) {
         max_l = fmaxf(max_l, rl[e]);
     }
-    float denom = 0.0f;
-    for (uint32_t e = 0u; e < experts; ++e) {
-        denom += expf(rl[e] - max_l);
+    max_l = infer_cuda::warp_max(max_l);
+    for (uint32_t e = lane; e < experts; e += 32u) {
+        probs[e] = expf(rl[e] - max_l);
     }
-    const float inv_denom = 1.0f / denom;
+    __syncwarp();
+    float denom = 0.0f;
+    if (lane == 0u) {
+        for (uint32_t e = 0u; e < experts; ++e) {
+            denom += probs[e];
+        }
+    }
+    // The other lanes overwrite what lane 0 has just read.
+    __syncwarp();
+    const float inv_denom = 1.0f / __shfl_sync(0xffffffffu, denom, 0);
+    for (uint32_t e = lane; e < experts; e += 32u) {
+        probs[e] *= inv_denom;
+    }
+
+    uint32_t my_id = 0u;
+    float my_p = 0.0f;
     float w_sum = 0.0f;
     for (uint32_t k = 0u; k < active; ++k) {
         uint32_t best_e = 0u;
         float best_p = -1.0f;
-        for (uint32_t e = 0u; e < experts; ++e) {
-            bool taken = false;
-            for (uint32_t prev = 0u; prev < k; ++prev) {
-                if (oi[prev] == e) {
-                    taken = true;
-                    break;
-                }
-            }
-            if (taken) {
-                continue;
-            }
-            const float prob = expf(rl[e] - max_l) * inv_denom;
-            if (prob > best_p) {
-                best_p = prob;
+        for (uint32_t e = lane; e < experts; e += 32u) {
+            if (probs[e] > best_p) {
+                best_p = probs[e];
                 best_e = e;
             }
         }
-        oi[k] = best_e;
-        ow[k] = best_p;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_p = __shfl_xor_sync(0xffffffffu, best_p, offset);
+            const uint32_t other_e = __shfl_xor_sync(0xffffffffu, best_e, offset);
+            if (other_p > best_p || (other_p == best_p && other_e < best_e)) {
+                best_p = other_p;
+                best_e = other_e;
+            }
+        }
+        if (best_e < experts && (best_e & 31u) == lane) {
+            probs[best_e] = ROUTE_TAKEN;
+        }
+        if (lane == k) {
+            my_id = best_e;
+            my_p = best_p;
+        }
         w_sum += best_p;
     }
-    if (normalize != 0u && w_sum > 0.0f) {
-        const float inv_w = 1.0f / w_sum;
-        for (uint32_t k = 0u; k < active; ++k) {
-            ow[k] *= inv_w;
-        }
+    if (lane < active) {
+        const float scale = (normalize != 0u && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        const uint64_t at = static_cast<uint64_t>(row) * active + lane;
+        top_ids[at] = my_id;
+        top_weights[at] = my_p * scale;
     }
 }
 

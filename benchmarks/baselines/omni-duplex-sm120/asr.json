@@ -817,6 +817,1232 @@
    "wer": 0.0
   }
  ],
+ "kernels/turns-1": [
+  {
+   "file": "s0-c0-t0.wav",
+   "reply": "That's a nice way to put it! It sounds like Mr. Quilter is really making a positive impact by connecting with and uplifting the middle class.",
+   "heard": "That's a nice way to put it. It sounds like Mr. Quilter is really making a positive impact by connecting with and uplifting the middle class.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t1.wav",
+   "reply": "It sounds like Mr. Quilter is sharing some uplifting messages during the holiday season.",
+   "heard": "It sounds like Mr Quilter is sharing some uplifting messages during the holiday season.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t2.wav",
+   "reply": "That's an interesting observation! Food-related comparisons do tend to come to mind easily, especially during festive times when meals are a big part of the celebration.",
+   "heard": "That's an interesting observation. Food-related comparisons do tend to come to mind easily, especially during festive times when meals are a big part of the celebration.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c1-t0.wav",
+   "reply": "That's a poetic way of saying someone might not find much that reminds them of their homeland. \"Rocky Ithaca\" refers to the island of Ithaca from Homer's Odyssey, which was Odysseus's homeland. So the phrase suggests that despite searching, one can't find much that feels familiar",
+   "heard": "That's a poetic way of saying someone might not find much that reminds them of their homeland. Raki Ithaca refers to the island of Ithaca from Homer's Odyssey, which was Odysseus' homeland. So the phrase suggests that despite searching, one can't find much that feels familiar.",
+   "wer": 0.043
+  },
+  {
+   "file": "s0-c1-t1.wav",
+   "reply": "It sounds like you're quoting a passage that compares the landscapes of Mr. Birket Foster to the character Mr. Carker. This is likely from Charles Dickens's novel *The Old Curiosity Shop*. In the book, Mr. Carker is a mysterious and sinister character, and the comparison suggests that Foster's",
+   "heard": "It sounds like you're quoting a passage that compares the landscapes of Mr. Birkett Foster to the character Mr. Carquer. This is likely from Charles Dickens' novel The Old Curiosity Shop. In the book, in the Mr. Carquer is a mysterious and sinister character, and the comparison suggests that Foster's",
+   "wer": 0.125
+  },
+  {
+   "file": "s0-c2-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilpe's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s0-c2-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c2-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "heard": "He's questioning whether Sir Frederick Layton's work is truly Greek in style or origin.",
+   "wer": 0.071
+  },
+  {
+   "file": "s0-c3-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of quiet charm.",
+   "heard": "That's a lovely way to put it. Mason's Idols really do capture the heart of American spirit. Gentle, nostalgic, and full of quiet charm.",
+   "wer": 0.042
+  },
+  {
+   "file": "s0-c3-t1.wav",
+   "reply": "That's a vivid image—like a barber or a barber's assistant, all business and cheer. \"Next man!\" really drives home the brisk, no-nonsense routine.",
+   "heard": "That's a vivid image, like a barber or a barber's assistant, all business and cheer. Next Man really drives home the brisk, no-nonsense routine.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c3-t2.wav",
+   "reply": "That's a warm and fitting tribute. Quilter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "heard": "That's a warm and fitting tribute. Quilter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c4-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c4-t1.wav",
+   "reply": "Ah, I see what you mean! During festive times, especially around Christmas, people often use food-related comparisons—like \"as full as a turkey\" or \"eating like a horse.\" It's a fun way to describe how much we enjoy the season's treats!",
+   "heard": "Ah, I see what you mean. During festive times, especially around Christmas, people often use food-related comparisons, like as full as a turkey or eating like a horse. It's a fun way to describe how much we enjoy the season's treats.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c4-t2.wav",
+   "reply": "Ah, that's a lovely literary reference! The line echoes the sentiment from Homer's *Odyssey*, where Odysseus longs for his rocky homeland, Ithaca. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home or a simpler, more familiar",
+   "heard": "Ah, that's a lovely literary reference. The line echoes a sentiment from Homer's Odyssey, where Odysseus longs for his rocky homeland, Ithaca. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home, or simpler, more familiar.",
+   "wer": 0.044
+  },
+  {
+   "file": "s0-c5-t0.wav",
+   "reply": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Carker, well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of",
+   "heard": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Karker, well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of...",
+   "wer": 0.023
+  },
+  {
+   "file": "s0-c5-t1.wav",
+   "reply": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "heard": "You're right. It's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves. Really.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c5-t2.wav",
+   "reply": "No, Mr. Quilp's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "heard": "No, Mr. Quilb's manners just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "wer": 0.15
+  },
+  {
+   "file": "s0-c6-t0.wav",
+   "reply": "Sounds like a festive time! Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "heard": "Sounds like a festive time. Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c6-t1.wav",
+   "reply": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederic Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "heard": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederick Layton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "wer": 0.057
+  },
+  {
+   "file": "s0-c6-t2.wav",
+   "reply": "That's a colorful way of putting it! The quote suggests that Mason's \"idylls\" are so quintessentially English they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "heard": "That's a colorful way of putting it. The quote suggests that Mason's ittles are so quintessentially English, they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "wer": 0.027
+  }
+ ],
+ "kernels/turns-4": [
+  {
+   "file": "s0-c0-t0.wav",
+   "reply": "That's a nice way to put it! It sounds like Mr. Quilter is really making a positive impact by connecting with and uplifting the middle class.",
+   "heard": "That's a nice way to put it. It sounds like Mr. Quilter is really making a positive impact by connecting with and uplifting the middle class.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t1.wav",
+   "reply": "It sounds like Mr. Quilter is sharing some uplifting messages during the holiday season.",
+   "heard": "It sounds like Mr Quilter is sharing some uplifting messages during the holiday season.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t2.wav",
+   "reply": "That's an interesting observation! Food-related comparisons do tend to come to mind easily, especially during festive times when meals are a big part of the celebration.",
+   "heard": "That's an interesting observation. Food-related comparisons do tend to come to mind easily, especially during festive times when meals are a big part of the celebration.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c1-t0.wav",
+   "reply": "That's a poetic way of saying someone might not find much that reminds them of their homeland. \"Rocky Ithaca\" refers to the island of Ithaca from Homer's Odyssey, which was Odysseus's homeland. So the phrase suggests that despite searching, one can't find much that feels familiar",
+   "heard": "That's a poetic way of saying someone might not find much that reminds them of their homeland. Rocky Ithaca refers to the island of Ithaca from Homer's Odyssey, which was Odysseus' homeland. So, the phrase suggests that despite searching, one can't find much that feels familiar.",
+   "wer": 0.022
+  },
+  {
+   "file": "s0-c1-t1.wav",
+   "reply": "It sounds like you're quoting a passage that compares the landscapes of Mr. Birket Foster to the character Mr. Carker. This is likely from Charles Dickens's novel *The Old Curiosity Shop*. In the book, Mr. Carker is a mysterious and sinister character, and the comparison suggests that Foster's",
+   "heard": "It sounds like you're quoting a passage that compares the landscapes of Mr. Burkitt Foster to the character Mr. Carcher. This is likely from Charles Dickens' novel The Old Curiosity Shop. In the book, Mr. Carcher is a mysterious and sinister character and the comparison suggests that Foster's",
+   "wer": 0.083
+  },
+  {
+   "file": "s0-c2-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilpe's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s0-c2-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c2-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or inspiration.",
+   "heard": "He's questioning whether Sir Frederick Layton's work is truly Greek in style or inspiration.",
+   "wer": 0.071
+  },
+  {
+   "file": "s0-c3-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of quiet charm.",
+   "heard": "That's a lovely way to put it. Mason's Idols really do capture the heart of American spirit, gentle, nostalgic, and full of quiet charm.",
+   "wer": 0.042
+  },
+  {
+   "file": "s0-c3-t1.wav",
+   "reply": "That's a vivid image—like a barber or a barber's assistant, all business and cheer. \"Next man!\" really drives home the brisk, no-nonsense routine.",
+   "heard": "That's a vivid image, like a barber or a barber's assistant, all business and cheer. Next Man really drives home the brisk, no-nonsense routine.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c3-t2.wav",
+   "reply": "That's a warm and fitting tribute. Quilter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "heard": "That's a warm and fitting tribute. Quelter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "wer": 0.048
+  },
+  {
+   "file": "s1-c0-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilf's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s1-c0-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c0-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "heard": "He's questioning whether Sir Frederick Layton's work is truly Greek in style or origin.",
+   "wer": 0.071
+  },
+  {
+   "file": "s1-c1-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of quiet charm.",
+   "heard": "That's a lovely way to put it. Mason's idols really do capture the heart of American spirit. Gentle, nostalgic, and full of quiet charm.",
+   "wer": 0.042
+  },
+  {
+   "file": "s1-c1-t1.wav",
+   "reply": "That's a vivid image—like a barber or a barber's assistant, all business and cheer. \"Next man!\" really drives home the brisk, no-nonsense routine.",
+   "heard": "That's a vivid image, like a barber or a barber's assistant, all business and cheer. Next Man really drives home the brisk, no-nonsense routine.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c1-t2.wav",
+   "reply": "That's a warm and fitting tribute. Quilter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "heard": "That's a warm and a fitting tribute. Quilter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "wer": 0.048
+  },
+  {
+   "file": "s1-c2-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t1.wav",
+   "reply": "Ah, I see what you mean! During festive times, especially around Christmas, people often use food-related comparisons—like \"as full as a turkey\" or \"eating like a horse.\" It's a fun way to describe how much we enjoy the season's treats!",
+   "heard": "Ah, I see what you mean. During festive times, especially around Christmas, people often use food-related comparisons, like as full as a turkey or eating like a horse. It's a fun way to describe how much we enjoy the season's treats.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t2.wav",
+   "reply": "Ah, that's a lovely literary reference! The line echoes the sentiment from Homer's *Odyssey*, where Odysseus longs for his rocky homeland, Ithaca. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home or a simpler, more familiar",
+   "heard": "Ah, that's a lovely literary reference. The line echoes a sentiment from Homer's Odyssey, where Odysseus longs for his rocky homeland, Ithaca. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home or a simpler, more familiar.",
+   "wer": 0.022
+  },
+  {
+   "file": "s1-c3-t0.wav",
+   "reply": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Carker, well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of",
+   "heard": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality. Don't they? It's like they're greeting you with a smile. And Mr. Carcher? Well, he's got that same kind of presence, I suppose. There's a certain warmth to both of...",
+   "wer": 0.023
+  },
+  {
+   "file": "s1-c3-t1.wav",
+   "reply": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "heard": "You're right. It's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c3-t2.wav",
+   "reply": "No, Mr. Quilp's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "heard": "No, Mr. Quope's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "wer": 0.05
+  },
+  {
+   "file": "s2-c0-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c0-t1.wav",
+   "reply": "Ah, I see what you mean! During festive times, especially around Christmas, people often use food-related comparisons—like \"as full as a turkey\" or \"eating like a horse.\" It's a fun way to describe how much we enjoy the season's treats!",
+   "heard": "Ah, I see what you mean. During festive times, especially around Christmas, people often use food-related comparisons, like as full as a turkey or eating like a horse. It's a fun way to describe how much we enjoy the season's treats.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c0-t2.wav",
+   "reply": "Ah, that's a lovely literary reference! The line echoes the sentiment from Homer's *Odyssey*, where Odysseus longs for his rocky homeland, Ithaca. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home or a simpler, more familiar",
+   "heard": "Oh, that's a lovely literary reference. The line echoes the sentiment from Homer's Odyssey, where Odysseus longs for his rocky homeland, Ithaca. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home, or simpler, more familiar.",
+   "wer": 0.044
+  },
+  {
+   "file": "s2-c1-t0.wav",
+   "reply": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality—like they're genuinely happy to be seen. It's a nice way to describe how they make you feel.",
+   "heard": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality. Like they're genuinely happy to be seen. It's a nice way to describe how they make you feel.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c1-t1.wav",
+   "reply": "You're right—these criticisms are indeed luminous and delicately expressed. There's a certain elegance to the phrasing that makes the critique feel refined rather than harsh.",
+   "heard": "You're right. These criticisms are indeed luminous and delicately expressed. There's a certain elegance to the phrasing that makes the critique feel refined rather than harsh.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c1-t2.wav",
+   "reply": "That's an interesting point. Mr. Quilter's manner seems just as engaging as his subject matter—perhaps even more so. There's a certain charm or flair in how he presents things that makes his work stand out.",
+   "heard": "That's an interesting point. Mr. Quilter's manner seems just as engaging as his subject matter, perhaps even more so. There's a certain charm or flair in how he presents things that makes his work stand out.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c2-t0.wav",
+   "reply": "Sounds like a festive time! Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "heard": "Sounds like a festive time. Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c2-t1.wav",
+   "reply": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederic Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "heard": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederick Layton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "wer": 0.057
+  },
+  {
+   "file": "s2-c2-t2.wav",
+   "reply": "That's a colorful way of putting it! The quote suggests that Mason's \"idylls\" are so quintessentially English they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "heard": "That's a colorful way of putting it. The quote suggests that Mason's Adels are so quintessentially English, they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "wer": 0.027
+  },
+  {
+   "file": "s2-c3-t0.wav",
+   "reply": "That's a vivid image! The line paints a picture of someone being quite enthusiastic and maybe a bit rough with their greeting. The comparison to a shampooer in a Turkish bath really emphasizes the energetic, almost overwhelming nature of the interaction. It's a colorful way to describe someone who's very eager to move things along.",
+   "heard": "That's a vivid image. The line paints a picture of someone being quite enthusiastic and maybe a bit rough with their greeting. The comparison to a shampoo or in a Turkish bath really emphasizes the energetic, almost overwhelming nature of the interaction. It's a colorful way to describe someone who's very eager to move things along.",
+   "wer": 0.036
+  },
+  {
+   "file": "s2-c3-t1.wav",
+   "reply": "That's a striking way to describe Mr. Quilter! The term \"apostle\" suggests he's a passionate advocate or preacher, and calling his message a \"gospel\" elevates it to something almost sacred or deeply important. It implies he's not just sharing ideas, but a whole belief system or way",
+   "heard": "That's a striking way to describe Mr. Quilter. The term Apostle suggests he's a passionate advocate or preacher, and calling his message a gospel elevates it to something almost sacred or deeply important. It implies he's not just sharing ideas, but a whole belief system or way.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c3-t2.wav",
+   "reply": "It sounds like Mr. Quilter is sharing a message about the holiday season. The festive time of year often brings up themes of joy, family, and giving. I'm curious what specific message he's sharing about this time of year.",
+   "heard": "It sounds like Mr. Quilter is sharing a message about the holiday season. The festive time of year often brings up themes of joy, family, and giving. I'm curious what specific message he's sharing about this time of year.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c0-t0.wav",
+   "reply": "Sounds like a festive time! Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "heard": "Sounds like a festive time. Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c0-t1.wav",
+   "reply": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederic Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "heard": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederick Layton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "wer": 0.057
+  },
+  {
+   "file": "s3-c0-t2.wav",
+   "reply": "That's a colorful way of putting it! The quote suggests that Mason's \"idylls\" are so quintessentially English they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "heard": "That's a colorful way of putting it. The quote suggests that Mason's ideals are so quintessentially English, they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "wer": 0.027
+  },
+  {
+   "file": "s3-c1-t0.wav",
+   "reply": "That's a vivid image! The line paints a picture of someone being quite enthusiastic and maybe a bit rough with their greeting. The comparison to a shampooer in a Turkish bath really emphasizes the energetic, almost overwhelming nature of the interaction. It's a colorful way to describe someone who's very eager to move things along.",
+   "heard": "That's a vivid image. The line paints a picture of someone being quite enthusiastic and maybe a bit rough with their greeting. The comparison to a shampooer in a Turkish bath really emphasizes the energetic, almost overwhelming nature of the interaction. It's a colorful way to describe someone who's very eager to move things along.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c1-t1.wav",
+   "reply": "That's a striking way to describe Mr. Quilter! The term \"apostle\" suggests he's a passionate advocate or preacher, and calling his message a \"gospel\" elevates it to something almost sacred or deeply important. It implies he's not just sharing ideas, but a whole belief system or way",
+   "heard": "That's a striking way to describe Mr. Quilter. The term Apostle suggests he's a passionate advocate or preacher and calling his message a gospel elevates it to something almost sacred or deeply important. It implies he's not just sharing ideas but a whole belief system or way.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c1-t2.wav",
+   "reply": "It sounds like Mr. Quilter is sharing a message about the holiday season. The festive time of year is often associated with joy, family gatherings, and traditions. He might be emphasizing the importance of these celebrations for the middle classes, perhaps highlighting how they can find meaning and connection during this special time.",
+   "heard": "It sounds like Mr. Quoter is sharing a message about the holiday season. The festive time of year is often associated with joy, family gatherings and traditions. He might be emphasizing the importance of these celebrations for the middle classes, perhaps highlighting how they can find meaning and connection during this special time.",
+   "wer": 0.019
+  },
+  {
+   "file": "s3-c2-t0.wav",
+   "reply": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal, sensory experience. We all understand hunger, satisfaction, and the physical sensations of eating, so it's natural to compare other experiences to them. For example, \"eating away at my confidence\" or \"feeling full of",
+   "heard": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal sensory experience. We all understand hunger, satisfaction, and the physical sensations of eating, so it's natural to compare other experiences to them. For example, eating away at my confidence or feeling full of",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c2-t1.wav",
+   "reply": "That line seems to reference Homer's *Odyssey*, where Ithaca is Odysseus's rocky homeland. The phrase suggests someone is so focused on their journey or goal that they barely notice the place they're in—perhaps implying that the destination (like \"rocky Ithaca\") is more important than",
+   "heard": "That line seems to reference Homer's Odyssey, where Ithaca is Odysseus' rocky homeland. The phrase suggests someone is so focused on their journey or goal that they barely notice the place they're in, perhaps implying that the destination, like rocky Ithaca, is more important than the place they're in.",
+   "wer": 0.111
+  },
+  {
+   "file": "s3-c2-t2.wav",
+   "reply": "It sounds like you're drawing a comparison between the cheerful, inviting quality of Mr. Foster's landscapes and the character Mr. Carker from Dickens' *The Old Curiosity Shop*. Mr. Carker is a sinister figure, so the contrast is striking—perhaps suggesting that even something as unsettling as Carker can have",
+   "heard": "It sounds like you're drawing a comparison between the cheerful, inviting quality of Mr. Foster's landscapes and the character of Mr. Carcher from Dickens in the old Curiosity Shop. Mr. Carcher is a sinister figure, so the contrast is striking, perhaps suggesting that even something as unsettling as Carcher can have...",
+   "wer": 0.122
+  },
+  {
+   "file": "s3-c3-t0.wav",
+   "reply": "Thank you for your kind words. I'm here to help with any questions or topics you'd like to discuss.",
+   "heard": "Thank you for your kind words. I'm here to help with any questions or topics you'd like to discuss.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c3-t1.wav",
+   "reply": "Indeed, Mr. Quilter's manner is as engaging as his subject matter. His style adds depth to his work.",
+   "heard": "Indeed, Mr. Quilter's manner is as engaging as his subject matter. His style adds depth to his work.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c3-t2.wav",
+   "reply": "Yes, Christmas and roast beef are certainly on the horizon. It's a delightful time of year.",
+   "heard": "Yes, Christmas and roast beef are certainly on the horizon. It's a delightful time of year.",
+   "wer": 0.0
+  }
+ ],
+ "kernels/turns-8": [
+  {
+   "file": "s0-c0-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear messages that resonate with everyday people.",
+   "heard": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear messages that resonate with everyday people.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t1.wav",
+   "reply": "It sounds like Mr. Quilter is sharing some uplifting thoughts during a special time of year. Is he talking about a particular holiday or celebration?",
+   "heard": "It sounds like Mr. Quilter is sharing some uplifting thoughts during a special time of year. Is he talking about a particular holiday or celebration?",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t2.wav",
+   "reply": "That's an interesting observation about how food-related comparisons come so naturally to us. It makes sense since eating is such a fundamental human experience that we can easily relate to.",
+   "heard": "That's an interesting observation about how food-related comparisons come so naturally to us. It makes sense, since eating is such a fundamental human experience that we can easily relate to.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c1-t0.wav",
+   "reply": "That's a poetic way of saying someone might not find much that reminds them of their homeland. \"Rocky Ithaca\" refers to the island of Ithaca from Homer's Odyssey, which was Odysseus's homeland. So the phrase suggests that despite searching, one can't find much that feels familiar",
+   "heard": "That's a poetic way of saying someone might not find much that reminds them of their homeland. Rocky Ithaca refers to the island of Ithaca from Homer's Odyssey, which was Odysseus' homeland. So the phrase suggests that despite searching, one can't find much that feels familiar.",
+   "wer": 0.022
+  },
+  {
+   "file": "s0-c1-t1.wav",
+   "reply": "It sounds like you're quoting or paraphrasing a literary comparison. The sentence suggests that Mr. Birket Foster's landscapes have a cheerful, welcoming quality—much like the character Mr. Carker from Charles Dickens's *The Old Curiosity Shop*. Mr. Carker is a sinister figure, so the comparison is",
+   "heard": "It sounds like you're quoting or paraphrasing a literary comparison. The sentence suggests that Mr. Burkett foster's landscapes have a cheerful, welcoming quality. Much like the character Mr. Karker from Charles Dickens' The Old Curiosity Shop. Mr. Karker is a sinister figure, so the comparison is",
+   "wer": 0.087
+  },
+  {
+   "file": "s0-c2-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c2-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c2-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "heard": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c0-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilpe's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s1-c0-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c0-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "heard": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c1-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of charm.",
+   "heard": "That's a lovely way to put it. Mason's eetos really do capture the heart of American spirit. Gentle, nostalgic, and full of charm.",
+   "wer": 0.043
+  },
+  {
+   "file": "s1-c1-t1.wav",
+   "reply": "Sounds like a lively scene—someone giving a cheerful slap and then calling out \"Next man!\" like a barber or a Turkish bath attendant. It's got that old-timey, bustling energy!",
+   "heard": "Sounds like a lively scene. Someone giving a cheerful slap and then calling out, next man, like a barber or a Turkish bath attendant. It's got that old-timey bustling energy.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c1-t2.wav",
+   "reply": "That's a warm and fitting tribute. Quilter truly did capture the spirit of middle-class life with such charm and humor. His \"gospel\" is one of gentle satire and heartfelt affection—no wonder it's so well received!",
+   "heard": "That's a warm and fitting tribute. Quilter truly did capture the spirit of middle-class life with such charm and humor. His gospel is one of gentle satire and heartfelt affection. No wonder it's so well received.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? Many festive stories mention \"this festive season\" when talking about the holidays.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? Many festive stories mention this festive season when talking about the holidays.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t1.wav",
+   "reply": "Ah, I see what you mean! During festive times, people often think about food—like feasts and treats. So, it's natural to use eating-related comparisons when describing the season. It's a fun way to capture the joy and abundance of the holidays!",
+   "heard": "Ah, I see what you mean. During festive times, people often think about food, like feasts and treats. So, it's natural to use eating-related comparisons when describing the season. It's a fun way to capture the joy and abundance of the holidays.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t2.wav",
+   "reply": "Ah, that's a clever twist on the Homeric line! The original \"Ithaca\" is about homecoming, but here it's playful—suggesting that even in festive times, one might not find much of the \"rocky Ithaca\" (home) in the celebrations. Maybe it's a",
+   "heard": "Ah, that's a clever twist on the Homeric line. The original Ithaca is about homecoming, but here it's playful, suggesting that even in festive times, one might not find much of the rocky Ithaca home in the celebrations. Maybe it's a prais-",
+   "wer": 0.024
+  },
+  {
+   "file": "s2-c0-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c0-t1.wav",
+   "reply": "Ah, I see what you mean! During festive times, especially around Christmas, people often use food-related comparisons—like \"as full as a turkey\" or \"eating like a horse.\" It's a fun way to describe how much we enjoy the season's treats!",
+   "heard": "Ah, I see what you mean. During festive times, especially around Christmas, people often use food-related comparisons, like as full as a turkey or eating like a horse. It's a fun way to describe how much we enjoy the season's treats.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c0-t2.wav",
+   "reply": "Ah, that's a lovely literary reference! The line echoes the sentiment from Homer's *Odyssey*, where Odysseus longs for his rocky homeland, Ithaca. It suggests that despite the festive cheer, there's a deep yearning for home—perhaps a quiet, personal truth beneath the holiday joy",
+   "heard": "Ah, that's a lovely literary reference. The line echoes the sentiment from Homer's Odyssey, where Odysseus longs for his rocky homeland, Itaka. It suggests that despite the festive cheer, there's a deep yearning for home, perhaps a quiet, personal truth beneath the holiday joy.",
+   "wer": 0.023
+  },
+  {
+   "file": "s2-c1-t0.wav",
+   "reply": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Carker, well, he's got that same kind of... presence, I suppose. There's a certain... familiarity to both",
+   "heard": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Karker, well, he's got that same kind of... presence, I suppose. There's a certain familiarity to both.",
+   "wer": 0.023
+  },
+  {
+   "file": "s2-c1-t1.wav",
+   "reply": "You're right, it's quite clear that these criticisms are both insightful and carefully worded. The author seems to be making a point about the quality of the critiques without needing to spell it out.",
+   "heard": "At the rate, it's quite clear that these criticisms are both insightful and carefully worded. The author seems to be making a point about the quality of the critiques without needing to spell it out.",
+   "wer": 0.088
+  },
+  {
+   "file": "s2-c1-t2.wav",
+   "reply": "That's an interesting observation. It suggests that Mr. Quilp's manner is just as engaging as the content of what he says. There's something about his manner that makes him compelling, even if his words might be questionable.",
+   "heard": "That's an interesting observation. It suggests that Mr. Quilpe's manner is just as engaging as the content of what he says. There's something about his manner that makes him compelling, even if his words might be questionable.",
+   "wer": 0.027
+  },
+  {
+   "file": "s2-c2-t0.wav",
+   "reply": "Sounds like a festive time! Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "heard": "Sounds like a festive time. Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c2-t1.wav",
+   "reply": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederic Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "heard": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederick Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "wer": 0.029
+  },
+  {
+   "file": "s2-c2-t2.wav",
+   "reply": "That's a colorful way of putting it! The quote suggests that Mason's \"idylls\" are so quintessentially English they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "heard": "That's a colorful way of putting it. The quote suggests that Mason's idols are so quintessentially English, they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "wer": 0.027
+  },
+  {
+   "file": "s3-c0-t0.wav",
+   "reply": "Sounds like a festive time! Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "heard": "Sounds like a festive time. Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c0-t1.wav",
+   "reply": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederic Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "heard": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederick Layton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "wer": 0.057
+  },
+  {
+   "file": "s3-c0-t2.wav",
+   "reply": "That's a colorful way of putting it! The quote suggests that Mason's \"idylls\" are so quintessentially English they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "heard": "That's a colorful way of putting it. The quote suggests that Mason's idols are so quintessentially English, they feel as patriotic as a jingoistic poem. It's a bit of a critique implying they're overly nationalistic in tone.",
+   "wer": 0.027
+  },
+  {
+   "file": "s3-c1-t0.wav",
+   "reply": "That's a vivid image! The line paints a picture of someone being quite enthusiastic and maybe a bit rough with the \"cheerful slap on the back.\" The comparison to a shampooer in a Turkish bath adds a humorous, almost chaotic energy to the scene. It's likely from a story or play, emphasizing the",
+   "heard": "That's a vivid image. The line paints a picture of someone being quite enthusiastic and maybe a bit rough with the cheerful slap on the back. The comparison to a shampoo or in a Turkish bath adds a humorous, almost chaotic energy to the scene. It's likely from a story or play emphasizing the...",
+   "wer": 0.038
+  },
+  {
+   "file": "s3-c1-t1.wav",
+   "reply": "That's a nice way to put it! It sounds like Mr. Quilter is really connecting with and uplifting the middle class, and the \"gospel\" line suggests his message is both inspiring and important to them.",
+   "heard": "That's a nice way to put it. It sounds like Mr. Quilter is really connecting with and uplifting the middle class, and the gospel line suggests his message is both inspiring and important to them.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c1-t2.wav",
+   "reply": "It sounds like he's talking about a holiday or special time of year. The festive season could be Christmas, New Year's, or another celebration. He's probably sharing some thoughts or traditions about it.",
+   "heard": "It sounds like he's talking about a holiday or special time of year. The festive season could be Christmas, New Year's, or another celebration. He's probably be sharing some thoughts or traditions about it.",
+   "wer": 0.03
+  },
+  {
+   "file": "s3-c2-t0.wav",
+   "reply": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal, sensory experience. When we eat, we feel fullness, satisfaction, or even discomfort - all of which create vivid physical sensations that we can easily compare to other experiences. The feeling of being \"full as a tick\"",
+   "heard": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal sensory experience. When we eat, we feel fullness, satisfaction, or even discomfort, all of which create vivid physical sensations that we can easily compare to other experiences. The feeling of being full as a tick.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c2-t1.wav",
+   "reply": "Ah, that's a poetic line. It seems to reference Homer's Odyssey, where Ithaca is Odysseus's homeland. The phrase suggests someone is so far from home that they can't recognize it anymore. It's a metaphor for feeling alienated or disconnected from one's roots.",
+   "heard": "Ah, that's a poetic line. It seems to reference Homer's Odyssey, where Ithaca is Odysseus' homeland. The phrase suggests someone is so far from home that they can't recognize it anymore. It's a metaphor for feeling alienated or disconnected from one's roots.",
+   "wer": 0.024
+  },
+  {
+   "file": "s3-c2-t2.wav",
+   "reply": "That's an interesting comparison. It seems to suggest that both Mr. Burkitt Foster's landscapes and Mr. Carker share a certain quality—perhaps a subtle, knowing smile. The phrasing implies that the landscapes have a personified, almost mischievous charm, much like the character Mr. Carker from Dickens",
+   "heard": "That's an interesting comparison. It seems to suggest that both Mr. Birkett fosters landscapes and Mr. Carcher share a certain quality, perhaps a subtle, knowing smile. The phrasing implies that the landscapes have a personified, almost mischievous charm, much like the character Mr. Carcher from Dickens.",
+   "wer": 0.087
+  },
+  {
+   "file": "s4-c0-t0.wav",
+   "reply": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal, sensory experience. When we eat, we feel fullness, satisfaction, or even discomfort - all of which create vivid physical sensations that we can easily compare to other experiences. The feeling of being \"full as a tick\"",
+   "heard": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal sensory experience. When we eat, we feel fullness, satisfaction, or even discomfort, all of which create vivid physical sensations that we can easily compare to other experiences, the feeling of being full as a tip.",
+   "wer": 0.02
+  },
+  {
+   "file": "s4-c0-t1.wav",
+   "reply": "Ah, that's a poetic line. It seems to reference Homer's Odyssey, where Ithaca is Odysseus's homeland. The phrase suggests someone is so far from home that they can't recognize it anymore. It's a metaphor for feeling alienated or disconnected from one's roots.",
+   "heard": "Ah, that's a poetic line. It seems to reference Homer's Odyssey, where Ithaca is Odysseus' homeland. The phrase suggests someone is so far from home that they can't recognize it anymore. It's a metaphor for feeling alienated or disconnected from one's roots.",
+   "wer": 0.024
+  },
+  {
+   "file": "s4-c0-t2.wav",
+   "reply": "That's an interesting comparison. It seems to suggest that both Mr. Burkitt Foster's landscapes and Mr. Carker have a certain quality that evokes a smile. The phrasing is a bit unusual though - it might be referencing a literary work where these characters or artists are being compared for their ability to create a",
+   "heard": "That's an interesting comparison. It seems to suggest that both Mr. Burkett Foster's landscapes and Mr. Karker have a certain quality that evokes a smile. The phrasing is a bit unusual though. It might be referencing a literary work where these characters or artists are being compared for their ability to create a...",
+   "wer": 0.038
+  },
+  {
+   "file": "s4-c1-t0.wav",
+   "reply": "Thank you for your kind words. I'm here to help with any questions or topics you'd like to discuss.",
+   "heard": "Thank you for your kind words. I'm here to help with any questions or topics you'd like to discuss.",
+   "wer": 0.0
+  },
+  {
+   "file": "s4-c1-t1.wav",
+   "reply": "Indeed, Mr. Quilter's manner is as engaging as his subject matter. His style adds depth to his work.",
+   "heard": "Indeed, Mr. Quilter's manner is as engaging as his subject matter. His style adds depth to his work.",
+   "wer": 0.0
+  },
+  {
+   "file": "s4-c1-t2.wav",
+   "reply": "Yes, Christmas and roast beef are certainly on the horizon. It's a delightful time of year.",
+   "heard": "Yes, Christmas and roast beef are certainly on the horizon. It's a delightful time of year.",
+   "wer": 0.0
+  },
+  {
+   "file": "s4-c2-t0.wav",
+   "reply": "Oh, really? That's interesting. So, he's questioning if the artwork attributed to Sir Frederic Leighton is actually Greek in origin.",
+   "heard": "Oh really? That's interesting. So he's questioning if the artwork attributed to Sir Frederick Layton is actually Greek in origin.",
+   "wer": 0.1
+  },
+  {
+   "file": "s4-c2-t1.wav",
+   "reply": "That's a rather harsh critique. Mason's idylls are described as being as nationalistic as a jingoistic poem, implying they're overly patriotic or nationalistic in tone.",
+   "heard": "That's a rather harsh critique. Mason's idols are described as being as nationalistic as a jingoistic poem, implying they're overly patriotic or nationalistic in tone.",
+   "wer": 0.04
+  },
+  {
+   "file": "s4-c2-t2.wav",
+   "reply": "Sounds like a rather rough and impersonal way to handle sitters—slapping them on the back and then calling out \"next man\" like a busy barber or a Turkish bath attendant. Not exactly the most considerate approach to portrait painting.",
+   "heard": "Sounds like a rather rough and impersonal way to handle sitters. Slapping them on the back and then calling out, Next Man, like a busy barber or a Turkish bath attendant. Not exactly the most considerate approach to portrait painting.",
+   "wer": 0.0
+  },
+  {
+   "file": "s5-c0-t0.wav",
+   "reply": "Oh, really? That's interesting. Sir Frederic Leighton was actually a British painter, not Greek. Maybe the doubts are about whether his work truly captures Greek artistry? His paintings often depicted classical themes, so people might question how authentically he portrayed Greek culture.",
+   "heard": "Oh really? That's interesting. Sir Frederick Leighton was actually a British painter, not Greek. Maybe the doubts are about whether his work truly captures Greek artistry? His paintings often depicted classical themes, so people might question how authentically he portrayed Greek culture.",
+   "wer": 0.024
+  },
+  {
+   "file": "s5-c0-t1.wav",
+   "reply": "That's a sharp observation. Mason's idylls, while beautifully crafted, do lean heavily into British pastoral traditions—very much a product of their time and place. The term \"jingo\" here suggests they're as nationalistic and patriotic as those late 19th-century war songs. It's a critique",
+   "heard": "That's a sharp observation. Mason's idols, while beautifully crafted, do lean heavily into British pastoral traditions, very much a product of their time and place. The term jingo here suggests they're as nationalistic and patriotic as those late 19th century war songs. It's a critique.",
+   "wer": 0.022
+  },
+  {
+   "file": "s5-c1-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear someone championing that group.",
+   "heard": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear someone championing that group.",
+   "wer": 0.0
+  },
+  {
+   "file": "s5-c1-t1.wav",
+   "reply": "It sounds like Mr. Quilter is sharing some uplifting thoughts during the holiday season. He probably has some inspiring messages about community, generosity, or finding joy during this festive time of year.",
+   "heard": "It sounds like Mr. Quilter is sharing some uplifting thoughts during the holiday season. He probably has some inspiring messages about community, generosity, or finding joy during this festive time of year.",
+   "wer": 0.0
+  },
+  {
+   "file": "s5-c1-t2.wav",
+   "reply": "That's an interesting observation. Food-related metaphors are indeed very common in everyday language. They're often used to describe experiences that involve consumption, satisfaction, or even overindulgence.",
+   "heard": "That's an interesting observation. Food-related metaphors are indeed very common in everyday language. They're often used to describe experiences that involve consumption, satisfaction, or even overindulgence.",
+   "wer": 0.0
+  },
+  {
+   "file": "s5-c2-t0.wav",
+   "reply": "That's a poetic way of saying someone might not find much that reminds them of their homeland. \"Rocky Ithaca\" is a reference to Homer's Odyssey, where Ithaca was Odysseus's homeland. So, the phrase suggests that despite searching, one can't find much that feels familiar or",
+   "heard": "That's a poetic way of saying someone might not find much that reminds them of their homeland. Rocky Itaka is a reference to Homer's Odyssey, where Itaka was Odysseus' homeland. So the phrase suggests that despite searching, one can't find much that feels familiar or",
+   "wer": 0.067
+  },
+  {
+   "file": "s5-c2-t1.wav",
+   "reply": "It sounds like you're quoting a passage that compares the landscapes of Mr. Birket Foster to the character Mr. Carker. This likely comes from a literary analysis or a review, possibly referencing Charles Dickens' novel *The Old Curiosity Shop*. In the novel, Mr. Carker is a mysterious and sinister",
+   "heard": "It sounds like you're quoting a passage that compares the landscapes of Mr. Birkett Foster to the character Mr. Carcher. This likely comes from a literary analysis or a review, possibly referencing Charles Dickens' novel The Old Curiosity Shop. In the novel, Mr. Carcher is a mysterious and sinister...",
+   "wer": 0.061
+  },
+  {
+   "file": "s6-c0-t0.wav",
+   "reply": "That's a poetic way of saying someone has little in common with the person they're talking to. The line \"can discover in it but little of rocky Ithaca\" is from a poem by Constantine Cavafy, where \"rocky Ithaca\" symbolizes one's homeland or idealized place of",
+   "heard": "That's a poetic way of saying someone has little in common with the person they're talking to. The line can discover in it the little of Raki Ithaka is from a poem by Konstantin Kavifi, where Raki Ithaka symbolizes one's homeland or idealized place of",
+   "wer": 0.156
+  },
+  {
+   "file": "s6-c0-t1.wav",
+   "reply": "That's a rather odd comparison. Mr. Birket Foster was a 19th-century English landscape artist known for his detailed and atmospheric rural scenes. The idea that his landscapes \"smile\" at the viewer is a poetic personification. The reference to Mr. Carker is likely from Charles Dickens' novel",
+   "heard": "That's a rather odd comparison. Mr. Birketfoster was a 19th century English landscape artist known for his detailed and atmospheric rural scenes. The idea that his landscape smile at the viewer is a poetic personification. The reference to Mr. Karker is likely from Charles Deakin's novel.",
+   "wer": 0.106
+  },
+  {
+   "file": "s6-c1-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilpe's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s6-c1-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s6-c1-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "heard": "He's questioning whether Sir Frederick Leiden's work is truly Greek in style or origin.",
+   "wer": 0.071
+  },
+  {
+   "file": "s6-c2-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of charm.",
+   "heard": "That's a lovely way to put it. Mason's Idols really do capture the heart of American spirit, gentle, nostalgic, and full of charm.",
+   "wer": 0.043
+  },
+  {
+   "file": "s6-c2-t1.wav",
+   "reply": "Sounds like a lively scene—someone giving a cheerful slap and then calling out \"Next man!\" like a barber or a Turkish bath attendant. It's got that old-timey, bustling energy!",
+   "heard": "Sounds like a lively scene. Someone giving a cheerful slap and then calling out, next man, like a barber or a Turkish bath attendant. It's got that old-timey, bustling energy.",
+   "wer": 0.0
+  },
+  {
+   "file": "s6-c2-t2.wav",
+   "reply": "That's a warm and fitting tribute. Quilter truly did capture the spirit of middle-class life with such charm and humor. His \"gospel\" is one of gentle satire and heartfelt affection—no wonder it's so well received!",
+   "heard": "That's a warm and fitting tribute. Quilter truly did capture the spirit of middle-class life with such charm and humor. His gospel is one of gentle satire and heartfelt affection. No wonder it's so well received.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c0-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of charm.",
+   "heard": "That's a lovely way to put it. Mason's idols really do capture the heart of American spirit. Gentle, nostalgic, and full of charm.",
+   "wer": 0.043
+  },
+  {
+   "file": "s7-c0-t1.wav",
+   "reply": "Sounds like a lively scene—someone giving a cheerful slap and then calling out \"Next man!\" like a Turkish bath attendant. Very vivid imagery!",
+   "heard": "Sounds like a lovely scene, someone giving a cheerful slap and then calling out next man like a Turkish bath attendant, very vivid imagery.",
+   "wer": 0.042
+  },
+  {
+   "file": "s7-c0-t2.wav",
+   "reply": "That's a warm and appreciative sentiment. Quilter clearly speaks to the everyday lives of middle-class Americans, and his message must resonate with many.",
+   "heard": "Dad's a warm and appreciative sentiment. Quilter clearly speaks to the everyday lives of middle-class Americans, and his message must resonate with many.",
+   "wer": 0.042
+  },
+  {
+   "file": "s7-c1-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? Many festive stories mention \"this festive season of the year\" around the holidays.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? Many festive stories mention this festive season of the year around the holidays.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c1-t1.wav",
+   "reply": "That's an interesting observation! Food-related similes do tend to come to mind quickly—maybe because eating is such a universal, sensory experience. We often compare things to eating or digestion, like \"as hungry as a bear\" or \"feeling bloated with stress.\" It makes sense that these everyday experiences shape our",
+   "heard": "That's an interesting observation. Food-related similes do tend to come to mind quickly. Maybe because eating is such a universal, sensory experience. We often compare things to eating or digestion, like as hungry as a bear or feeling bloated with stress. It makes sense that these everyday experiences shape our",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c1-t2.wav",
+   "reply": "Ah, that line really stands out! It's from *The Odyssey*, right? The speaker is lamenting how their current situation feels nothing like the rocky island of Ithaca—their beloved home. It's a powerful metaphor for feeling lost or disconnected from one's roots.",
+   "heard": "Ah, that line really stands out. It's from the Odyssey, right? The speaker is lamenting how their current situation feels nothing like the rocky island of Ithaca, their beloved home. It's a powerful metaphor for feeling lost or disconnected from one's roots.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c2-t0.wav",
+   "reply": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Carker, well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of",
+   "heard": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Karker, well, he's got that same kind of... presence, I suppose? There's a certain warmth to both of-",
+   "wer": 0.023
+  },
+  {
+   "file": "s7-c2-t1.wav",
+   "reply": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "heard": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c2-t2.wav",
+   "reply": "No, Mr. Quilp's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "heard": "No, Mr. Quilp's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "wer": 0.0
+  }
+ ],
+ "kernels-repeat/turns-8": [
+  {
+   "file": "s0-c0-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear messages that resonate with everyday people.",
+   "heard": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear messages that resonate with everyday people.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t1.wav",
+   "reply": "It sounds like Mr. Quilter is sharing some uplifting thoughts during a special time of year. Is he talking about a particular holiday or celebration?",
+   "heard": "It sounds like Mr. Quilter is sharing some uplifting thoughts during a special time of year. Is he talking about a particular holiday or celebration?",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c0-t2.wav",
+   "reply": "That's an interesting observation. Mr. Quilter seems to be making a point about how our minds naturally gravitate toward food-related comparisons, especially during festive times. It's a very human way of thinking, isn't it?",
+   "heard": "That's an interesting observation. Mr. Quilter seems to be making a point about how our minds naturally gravitate toward food-related comparisons, especially during festive times. It's a very human way of thinking, isn't it?",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c1-t0.wav",
+   "reply": "That's a poetic way of saying someone might not find much that reminds them of their homeland. \"Rocky Ithaca\" refers to the island of Ithaca from Homer's Odyssey, which was Odysseus's homeland. So the phrase suggests that despite searching, one can't find much that feels familiar",
+   "heard": "That's a poetic way of saying someone might not find much that reminds them of their homeland. Rocky Ithaca refers to the island of Ithaca from Homer's Odyssey, which was Odysseus' homeland. So the phrase suggests that despite searching, one can't find much that feels familiar.",
+   "wer": 0.022
+  },
+  {
+   "file": "s0-c1-t1.wav",
+   "reply": "It sounds like you're quoting or paraphrasing a literary comparison. The sentence suggests that Mr. Birket Foster's landscapes evoke a similar sense of gentle, almost human-like expression as Mr. Carker—likely a character from Charles Dickens's *The Old Curiosity Shop*. The \"smile\" personifies the",
+   "heard": "It sounds like you're quoting or paraphrasing a literary comparison. The sentence suggests that Mr. Burkett Foster's landscapes evoke a similar sense of gentle, almost human-like expression as Mr. Carquer, likely a character from Charles Dickens's The Old Curiosity Shop. The smile personifies the...",
+   "wer": 0.044
+  },
+  {
+   "file": "s0-c2-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it, Mr. Quilpe's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s0-c2-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s0-c2-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or inspiration.",
+   "heard": "He's questioning whether Sir Frederick Layton's work is truly Greek in style or inspiration.",
+   "wer": 0.071
+  },
+  {
+   "file": "s1-c0-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilpe's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s1-c0-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c0-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or inspiration.",
+   "heard": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or inspiration.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c1-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of quiet charm.",
+   "heard": "That's a lovely way to put it. Mason's idols really do capture the heart of American spirit. Gentle, nostalgic, and full of quiet charm.",
+   "wer": 0.042
+  },
+  {
+   "file": "s1-c1-t1.wav",
+   "reply": "That's a vivid image—like a barber or a barber's assistant, all business and cheer. \"Next man!\" really drives home the brisk, no-nonsense routine.",
+   "heard": "That's a vivid image, like a barber or a barber's assistant, all business and cheer. Next man really drives home the brisk, no-nonsense routine.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c1-t2.wav",
+   "reply": "That's a warm and fitting tribute. Quilter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "heard": "That's a warm and fitting tribute. Quilter truly does celebrate the everyday lives of ordinary people with such grace and humor.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t1.wav",
+   "reply": "Ah, I see what you mean! During festive times, especially around Christmas, people often use food-related comparisons—like \"as full as a turkey\" or \"eating like a horse.\" It's a fun way to describe how much we enjoy the season's treats!",
+   "heard": "Ah, I see what you mean. During festive times, especially around Christmas, people often use food-related comparisons, like as full as a turkey or eating like a horse. It's a fun way to describe how much we enjoy the season's treats.",
+   "wer": 0.0
+  },
+  {
+   "file": "s1-c2-t2.wav",
+   "reply": "Ah, that's a lovely literary reference! The line echoes the sentiment from Homer's *Odyssey*, where Odysseus longs for his rocky homeland, Ithaca. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home or a simpler, more familiar",
+   "heard": "Ah, that's a lovely literary reference. The line echoes a sentiment from Homer's Odyssey, where Odysseus longs for his rocky homeland, Ittega. It suggests that even in a festive, joyful setting, one might still feel a deep yearning for home, or a simpler, more familiar.",
+   "wer": 0.044
+  },
+  {
+   "file": "s2-c0-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such warm, nostalgic stories. What's the context you're thinking about?",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such warm, nostalgic stories. What's the context you're thinking about?",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c0-t1.wav",
+   "reply": "Ah, I see what you mean! During the holidays, food is such a big part of the celebration. It's no wonder that eating and its effects—like feeling full or happy after a good meal—come to mind so easily. It's a common theme in festive stories, right?",
+   "heard": "Ah, I see what you mean. During the holidays, food is such a big part of the celebration. It's no wonder that eating and its effects, like feeling full or happy after a good meal, come to mind so easily. It's a common theme in festive stories, right?",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c0-t2.wav",
+   "reply": "Ah, that's a lovely reference to Homer's *Odyssey*! \"Ithaca\" symbolizes home or a cherished place. So, the speaker is saying they can't find much of that sense of home or comfort in the current festive season. It's a poetic way of expressing that the holiday joy doesn",
+   "heard": "Ah, that's a lovely reference to Homer's Odyssey. It the kuh symbolizes home, or a cherished place. So the speaker is saying they can't find much of that sense of home or comfort in the current festive season. It's a poetic way of expressing that the holiday joy does...",
+   "wer": 0.085
+  },
+  {
+   "file": "s2-c1-t0.wav",
+   "reply": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Carker, well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of",
+   "heard": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Karker... well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of...",
+   "wer": 0.023
+  },
+  {
+   "file": "s2-c1-t1.wav",
+   "reply": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "heard": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c1-t2.wav",
+   "reply": "No, Mr. Quilp's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "heard": "Now Mr. Kelp's manner is just as interesting as his manner. In fact, it's probably what makes him so memorable.",
+   "wer": 0.15
+  },
+  {
+   "file": "s2-c2-t0.wav",
+   "reply": "Sounds like a festive time! Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "heard": "Sounds like a festive time. Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "wer": 0.0
+  },
+  {
+   "file": "s2-c2-t1.wav",
+   "reply": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederic Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "heard": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederick Layton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "wer": 0.057
+  },
+  {
+   "file": "s2-c2-t2.wav",
+   "reply": "That's a colorful way of putting it! The quote suggests that Mason's \"idylls\" are so quintessentially American that they feel as patriotic as a jingoistic poem. It's a critique of how nationalistic or overly sentimental the works might be.",
+   "heard": "That's a colorful way of putting it. The quote suggests that, Mason's idols are so quintessentially American that they feel as patriotic as a jingoistic poem. It's a critique of how nationalistic or overly sentimental the works might be.",
+   "wer": 0.026
+  },
+  {
+   "file": "s3-c0-t0.wav",
+   "reply": "Sounds like a festive time! Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "heard": "Sounds like a festive time. Are you planning a Christmas dinner with roast beef? That's a classic holiday meal.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c0-t1.wav",
+   "reply": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederic Leighton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "heard": "That's an interesting point. There's been some debate about the authenticity of certain works attributed to Sir Frederick Layton. Some art historians question whether they're truly Greek in style or more influenced by other traditions.",
+   "wer": 0.057
+  },
+  {
+   "file": "s3-c0-t2.wav",
+   "reply": "That's a colorful way of putting it! The quote suggests that Mason's \"idylls\" are so quintessentially English they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "heard": "That's a colorful way of putting it. The quote suggests that Mason's idols are so quintessentially English, they feel as patriotic as a jingoistic poem. It's a bit of a critique, implying they're overly nationalistic in tone.",
+   "wer": 0.027
+  },
+  {
+   "file": "s3-c1-t0.wav",
+   "reply": "That's a vivid image! The line paints a picture of someone being quite enthusiastic and maybe a bit rough with their greeting. The comparison to a shampooer in a Turkish bath really emphasizes the energetic, almost forceful nature of the slap. It's a memorable way to describe someone being ushered along.",
+   "heard": "That's a vivid image. The line paints a picture of someone being quite enthusiastic and maybe a bit rough with their greeting. The comparison to a shampooer in a Turkish bath really emphasizes the energetic, almost forceful nature of the slap. It's a memorable way to describe someone being ushered along.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c1-t1.wav",
+   "reply": "That's a nice way to put it! It suggests Mr. Quilter is really connecting with and bringing his message to the middle class. The word \"gospel\" adds a bit of humor, implying his message is so important and uplifting to them.",
+   "heard": "That's a nice way to put it. It suggests Mr. Quilter is really connecting with and bringing his message to the middle class. The word gospel adds a bit of humor, implying his message is so important and uplifting to them.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c1-t2.wav",
+   "reply": "It sounds like he's talking about Christmas or another holiday. The festive season is such a special time of year, full of joy and celebration.",
+   "heard": "It sounds like he's talking about Christmas or another holiday. The festive season is such a special time of year, full of joy and celebration.",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c2-t0.wav",
+   "reply": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal, sensory experience. When we're hungry or full, we often use food metaphors to describe other feelings - like \"feeling stuffed\" or \"starving.\" The physical sensations of eating create such vivid experiences that it's",
+   "heard": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal, sensory experience. When we're hungry or full, we often use food metaphors to describe other feelings, like feeling stuffed or starving. The physical sensations of eating create such vivid experiences that it's",
+   "wer": 0.0
+  },
+  {
+   "file": "s3-c2-t1.wav",
+   "reply": "That's a poetic way of saying one can find little of the true, authentic Ithaca in something that's not the real thing. It suggests that despite appearances, the essence of what's being described is missing.",
+   "heard": "That's a poetic way of saying one can find little of the true authentic Ithaka in something that's not the real thing. It suggests that despite appearances, the essence of what's being described is missing.",
+   "wer": 0.029
+  },
+  {
+   "file": "s3-c2-t2.wav",
+   "reply": "It seems like your sentence is incomplete. You're comparing Mr. Birket Foster's landscapes to Mr. Carker's in some way, but the comparison is cut off. Could you provide more context or clarify what you'd like to say about Mr. Carker?",
+   "heard": "It seems like your sentence is incomplete. You're comparing Mr. Birkett Foster's landscapes to Mr. Carquers in some way, but the comparison is cut off. Could you provide more context or clarify what you'd like to say about Mr. Carquers?",
+   "wer": 0.075
+  },
+  {
+   "file": "s4-c0-t0.wav",
+   "reply": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal experience. When we eat, we have immediate sensory feedback - taste, texture, temperature - that our brains can easily compare to other experiences. The physical sensations of eating, like the warmth of food or the texture of different foods",
+   "heard": "That's an interesting observation. Food-related similes are indeed common because eating is such a universal experience. When we eat, we have immediate sensory feedback, taste, texture, temperature that our brains can easily compare to other experiences. The physical sensations of eating, like the warmth of food or the texture of different foods.",
+   "wer": 0.0
+  },
+  {
+   "file": "s4-c0-t1.wav",
+   "reply": "That's a poetic way of saying someone might not find much of their homeland or familiar comforts in a new place. The reference to \"rocky Ithaca\" suggests a longing for home, like Odysseus's journey.",
+   "heard": "Thought's a poetic way of saying someone might not find bunch of their homeland or familiar comforts in a new place. The reference to Rocky Itica suggests a longing for home like Odysseus's journey.",
+   "wer": 0.088
+  },
+  {
+   "file": "s4-c0-t2.wav",
+   "reply": "That's an interesting comparison. It suggests that both Foster's landscapes and Mr. Carker have a certain mysterious, perhaps unsettling quality that draws you in. The word \"smile\" implies a subtle, perhaps enigmatic expression in the landscapes that's similar to Carker's character.",
+   "heard": "That's an interesting comparison. It suggests that both Foster's landscapes and Mr. Carcher have a certain mysterious, perhaps unsettling quality, that draws you in. The word smile implies a subtle, perhaps enigmatic expression in the landscapes that's similar to Carcher's character.",
+   "wer": 0.049
+  },
+  {
+   "file": "s4-c1-t0.wav",
+   "reply": "Thank you for your kind words. I'm here to help with any questions or topics you'd like to discuss.",
+   "heard": "Thank you for your kind words. I'm here to help with any questions or topics you'd like to discuss.",
+   "wer": 0.0
+  },
+  {
+   "file": "s4-c1-t1.wav",
+   "reply": "Indeed, Mr. Quilter's manner is as engaging as his subject matter. His style adds depth to his work.",
+   "heard": "Nanning, in date, Mr. Quilter's manner is as engaging as his subject matter. His style adds depth to his work.",
+   "wer": 0.167
+  },
+  {
+   "file": "s4-c1-t2.wav",
+   "reply": "Yes, Christmas and roast beef are certainly on the horizon. It's a delightful time of year.",
+   "heard": "Yes, Christmas and roast beef are certainly on the horizon. It's a delightful time of year.",
+   "wer": 0.0
+  },
+  {
+   "file": "s4-c2-t0.wav",
+   "reply": "Oh, really? That's interesting. So, he's questioning if the artwork attributed to Sir Frederic Leighton is actually Greek in origin.",
+   "heard": "Oh really? That's interesting. So he's questioning if the artwork attributed to Sir Frederick Layton is actually Greek in origin.",
+   "wer": 0.1
+  },
+  {
+   "file": "s4-c2-t1.wav",
+   "reply": "That's a rather harsh critique. Mason's idylls are described as being as nationalistic as a jingoistic poem, implying they're overly patriotic or nationalistic in tone.",
+   "heard": "That's a rather harsh critique. Mason's idols are described as being as nationalistic as a jingoistic poem, implying they're overly patriotic or nationalistic in tone.",
+   "wer": 0.04
+  },
+  {
+   "file": "s4-c2-t2.wav",
+   "reply": "Sounds like a rather rough and impersonal way to handle sitters—like a busy barber or a Turkish bath attendant just moving on to the next person.",
+   "heard": "Sounds like a rather rough and impersonal way to handle sitters, like a busy barber or a Turkish bath attendant just moving on to the next person.",
+   "wer": 0.0
+  },
+  {
+   "file": "s5-c0-t0.wav",
+   "reply": "Oh, really? That's interesting. Sir Frederic Leighton was actually a British painter, not Greek. Maybe the doubts are about the authenticity of some artwork being attributed to him? Or perhaps it's a mix-up with another artist?",
+   "heard": "Oh really? That's interesting. Sir Frederick Lincoln was actually a British painter, not Greek. Maybe the doubts are about the authenticity of some artwork being attributed to him, or perhaps it's a mix-up with another artist.",
+   "wer": 0.054
+  },
+  {
+   "file": "s5-c0-t1.wav",
+   "reply": "Ah, so Mason's idylls are as national as a jingo poem? That's quite a contrast—idylls usually paint idealized rural scenes, while jingo poetry is all about patriotic fervor. Maybe Mason's work has a surprisingly nationalistic tone? Or perhaps the critic is poking fun at how",
+   "heard": "Ah, so Mason's ideals are as national as a jingle poem? That's quite a contrast. Idols usually paint idealized rural scenes, while jingle poetry is all about patriotic fervor. Maybe Mason's work has a surprisingly nationalistic tone, or perhaps the critic is poking fun at how-",
+   "wer": 0.087
+  },
+  {
+   "file": "s5-c1-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear messages that resonate with everyday people.",
+   "heard": "That's a nice way to put it. Mr. Quilter seems to be someone who really connects with and uplifts the middle class. It's always refreshing to hear messages that resonate with everyday people.",
+   "wer": 0.0
+  },
+  {
+   "file": "s5-c1-t1.wav",
+   "reply": "It sounds like Mr. Quilter is sharing some uplifting thoughts during a special time of year. Is he talking about a particular holiday or celebration?",
+   "heard": "That sounds like Mr. Quilter is sharing some uplifting thoughts during a special time of year. Is he talking about a particular holiday or celebration?",
+   "wer": 0.04
+  },
+  {
+   "file": "s5-c1-t2.wav",
+   "reply": "That's an interesting observation. Mr. Quilter seems to be making a point about how food-related comparisons come naturally to people, especially during festive times. It's a clever way to connect with everyday experiences.",
+   "heard": "That's an interesting observation. Mr. Quilter seems to be making a point about how food-related comparisons come naturally to people, especially during festive times. It's a clever way to connect with everyday experiences.",
+   "wer": 0.0
+  },
+  {
+   "file": "s5-c2-t0.wav",
+   "reply": "That's a poetic way of saying someone might not find much that reminds them of their homeland. \"Rocky Ithaca\" refers to the island of Ithaca from Homer's Odyssey, which was Odysseus's homeland. So the phrase suggests that despite searching, one can't find much that feels familiar",
+   "heard": "That's a poetic way of saying someone might not find much that reminds them of their homeland. Rocky Ithaca refers to the island of Ithaca from Homer's Odyssey, which was Odysseus' homeland. So the phrase suggests that despite searching, one can't find much that feels familiar.",
+   "wer": 0.022
+  },
+  {
+   "file": "s5-c2-t1.wav",
+   "reply": "It sounds like you're quoting a passage that compares the landscapes of Mr. Birket Foster to the character Mr. Carker. This is likely from Charles Dickens's novel *The Old Curiosity Shop*. In the book, Mr. Carker is a mysterious and sinister character, and the comparison suggests that Foster's",
+   "heard": "It sounds like you're quoting a passage that compares the landscapes of Mr. Birkett foster to the character Mr. Carcher. This is likely from Charles Dickens' novel The Old Curiosity Shop. In the book, Mr. Carcher is a mysterious and sinister character, and the comparison suggests that fosters...",
+   "wer": 0.104
+  },
+  {
+   "file": "s6-c0-t0.wav",
+   "reply": "That's a poetic way of saying someone has little in common with the person they're talking to. The line \"can discover in it but little of rocky Ithaca\" is from a poem by Constantine Cavafy, where \"rocky Ithaca\" symbolizes one's homeland or idealized place of",
+   "heard": "That's a poetic way of saying someone has little in common with the person they're talking to. The line can discover in it, but little of Raki Ithaka is from a poem by Konstantin Kavafy, where Raki Ithaka symbolizes one's homeland or idealized place of...",
+   "wer": 0.133
+  },
+  {
+   "file": "s6-c0-t1.wav",
+   "reply": "That's a rather odd comparison. Mr. Birket Foster was a 19th-century English landscape artist known for his detailed and atmospheric rural scenes. The idea that his landscapes \"smile\" at the viewer is a poetic personification. The reference to Mr. Carker is likely from Charles Dickens' novel",
+   "heard": "That's a rather odd comparison. Mr. Burkett Foster was a 19th century English landscape artist known for his detailed and atmospheric rural scenes. The idea that his landscape smile at the viewer is a poetic personification. The reference to Mr. Karker is likely from Charles Dickens' novel.",
+   "wer": 0.064
+  },
+  {
+   "file": "s6-c1-t0.wav",
+   "reply": "That's a nice way to put it. Mr. Quilp's manner is just as engaging as the content of what he says.",
+   "heard": "That's a nice way to put it. Mr. Quilb's manner is just as engaging as the content of what he says.",
+   "wer": 0.048
+  },
+  {
+   "file": "s6-c1-t1.wav",
+   "reply": "It sounds like a festive time is approaching! Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "heard": "It sounds like a festive time is approaching. Christmas and roast beef definitely make for a cozy holiday atmosphere.",
+   "wer": 0.0
+  },
+  {
+   "file": "s6-c1-t2.wav",
+   "reply": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "heard": "He's questioning whether Sir Frederick Leighton's work is truly Greek in style or origin.",
+   "wer": 0.0
+  },
+  {
+   "file": "s6-c2-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of charm. They're like a warm, familiar tune that everyone can hum along to.",
+   "heard": "That's a lovely way to put it. Mason's idols really do capture the heart of American spirit. Gentle, nostalgic, and full of charm. They're like a warm, familiar tune that everyone can hum along to.",
+   "wer": 0.029
+  },
+  {
+   "file": "s6-c2-t1.wav",
+   "reply": "That's a vivid image—like a scene from a classic American dime novel! The \"cheerful slap\" and the \"shampooer\" line really bring out the folksy, slightly exaggerated charm of the character. It's all about that old-timey, larger-than-life persona.",
+   "heard": "That's a vivid image, like a scene from a classic American dine novel. The cheerful slap and the shampoo-er line really bring out the folksy, slightly exaggerated charm of the character. It's all about that old-timey, larger-than-life persona.",
+   "wer": 0.073
+  },
+  {
+   "file": "s6-c2-t2.wav",
+   "reply": "That's a clever play on words—calling Mr. Quilter the \"apostle\" of the middle classes really gives him a folksy, almost saintly status. It's a warm, humorous way of saying he truly understands and speaks to the everyday American.",
+   "heard": "That's a clever play on words. Calling Mr. Quilter the Apostle of the middle classes really gives him a folksy, almost saintly status. It's a warm, humorous way of saying he truly understands and speaks to the everyday American.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c0-t0.wav",
+   "reply": "That's a lovely way to put it! Mason's \"idylls\" really do capture the heart of American spirit—gentle, nostalgic, and full of charm.",
+   "heard": "That's a lovely way to put it. Mason's Aydos really do capture the heart of American spirit. Gentle, nostalgic, and full of charm.",
+   "wer": 0.043
+  },
+  {
+   "file": "s7-c0-t1.wav",
+   "reply": "Sounds like a lively scene—someone giving a cheerful slap and then calling out \"Next man!\" like a Turkish bath attendant. Very vivid imagery!",
+   "heard": "Sounds like a lively scene, someone giving a cheerful slop and then calling out. Next man, like a Turkish bath attendant. Very vivid imagery.",
+   "wer": 0.042
+  },
+  {
+   "file": "s7-c0-t2.wav",
+   "reply": "That's a warm and appreciative sentiment. Quilter clearly speaks to the everyday lives of middle-class Americans, and his message must resonate with many.",
+   "heard": "That's a warm and appreciative sentiment. Quilter clearly speaks to the everyday lives of middle-class Americans, and his message must resonate with many.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c1-t0.wav",
+   "reply": "Oh, I see what you're getting at! It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "heard": "Oh, I see what you're getting at. It sounds like you're quoting from a story or a book. Is this from a Christmas tale? The festive season often brings out such wonderful stories.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c1-t1.wav",
+   "reply": "Ah, I see what you mean! During festive times, especially around Christmas, people often use food-related comparisons—like \"as full as a turkey\" or \"eating like a horse.\" It's a fun way to describe how much we enjoy the season's treats!",
+   "heard": "Ah, I see what you mean. During festive times, especially around Christmas, Petipol often use food-related comparisons, like as full as a turkey or eating like a horse. It's a fun way to describe how much we enjoy the season's treats.",
+   "wer": 0.024
+  },
+  {
+   "file": "s7-c1-t2.wav",
+   "reply": "Ah, that's a lovely literary reference! The line echoes the sentiment from Homer's *Odyssey*, where Odysseus longs for his rocky homeland, Ithaca. It suggests that despite the festive cheer, there's a deep yearning for home—perhaps a quiet, bittersweet note beneath the",
+   "heard": "Ah, that's a lovely literary reference. The line echoes the sentiment from Homer's Odyssey, where Odysseus longs for his rocky homeland, Ethica. It suggests that despite the festive cheer, there's a deep yearning for home, perhaps a quiet, bitter sweet note beneath the",
+   "wer": 0.071
+  },
+  {
+   "file": "s7-c2-t0.wav",
+   "reply": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality, don't they? It's like they're greeting you with a smile. And Mr. Carker, well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of",
+   "heard": "Oh, I see what you mean. Mr. Foster's landscapes have this cheerful, inviting quality. Don't they? It's like they're greeting you with a smile. And Mr. Karker... well, he's got that same kind of... presence, I suppose. There's a certain warmth to both of...",
+   "wer": 0.023
+  },
+  {
+   "file": "s7-c2-t1.wav",
+   "reply": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "heard": "You're right, it's quite unnecessary to point out how luminous and delicate these criticisms are. They speak for themselves, really.",
+   "wer": 0.0
+  },
+  {
+   "file": "s7-c2-t2.wav",
+   "reply": "No, Mr. Quilp's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "heard": "No, Mr. Quilb's manner is just as interesting as his matter. In fact, it's probably what makes him so memorable.",
+   "wer": 0.05
+  }
+ ],
  "sglang-omni/turns-1": [
   {
    "file": "s0-c0-t0.wav",

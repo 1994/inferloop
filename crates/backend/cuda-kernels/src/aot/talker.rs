@@ -22,6 +22,12 @@ const BLOCK_THREADS: u32 = 256;
 const WARP_BLOCK_THREADS: u32 = 128;
 /// Warps per cooperative block.
 const WARPS_PER_BLOCK: usize = 4;
+/// Widest sampled vocabulary: 16 logits for each of the block's threads.
+const MAX_SAMPLE_VOCAB: usize = 4096;
+/// Most experts the routing kernel ranks per row.
+const MAX_ROUTE_EXPERTS: usize = 512;
+/// Most experts routed per row: each lane of a warp writes one.
+const MAX_ROUTE_ACTIVE: usize = 32;
 
 /// Entry points expected inside `talker-ops.fatbin`.
 #[cfg(fatbin_kernels)]
@@ -102,6 +108,25 @@ fn to_u32(v: usize) -> Result<u32> {
 
 fn grid(work: usize, per_block: usize) -> Result<u32> {
     to_u32(work.div_ceil(per_block).max(1))
+}
+
+fn check_sample_vocab(vocab: usize) -> Result<()> {
+    if vocab > MAX_SAMPLE_VOCAB {
+        return Err(Error::unsupported(format!(
+            "codec sampling supports at most {MAX_SAMPLE_VOCAB} logits per row, got {vocab}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_route_shape(experts: usize, active: usize) -> Result<()> {
+    if experts > MAX_ROUTE_EXPERTS || active > MAX_ROUTE_ACTIVE {
+        return Err(Error::unsupported(format!(
+            "expert routing supports at most {MAX_ROUTE_ACTIVE} of {MAX_ROUTE_EXPERTS} experts, \
+             got {active} of {experts}"
+        )));
+    }
+    Ok(())
 }
 
 /// Geometry and rotary parameters for `talker_qk_norm_rope_store_kv_bf16`.
@@ -359,7 +384,7 @@ impl TalkerLaunchers {
     /// Softmax + deterministic top-k `MoE` routing.
     ///
     /// # Errors
-    /// Returns an error if extent conversion or kernel launch fails.
+    /// Returns an error if the kernel cannot rank that many experts, or extent conversion or kernel launch fails.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn moe_route_topk(
         &self,
@@ -372,11 +397,12 @@ impl TalkerLaunchers {
         active: usize,
         normalize: bool,
     ) -> Result<()> {
+        check_route_shape(experts, active)?;
         let f = func(self.ordinal, "talker_moe_route_topk_f32")?;
         LaunchSpec::grid_1d(
             f,
-            grid(rows, BLOCK_THREADS as usize)?,
-            BLOCK_THREADS,
+            grid(rows, WARPS_PER_BLOCK)?,
+            WARP_BLOCK_THREADS,
             vec![
                 Argument::buffer(logits),
                 Argument::buffer(top_ids),
@@ -617,7 +643,7 @@ impl TalkerLaunchers {
     /// Device-side deterministic sampling seeded by `(request_id_base + b, frame_idx, group_idx)`.
     ///
     /// # Errors
-    /// Returns an error if extent conversion or kernel launch fails.
+    /// Returns an error if the vocabulary is wider than the kernel ranks, or extent conversion or kernel launch fails.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn sample_code(
         &self,
@@ -629,6 +655,7 @@ impl TalkerLaunchers {
         history_len: usize,
         p: SampleParams,
     ) -> Result<()> {
+        check_sample_vocab(p.vocab)?;
         let f = func(self.ordinal, "talker_sample_code_f32")?;
         let (req_lo, req_hi) = split_u64(p.request_id_base);
         let (frame_lo, frame_hi) = split_u64(p.frame_idx);
@@ -637,7 +664,7 @@ impl TalkerLaunchers {
         LaunchSpec::grid_1d(
             f,
             to_u32(p.batch.max(1))?,
-            1,
+            BLOCK_THREADS,
             vec![
                 Argument::buffer(logits),
                 Argument::buffer(out_ids),
@@ -849,7 +876,7 @@ impl TalkerLaunchers {
     /// Slot-indexed deterministic device sampling reading metadata from device buffers.
     ///
     /// # Errors
-    /// Returns an error if extent conversion or kernel launch fails.
+    /// Returns an error if the vocabulary is wider than the kernel ranks, or extent conversion or kernel launch fails.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn sample_code_slots(
         &self,
@@ -865,13 +892,14 @@ impl TalkerLaunchers {
         frame_hi: Buffer<'_, u32>,
         p: SlotSampleParams,
     ) -> Result<()> {
+        check_sample_vocab(p.vocab)?;
         let f = func(self.ordinal, "talker_sample_code_slots_f32")?;
         let group_u32 =
             u32::try_from(p.group_idx).map_err(|_| Error::invalid("group_idx exceeds u32"))?;
         LaunchSpec::grid_1d(
             f,
             to_u32(p.batch.max(1))?,
-            1,
+            BLOCK_THREADS,
             vec![
                 Argument::buffer(logits),
                 Argument::buffer(out_ids),

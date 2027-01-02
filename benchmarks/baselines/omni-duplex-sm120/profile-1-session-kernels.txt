@@ -1,0 +1,37 @@
+kernels 307072 busy ms 1071
+stream,graph (46, 2) 858.3 ms 276134
+stream,graph (152, 308) 149.4 ms 22444
+stream,graph (42, None) 24.8 ms 5592
+stream,graph (225, 527) 19.3 ms 1159
+stream,graph (40, None) 9.4 ms 986
+stream,graph (154, 314) 6.7 ms 93
+   274.3 ms    2020 x  135.79 us (46, 2, 'talker_gqa_attn_slots_f32')
+   118.8 ms   24846 x    4.78 us (46, 2, 'nvjet_sm120_tss_mma_192x8x64_3_17...')
+    72.6 ms   16160 x    4.50 us (46, 2, 'nvjet_sm120_tss_mma_128x8x64_5_18...')
+    67.9 ms   26260 x    2.58 us (46, 2, 'kernel')
+    63.8 ms    7575 x    8.43 us (46, 2, 'talker_gqa_attn_f32')
+    56.8 ms   20806 x    2.73 us (46, 2, 'vocoder_rmsnorm_bf16')
+    40.1 ms   72821 x    0.55 us (46, 2, 'vocoder_f32_to_bf16')
+    39.8 ms   43026 x    0.92 us (46, 2, 'splitKreduce_kernel')
+    25.9 ms    1616 x   16.03 us (46, 2, 'talker_sample_code_slots_f32')
+    25.7 ms    1488 x   17.30 us (152, 308, 'expert_down_combine_nvfp4')
+    23.0 ms    1488 x   15.46 us (152, 308, 'dense_gemv_bf16_s1')
+    21.8 ms    1488 x   14.62 us (152, 308, 'expert_swiglu_nvfp4')
+    20.9 ms    1488 x   14.02 us (152, 308, 'attn_stacked_verify_d128_bf16__19...')
+    19.9 ms    1488 x   13.36 us (152, 308, 'dense_gemv_bf16_block_s1')
+    14.2 ms    2020 x    7.05 us (46, 2, 'talker_moe_expert_gate_up_swig_21...')
+    14.2 ms    7575 x    1.88 us (46, 2, 'talker_qk_norm_rope_store_kv_b_15...')
+    13.4 ms    2020 x    6.64 us (46, 2, 'talker_moe_expert_down_combine_22...')
+    11.3 ms    2976 x    3.80 us (152, 308, 'core_rms_norm_rope_bf16')
+    10.9 ms   19291 x    0.57 us (46, 2, 'vocoder_add_in_place_f32')
+     8.2 ms    1515 x    5.40 us (46, 2, 'nvjet_sm120_tss_mma_64x8x128_5_13...')
+     7.7 ms      48 x  159.56 us (225, 527, 'expert_prompt_swiglu_nvfp4_nar_11...')
+     7.5 ms    9595 x    0.78 us (46, 2, 'vocoder_swiglu_f32')
+     6.4 ms    1488 x    4.27 us (152, 308, 'attn_split_merge_bf16')
+     6.2 ms      31 x  199.71 us (154, 314, 'lmhead_jmeans_int8_scan1')
+     6.0 ms     120 x   49.76 us (42, None, 'vocoder_sw_attn_f32')
+     5.9 ms    1488 x    3.94 us (152, 308, 'expert_route_topk')
+     5.4 ms    2020 x    2.70 us (46, 2, 'talker_moe_route_topk_f32')
+     5.2 ms    1010 x    5.11 us (46, 2, 'nvjet_sm120_tss_mma_64x8x128_5_16...')
+top (46, 2) steps 101 kernels/step 2734 span ms p50 9.23 p90 9.94 kernel-busy p50 8.5
+span of fastest decile 8.72

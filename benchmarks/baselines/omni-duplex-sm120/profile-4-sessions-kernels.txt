@@ -1,0 +1,37 @@
+kernels 895499 busy ms 3316
+stream,graph (46, 2) 1479.7 ms 486652
+stream,graph (47, 5) 1009.9 ms 287081
+stream,graph (152, 308) 583.1 ms 88328
+stream,graph (42, None) 98.6 ms 21529
+stream,graph (225, 527) 75.1 ms 4636
+stream,graph (40, None) 32.6 ms 3866
+   443.4 ms    3560 x  124.54 us (46, 2, 'talker_gqa_attn_slots_f32')
+   306.2 ms    2140 x  143.08 us (47, 5, 'talker_gqa_attn_slots_f32')
+   210.2 ms   43788 x    4.80 us (46, 2, 'nvjet_sm120_tss_mma_192x8x64_3_19...')
+   140.9 ms   27927 x    5.04 us (47, 5, 'nvjet_sm120_tss_mma_64x8x128_5_14...')
+   128.4 ms   28480 x    4.51 us (46, 2, 'nvjet_sm120_tss_mma_128x8x64_5_20...')
+   121.1 ms   46280 x    2.62 us (46, 2, 'kernel')
+   113.2 ms   13350 x    8.48 us (46, 2, 'talker_gqa_attn_f32')
+   101.7 ms    5856 x   17.36 us (152, 308, 'expert_down_combine_nvfp4')
+   100.8 ms   36668 x    2.75 us (46, 2, 'vocoder_rmsnorm_bf16')
+    89.1 ms    5856 x   15.21 us (152, 308, 'dense_gemv_bf16_s1')
+    86.2 ms   18190 x    4.74 us (47, 5, 'nvjet_sm120_tss_mma_64x8x128_5_17...')
+    85.6 ms    5856 x   14.62 us (152, 308, 'expert_swiglu_nvfp4')
+    80.8 ms    5856 x   13.80 us (152, 308, 'attn_stacked_verify_d128_bf16__18...')
+    76.7 ms    5856 x   13.09 us (152, 308, 'dense_gemv_bf16_block_s1')
+    71.2 ms  128338 x    0.55 us (46, 2, 'vocoder_f32_to_bf16')
+    70.7 ms   75828 x    0.93 us (46, 2, 'splitKreduce_kernel')
+    68.8 ms    8025 x    8.57 us (47, 5, 'talker_gqa_attn_f32')
+    68.0 ms   22042 x    3.09 us (47, 5, 'vocoder_rmsnorm_bf16')
+    66.1 ms   12840 x    5.15 us (47, 5, 'Kernel2')
+    47.4 ms   77147 x    0.61 us (47, 5, 'vocoder_f32_to_bf16')
+    46.8 ms   11712 x    4.00 us (152, 308, 'core_rms_norm_rope_bf16')
+    45.9 ms    2848 x   16.13 us (46, 2, 'talker_sample_code_slots_f32')
+    43.9 ms   16050 x    2.73 us (47, 5, 'nvjet_sm120_tss_mma_64x8x64_10_15...')
+    38.5 ms   34240 x    1.12 us (47, 5, 'splitKreduce_kernel')
+    29.3 ms    1712 x   17.10 us (47, 5, 'talker_sample_code_slots_f32')
+    29.1 ms     192 x  151.40 us (225, 527, 'expert_prompt_swiglu_nvfp4_nar_12...')
+    28.8 ms   16050 x    1.79 us (47, 5, 'talker_qk_norm_rope_store_kv_b_16...')
+    25.5 ms   13350 x    1.91 us (46, 2, 'talker_qk_norm_rope_store_kv_b_16...')
+top (46, 2) steps 178 kernels/step 2734 span ms p50 9.15 p90 9.91 kernel-busy p50 8.32
+span of fastest decile 8.25

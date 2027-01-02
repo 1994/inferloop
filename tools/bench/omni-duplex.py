@@ -588,6 +588,15 @@ def summarize(rows, metadata, gpu=()):
     normal = [row for row in answers if not row["recovery"]]
     recovery = [row for row in answers if row["recovery"]]
     cut = [row for row in rows if row.get("interrupt_detected") is not None]
+    # A reply whose generation ends before the barge-in is detected has nothing left to cancel.
+    cancelled = [
+        row
+        for row in cut
+        if row.get("generating_at_interrupt")
+        and (
+            row.get("interrupt_done") is None or row["interrupt_done"] >= row["interrupt_detected"]
+        )
+    ]
     completed = [row for row in answers if row.get("interrupt_onset") is None and row.get("done")]
 
     def stats(values):
@@ -619,9 +628,9 @@ def summarize(rows, metadata, gpu=()):
         "recovery_first_audio_from_speech_end_ms": span(recovery, "speech_end", "first_audio"),
         "recovery_first_audio_from_vad_ms": span(recovery, "speech_stopped", "first_audio"),
         "interrupt_detect_ms": span(cut, "interrupt_onset", "interrupt_detected"),
-        "interrupt_cancel_ms": span(cut, "interrupt_detected", "interrupt_done"),
+        "interrupt_cancel_ms": span(cancelled, "interrupt_detected", "interrupt_done"),
         "stale_audio_chunks": sum(row.get("stale_audio_chunks", 0) for row in cut),
-        "interrupted_while_generating": sum(bool(r.get("generating_at_interrupt")) for r in cut),
+        "interrupted_while_generating": len(cancelled),
         "real_time_factor_x1000": stats(realtime_factor(r) * 1000 for r in completed),
         "turns_with_underrun": sum(row["underruns"] > 0 for row in completed),
         "completed": len(completed),

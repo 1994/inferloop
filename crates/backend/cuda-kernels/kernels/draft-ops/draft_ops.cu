@@ -6,6 +6,7 @@
 #include <mma.h>
 #include <stdint.h>
 #include "common/convert.cuh"
+#include "common/order_key.cuh"
 #include "common/reduce.cuh"
 
 namespace {

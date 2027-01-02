@@ -25,6 +25,8 @@ mod fatbin_stacked;
 #[cfg(fatbin_kernels)]
 mod fatbin_stream_residual;
 #[cfg(fatbin_kernels)]
+mod fatbin_talker;
+#[cfg(fatbin_kernels)]
 mod fatbin_tree_attention;
 #[cfg(fatbin_kernels)]
 mod fatbin_tree_recurrent;

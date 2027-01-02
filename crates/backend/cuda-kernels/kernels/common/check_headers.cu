@@ -7,6 +7,7 @@
 #include "common/grouped_stage.cuh"
 #include "common/math.cuh"
 #include "common/mma.cuh"
+#include "common/order_key.cuh"
 #include "common/pdl.cuh"
 #include "common/reduce.cuh"
 
@@ -22,6 +23,8 @@ extern "C" __global__ void _infer_common_headers_smoke(
     infer_cuda::await_predecessor();
     const int tid = static_cast<int>(threadIdx.x);
     float v = in[tid];
+    const uint64_t key = infer_cuda::order_key(v, tid);
+    v += infer_cuda::order_key_value(key) + static_cast<float>(infer_cuda::order_key_id(key));
     v += infer_cuda::sigmoid_f(v) + infer_cuda::silu_f(v) + infer_cuda::silu_f32(v);
     v += infer_cuda::safe_exp2(v) + infer_cuda::canonical_exp(v);
     v += infer_cuda::bf16_to_f32(in_bf16[tid]);
